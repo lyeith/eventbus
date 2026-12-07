@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/rs/zerolog/log"
 )
 
@@ -32,40 +33,58 @@ func (s *Handler) authorizeAccessToken(w http.ResponseWriter, r *http.Request, t
 }
 
 func (s *Handler) checkedAccessToken(w http.ResponseWriter, r *http.Request, token, action string) (*CognitoUser, map[string]interface{}, bool) {
-	refuse := func() (*CognitoUser, map[string]interface{}, bool) {
-		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Access Token has been revoked")
-		return nil, nil, false
-	}
-	claims, err := VerifyAccessToken(r.Context(), s.cognito, s.issuerBase, token)
-	if err != nil {
+	user, claims, err := s.verifyAccessGrant(r.Context(), token)
+	switch {
+	case err == nil:
+		return user, claims, true
+	case errors.Is(err, sql.ErrNoRows):
+		cognitoJSONError(w, http.StatusBadRequest, "UserNotFoundException", "User does not exist")
+	case errors.Is(err, errAccessTokenRefused):
 		log.Debug().Err(err).Str("action", action).Msg("access token verification failed")
-		return refuse()
+		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Access Token has been revoked")
+	default:
+		authInternalError(w, err, action)
+	}
+	return nil, nil, false
+}
+
+// errAccessTokenRefused covers every invalid, foreign, stale or revoked access
+// token. Callers map it to their protocol without classifying the cause.
+var errAccessTokenRefused = errors.New("access token refused")
+
+// verifyAccessGrant is the one access-token check for Cognito API operations
+// and the userInfo endpoint: signature and expiry, then current account,
+// grant revision, issuer and revocation state. A deleted account returns
+// sql.ErrNoRows so API callers keep their UserNotFoundException.
+func (s *Handler) verifyAccessGrant(ctx context.Context, token string) (*CognitoUser, jwt.MapClaims, error) {
+	claims, err := VerifyAccessToken(ctx, s.cognito, s.issuerBase, token)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %v", errAccessTokenRefused, err)
 	}
 	sub, _ := claims["sub"].(string)
-	user, err := s.cognito.LookupUserBySub(r.Context(), sub)
+	user, err := s.cognito.LookupUserBySub(ctx, sub)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			cognitoJSONError(w, http.StatusBadRequest, "UserNotFoundException", "User does not exist")
-			return nil, nil, false
-		}
-		authInternalError(w, err, action)
-		return nil, nil, false
+		return nil, nil, err
 	}
 	version, err := authVersionOf(claims)
 	issuer, _ := claims["iss"].(string)
-	if err != nil || !user.Enabled || version != user.AuthVersion || issuer != strings.TrimRight(s.issuerBase, "/")+"/"+user.PoolID {
-		return refuse()
+	if err != nil || !user.Enabled || version != user.AuthVersion || issuer != s.poolIssuer(user.PoolID) {
+		return nil, nil, errAccessTokenRefused
 	}
 	authTime, _ := claims["auth_time"].(float64)
 	originJTI, _ := claims["origin_jti"].(string)
-	if err := s.cognito.checkNotRevoked(r.Context(), user, int64(authTime), originJTI); err != nil {
-		if !errors.Is(err, errTokenRevoked) {
-			authInternalError(w, err, action)
-			return nil, nil, false
+	if err := s.cognito.checkNotRevoked(ctx, user, int64(authTime), originJTI); err != nil {
+		if errors.Is(err, errTokenRevoked) {
+			return nil, nil, errAccessTokenRefused
 		}
-		return refuse()
+		return nil, nil, err
 	}
-	return user, claims, true
+	return user, claims, nil
+}
+
+// poolIssuer is the token issuer and discovery identifier for a pool.
+func (s *Handler) poolIssuer(poolID string) string {
+	return strings.TrimRight(s.issuerBase, "/") + "/" + poolID
 }
 
 type initiateAuthRequest struct {
@@ -215,48 +234,70 @@ func (s *Handler) handlePasswordAuth(w http.ResponseWriter, r *http.Request, cli
 		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Incorrect username or password.")
 		return
 	}
-	user, err := s.cognito.ResolveSignInUser(r.Context(), client.PoolID, login)
+	user, next, failure, err := s.verifyPasswordSignIn(r.Context(), client.PoolID, login, password)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			cognitoJSONError(w, http.StatusBadRequest, "UserNotFoundException", fmt.Sprintf("User %q does not exist", login))
-			return
-		}
 		authInternalError(w, err, action)
 		return
 	}
-	if !user.Enabled {
-		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "User is disabled.")
+	if failure != nil {
+		writeAuthFlowError(w, failure)
 		return
 	}
+	switch next {
+	case passwordSignInNewPassword:
+		s.issueNewPasswordChallenge(w, r, client.PoolID, client.ID, user)
+	case passwordSignInMFA:
+		s.issueMFAChallenge(w, r, client.PoolID, client.ID, user)
+	default:
+		s.writeAuthenticated(w, r, client.PoolID, client.ID, user, action)
+	}
+}
+
+// passwordSignInStep is what a verified password permits next.
+type passwordSignInStep int
+
+const (
+	passwordSignInComplete passwordSignInStep = iota
+	passwordSignInNewPassword
+	passwordSignInMFA
+)
+
+// verifyPasswordSignIn is the one plaintext-password and account-state check
+// shared by the password API flows and managed login. Refusals carry Cognito's
+// API error code and message; the returned error is an internal failure.
+func (s *Handler) verifyPasswordSignIn(ctx context.Context, poolID, login, password string) (*CognitoUser, passwordSignInStep, *authFlowError, error) {
+	user, err := s.cognito.ResolveSignInUser(ctx, poolID, login)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, 0, &authFlowError{"UserNotFoundException", fmt.Sprintf("User %q does not exist", login)}, nil
+		}
+		return nil, 0, nil, err
+	}
+	if !user.Enabled {
+		return nil, 0, &authFlowError{"NotAuthorizedException", "User is disabled."}, nil
+	}
 	if err := compareUserPasswordHash(user.PasswordHash, password); err != nil {
-		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Incorrect username or password.")
-		return
+		return nil, 0, &authFlowError{"NotAuthorizedException", "Incorrect username or password."}, nil
 	}
 	switch user.Status {
 	case "UNCONFIRMED":
-		cognitoJSONError(w, http.StatusBadRequest, "UserNotConfirmedException", "User is not confirmed.")
-		return
+		return nil, 0, &authFlowError{"UserNotConfirmedException", "User is not confirmed."}, nil
 	case "RESET_REQUIRED":
-		cognitoJSONError(w, http.StatusBadRequest, "PasswordResetRequiredException", "Password reset required for the user")
-		return
+		return nil, 0, &authFlowError{"PasswordResetRequiredException", "Password reset required for the user"}, nil
 	case "FORCE_CHANGE_PASSWORD":
-		expired, err := s.temporaryPasswordExpired(r.Context(), user)
+		expired, err := s.temporaryPasswordExpired(ctx, user)
 		if err != nil {
-			authInternalError(w, err, action)
-			return
+			return nil, 0, nil, err
 		}
 		if expired {
-			cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Temporary password has expired and must be reset by an administrator.")
-			return
+			return nil, 0, &authFlowError{"NotAuthorizedException", "Temporary password has expired and must be reset by an administrator."}, nil
 		}
-		s.issueNewPasswordChallenge(w, r, client.PoolID, client.ID, user)
-		return
+		return user, passwordSignInNewPassword, nil, nil
 	}
 	if user.MFAEnabled {
-		s.issueMFAChallenge(w, r, client.PoolID, client.ID, user)
-		return
+		return user, passwordSignInMFA, nil, nil
 	}
-	s.writeAuthenticated(w, r, client.PoolID, client.ID, user, action)
+	return user, passwordSignInComplete, nil, nil
 }
 
 // Password and SRP flows use the same temporary-password lifetime after
@@ -305,52 +346,77 @@ func (s *Handler) currentAuthenticationUser(w http.ResponseWriter, r *http.Reque
 // Password sign-in issues all three tokens. Refresh renews access and ID tokens
 // using the original grant while leaving its refresh token unrotated.
 func (s *Handler) writeTokenResult(w http.ResponseWriter, r *http.Request, clientID string, user *CognitoUser, grant tokenGrant, includeRefresh bool, action string) {
-	ctx := r.Context()
+	tokens, err := s.mintTokens(r.Context(), clientID, user, grant, includeRefresh)
+	if errors.Is(err, errAuthenticationInvalid) {
+		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Authentication is no longer valid")
+		return
+	}
+	if err != nil {
+		authInternalError(w, err, action)
+		return
+	}
+	result := map[string]interface{}{"AccessToken": tokens.Access, "IdToken": tokens.ID, "ExpiresIn": tokens.ExpiresIn, "TokenType": "Bearer"}
+	if tokens.Refresh != "" {
+		result["RefreshToken"] = tokens.Refresh
+	}
+	cognitoJSONResponse(w, http.StatusOK, map[string]interface{}{"AuthenticationResult": result})
+}
+
+// tokenSet is one issuance. ID is empty when an OAuth grant omitted openid;
+// Refresh is empty when the grant is renewed rather than created.
+type tokenSet struct {
+	Access, ID, Refresh string
+	ExpiresIn           int
+}
+
+// errAuthenticationInvalid means the account or grant changed while tokens
+// were being minted; no token from the attempt may be returned.
+var errAuthenticationInvalid = errors.New("authentication is no longer valid")
+
+// mintTokens is the one token issuer for the API flows and the OAuth token
+// endpoint. Every token uses the client's persisted lifetimes, and issuance
+// re-checks the account revision and revocation after signing.
+func (s *Handler) mintTokens(ctx context.Context, clientID string, user *CognitoUser, grant tokenGrant, includeRefresh bool) (tokenSet, error) {
 	client, err := s.cognito.LookupClient(ctx, clientID)
 	if err != nil || client.PoolID != user.PoolID {
 		if err == nil {
 			err = errors.New("client does not belong to user pool")
 		}
-		authInternalError(w, err, action)
-		return
+		return tokenSet{}, err
 	}
 	accessTTL, idTTL, refreshTTL, err := s.clientTokenDurations(client)
 	if err != nil {
-		authInternalError(w, err, action)
-		return
+		return tokenSet{}, err
 	}
-	access, err := SignAccessToken(ctx, s.cognito, s.issuerBase, user.PoolID, clientID, user.Sub, user.Email, grant, accessTTL)
-	if err != nil {
-		authInternalError(w, err, action)
-		return
+	var tokens tokenSet
+	tokens.ExpiresIn = int(accessTTL.Seconds())
+	if tokens.Access, err = SignAccessToken(ctx, s.cognito, s.issuerBase, user.PoolID, clientID, user.Sub, user.Email, grant, accessTTL); err != nil {
+		return tokenSet{}, err
 	}
-	id, err := SignIDToken(ctx, s.cognito, s.issuerBase, user.PoolID, clientID, user, grant, idTTL)
-	if err != nil {
-		authInternalError(w, err, action)
-		return
-	}
-	result := map[string]interface{}{"AccessToken": access, "IdToken": id, "ExpiresIn": int(accessTTL.Seconds()), "TokenType": "Bearer"}
-	if includeRefresh {
-		refresh, err := SignRefreshToken(ctx, s.cognito, s.issuerBase, user.PoolID, clientID, user.Sub, grant, refreshTTL)
-		if err != nil {
-			authInternalError(w, err, action)
-			return
+	if grant.issuesIDToken() {
+		if tokens.ID, err = SignIDToken(ctx, s.cognito, s.issuerBase, user.PoolID, clientID, user, grant, idTTL); err != nil {
+			return tokenSet{}, err
 		}
-		result["RefreshToken"] = refresh
 	}
-	current, ok := s.currentAuthenticationUser(w, r, user.PoolID, user, action)
-	if !ok {
-		return
+	if includeRefresh {
+		if tokens.Refresh, err = SignRefreshToken(ctx, s.cognito, s.issuerBase, user.PoolID, clientID, user.Sub, grant, refreshTTL); err != nil {
+			return tokenSet{}, err
+		}
+	}
+	current, err := s.cognito.LookupUserBySub(ctx, user.Sub)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return tokenSet{}, err
+	}
+	if err != nil || !current.Enabled || current.PoolID != user.PoolID || current.AuthVersion != user.AuthVersion {
+		return tokenSet{}, errAuthenticationInvalid
 	}
 	if err := s.cognito.checkNotRevoked(ctx, current, grant.AuthTime.Unix(), grant.OriginJTI); err != nil {
-		if !errors.Is(err, errTokenRevoked) {
-			authInternalError(w, err, action)
-			return
+		if errors.Is(err, errTokenRevoked) {
+			return tokenSet{}, errAuthenticationInvalid
 		}
-		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Authentication is no longer valid")
-		return
+		return tokenSet{}, err
 	}
-	cognitoJSONResponse(w, http.StatusOK, map[string]interface{}{"AuthenticationResult": result})
+	return tokens, nil
 }
 
 func (s *Handler) handleInitiateAuthRefreshToken(w http.ResponseWriter, r *http.Request, client *CognitoClient, req initiateAuthRequest) {
@@ -363,30 +429,14 @@ func (s *Handler) handleInitiateAuthRefreshToken(w http.ResponseWriter, r *http.
 		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Refresh Token has been revoked")
 	}
 	ctx := r.Context()
-	claims, err := VerifyRefreshToken(ctx, s.cognito, s.issuerBase, client.ID, refreshToken)
-	if err != nil {
+	user, grant, err := s.verifyRefreshGrant(ctx, client, refreshToken)
+	if errors.Is(err, errRefreshTokenRefused) {
 		log.Debug().Err(err).Msg("Refresh token verification failed")
 		refuse()
 		return
 	}
-	issuer, _ := claims["iss"].(string)
-	if issuer != strings.TrimRight(s.issuerBase, "/")+"/"+client.PoolID {
-		refuse()
-		return
-	}
-	sub, _ := claims["sub"].(string)
-	user, err := s.cognito.LookupUserBySub(ctx, sub)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			refuse()
-			return
-		}
 		authInternalError(w, err, "refresh")
-		return
-	}
-	grant, err := grantOf(claims)
-	if err != nil || !user.Enabled || user.PoolID != client.PoolID || grant.AuthVersion != user.AuthVersion {
-		refuse()
 		return
 	}
 	config, err := s.cognito.GetPoolSignInConfig(ctx, client.PoolID)
@@ -402,15 +452,43 @@ func (s *Handler) handleInitiateAuthRefreshToken(w http.ResponseWriter, r *http.
 		refuse()
 		return
 	}
-	if err := s.cognito.checkNotRevoked(ctx, user, grant.AuthTime.Unix(), grant.OriginJTI); err != nil {
-		if !errors.Is(err, errTokenRevoked) {
-			authInternalError(w, err, "refresh")
-			return
-		}
-		refuse()
-		return
-	}
 	s.writeTokenResult(w, r, client.ID, user, grant, false, "refresh")
+}
+
+// errRefreshTokenRefused covers every invalid, foreign, stale or revoked
+// refresh token; callers report it without classifying the cause.
+var errRefreshTokenRefused = errors.New("refresh token refused")
+
+// verifyRefreshGrant is the one refresh-token check for REFRESH_TOKEN_AUTH and
+// the token endpoint: signature, client binding, issuer, current account
+// revision and revocation. Client authentication stays with each caller.
+func (s *Handler) verifyRefreshGrant(ctx context.Context, client *CognitoClient, refreshToken string) (*CognitoUser, tokenGrant, error) {
+	claims, err := VerifyRefreshToken(ctx, s.cognito, s.issuerBase, client.ID, refreshToken)
+	if err != nil {
+		return nil, tokenGrant{}, fmt.Errorf("%w: %v", errRefreshTokenRefused, err)
+	}
+	if issuer, _ := claims["iss"].(string); issuer != s.poolIssuer(client.PoolID) {
+		return nil, tokenGrant{}, errRefreshTokenRefused
+	}
+	sub, _ := claims["sub"].(string)
+	user, err := s.cognito.LookupUserBySub(ctx, sub)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, tokenGrant{}, errRefreshTokenRefused
+	}
+	if err != nil {
+		return nil, tokenGrant{}, err
+	}
+	grant, err := grantOf(claims)
+	if err != nil || !user.Enabled || user.PoolID != client.PoolID || grant.AuthVersion != user.AuthVersion {
+		return nil, tokenGrant{}, errRefreshTokenRefused
+	}
+	if err := s.cognito.checkNotRevoked(ctx, user, grant.AuthTime.Unix(), grant.OriginJTI); err != nil {
+		if errors.Is(err, errTokenRevoked) {
+			return nil, tokenGrant{}, errRefreshTokenRefused
+		}
+		return nil, tokenGrant{}, err
+	}
+	return user, grant, nil
 }
 
 func authInternalError(w http.ResponseWriter, err error, action string) {
@@ -431,19 +509,10 @@ func (s *Handler) authorizeClientAccessToken(w http.ResponseWriter, r *http.Requ
 		cognitoJSONError(w, 400, "NotAuthorizedException", "App client is no longer valid")
 		return nil, nil, false
 	}
-	if client.Native && !containsScope(claims["scope"], "aws.cognito.signin.user.admin") {
+	scope, _ := claims["scope"].(string)
+	if client.Native && !scopeIncludes(scope, defaultAPIScope) {
 		cognitoJSONError(w, 400, "NotAuthorizedException", "Access Token does not have required scopes")
 		return nil, nil, false
 	}
 	return user, client, true
-}
-
-func containsScope(value any, required string) bool {
-	scope, _ := value.(string)
-	for _, item := range strings.Fields(scope) {
-		if item == required {
-			return true
-		}
-	}
-	return false
 }

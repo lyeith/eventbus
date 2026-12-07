@@ -157,30 +157,32 @@ func decodePrivateKeyPEM(s string) (*rsa.PrivateKey, error) {
 	return rsaKey, nil
 }
 
-// VerifyAccessToken parses and verifies a JWT minted by this service. It
-// extracts the `iss` claim WITHOUT trusting the signature, derives the pool
-// id from the issuer suffix (must match `<issuerBase>/<pool-id>`), then
-// verifies the signature against that pool's persisted public key. Real
-// Cognito uses the same `iss` → JWKS-URL convention.
-//
-// On success returns the parsed claims map. Errors are bare so the caller
-// can map them all to NotAuthorizedException without leaking internal
-// classification — Cognito's GetUser also collapses signature/expiry/format
-// problems into a single NotAuthorizedException response.
-//
-// `token_use` is required to be `"access"`; refresh and id tokens MUST NOT
-// be accepted on GetUser. `exp` is enforced by the JWT library.
+// VerifyAccessToken parses and verifies an access JWT minted by this service.
+// `token_use` must be `"access"`; refresh and ID tokens are never accepted on
+// user operations. Failures are bare so callers map them all to one refusal,
+// as Cognito collapses signature/expiry/format problems.
 func VerifyAccessToken(ctx context.Context, store *CognitoStore, issuerBase, tokenString string) (jwt.MapClaims, error) {
+	claims, err := verifyIssuedToken(ctx, store, issuerBase, tokenString)
+	if err != nil {
+		return nil, err
+	}
+	if tokenUse, _ := claims["token_use"].(string); tokenUse != "access" {
+		return nil, fmt.Errorf("token_use %q is not %q", tokenUse, "access")
+	}
+	return claims, nil
+}
+
+// verifyIssuedToken is the one signature check for tokens minted here. It
+// reads `iss` without trusting it only to select the pool, which must be
+// `<issuerBase>/<pool-id>` as Cognito's iss → JWKS convention implies, then
+// verifies signature, issuer and expiry with that pool's persisted key.
+func verifyIssuedToken(ctx context.Context, store *CognitoStore, issuerBase, tokenString string, options ...jwt.ParserOption) (jwt.MapClaims, error) {
 	if store == nil {
 		return nil, errors.New("nil cognito store")
 	}
 	if tokenString == "" {
-		return nil, errors.New("empty access token")
+		return nil, errors.New("empty token")
 	}
-
-	// First parse without verifying so we can read the `iss` claim and
-	// figure out which pool's signing key to use. We do NOT trust any
-	// claim until the second parse with the real keyfunc completes.
 	parser := jwt.NewParser(jwt.WithValidMethods([]string{"RS256"}))
 	unverified, _, err := parser.ParseUnverified(tokenString, jwt.MapClaims{})
 	if err != nil {
@@ -190,7 +192,6 @@ func VerifyAccessToken(ctx context.Context, store *CognitoStore, issuerBase, tok
 	if !ok {
 		return nil, errors.New("claims not a map")
 	}
-
 	issRaw, _ := claims["iss"].(string)
 	if issRaw == "" {
 		return nil, errors.New("missing iss claim")
@@ -203,20 +204,12 @@ func VerifyAccessToken(ctx context.Context, store *CognitoStore, issuerBase, tok
 	if poolID == "" || strings.Contains(poolID, "/") {
 		return nil, fmt.Errorf("invalid pool id derived from iss %q", issRaw)
 	}
-
 	signing, err := store.loadSigningKey(ctx, poolID)
 	if err != nil {
 		return nil, fmt.Errorf("load signing key for pool %q: %w", poolID, err)
 	}
-
-	// Now verify with the real keyfunc + standard validators.
-	verified, err := jwt.Parse(
-		tokenString,
-		func(t *jwt.Token) (interface{}, error) { return signing.Public, nil },
-		jwt.WithValidMethods([]string{"RS256"}),
-		jwt.WithIssuer(issRaw),
-		jwt.WithTimeFunc(store.now),
-	)
+	options = append([]jwt.ParserOption{jwt.WithValidMethods([]string{"RS256"}), jwt.WithIssuer(issRaw), jwt.WithTimeFunc(store.now)}, options...)
+	verified, err := jwt.Parse(tokenString, func(t *jwt.Token) (interface{}, error) { return signing.Public, nil }, options...)
 	if err != nil {
 		return nil, fmt.Errorf("verify: %w", err)
 	}
@@ -226,11 +219,6 @@ func VerifyAccessToken(ctx context.Context, store *CognitoStore, issuerBase, tok
 	verifiedClaims, ok := verified.Claims.(jwt.MapClaims)
 	if !ok {
 		return nil, errors.New("verified claims not a map")
-	}
-
-	tokenUse, _ := verifiedClaims["token_use"].(string)
-	if tokenUse != "access" {
-		return nil, fmt.Errorf("token_use %q is not %q", tokenUse, "access")
 	}
 	if sub, _ := verifiedClaims["sub"].(string); sub == "" {
 		return nil, errors.New("missing sub claim")
@@ -262,10 +250,42 @@ func decodePublicKeyPEM(s string) (*rsa.PublicKey, error) {
 // minted from the grant, at sign-in or by REFRESH_TOKEN_AUTH, carries both,
 // so a refresh renews iat and expiry but never the authentication time, and revoking the
 // refresh token (RevokeToken) also revokes its access tokens, as in Cognito.
+//
+// Scope is empty for API sign-in, whose access tokens carry only
+// aws.cognito.signin.user.admin. An OAuth grant records its granted scopes;
+// they persist in the refresh token so renewals keep them. Nonce belongs to
+// one authorization request and appears only in the ID token minted for it.
 type tokenGrant struct {
 	AuthTime    time.Time
 	OriginJTI   string
 	AuthVersion int64
+	Scope       string
+	Nonce       string
+}
+
+const defaultAPIScope = "aws.cognito.signin.user.admin"
+
+// accessScope is the access token's scope claim.
+func (grant tokenGrant) accessScope() string {
+	if grant.Scope == "" {
+		return defaultAPIScope
+	}
+	return grant.Scope
+}
+
+// issuesIDToken reports whether the grant receives an ID token: always for
+// API sign-in, and only with the openid scope for OAuth grants.
+func (grant tokenGrant) issuesIDToken() bool {
+	return grant.Scope == "" || scopeIncludes(grant.Scope, "openid")
+}
+
+func scopeIncludes(scope, required string) bool {
+	for _, item := range strings.Fields(scope) {
+		if item == required {
+			return true
+		}
+	}
+	return false
 }
 
 const authVersionClaim = "eventbus:auth_version"
@@ -343,7 +363,7 @@ func SignAccessToken(
 	if client.PoolID != poolID {
 		return "", errors.New("client does not belong to token pool")
 	}
-	claims["scope"] = "aws.cognito.signin.user.admin"
+	claims["scope"] = grant.accessScope()
 	if client.Native {
 		delete(claims, "email")
 		delete(claims, "aud")
@@ -423,6 +443,9 @@ func SignIDToken(ctx context.Context, store *CognitoStore, issuerBase, poolID, c
 	}) {
 		claims[name] = value
 	}
+	if grant.Nonce != "" {
+		claims["nonce"] = grant.Nonce
+	}
 	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 	tok.Header["kid"] = signing.Kid
 	signed, err := tok.SignedString(signing.Private)
@@ -472,6 +495,9 @@ func SignRefreshToken(
 		"jti":            grant.OriginJTI,
 		authVersionClaim: grant.AuthVersion,
 	}
+	if grant.Scope != "" {
+		claims["scope"] = grant.Scope
+	}
 	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 	tok.Header["kid"] = signing.Kid
 	signed, err := tok.SignedString(signing.Private)
@@ -481,83 +507,25 @@ func SignRefreshToken(
 	return signed, nil
 }
 
-// VerifyRefreshToken parses and verifies a refresh JWT minted by this service.
-// Mirrors VerifyAccessToken's `iss` → pool resolution but enforces
-// `token_use=="refresh"` and `aud == expectedClientID`. All failures collapse
-// to a bare error so the caller maps them uniformly to NotAuthorizedException
-// — matches both `cognito.go:419-422` (expired refresh) and
-// `cognito.go:1099-1101` (bad signature) which the providers already squash
-// to the same TokenExpiredError downstream.
+// VerifyRefreshToken verifies a refresh JWT minted by this service for
+// expectedClientID: `token_use=="refresh"` and audience/client binding. All
+// failures are bare so callers report one refusal.
 func VerifyRefreshToken(
 	ctx context.Context,
 	store *CognitoStore,
 	issuerBase, expectedClientID, tokenString string,
 ) (jwt.MapClaims, error) {
-	if store == nil {
-		return nil, errors.New("nil cognito store")
-	}
-	if tokenString == "" {
-		return nil, errors.New("empty refresh token")
-	}
-
-	parser := jwt.NewParser(jwt.WithValidMethods([]string{"RS256"}))
-	unverified, _, err := parser.ParseUnverified(tokenString, jwt.MapClaims{})
+	claims, err := verifyIssuedToken(ctx, store, issuerBase, tokenString, jwt.WithAudience(expectedClientID))
 	if err != nil {
-		return nil, fmt.Errorf("parse unverified: %w", err)
+		return nil, err
 	}
-	claims, ok := unverified.Claims.(jwt.MapClaims)
-	if !ok {
-		return nil, errors.New("claims not a map")
-	}
-
-	issRaw, _ := claims["iss"].(string)
-	if issRaw == "" {
-		return nil, errors.New("missing iss claim")
-	}
-	prefix := strings.TrimRight(issuerBase, "/") + "/"
-	if !strings.HasPrefix(issRaw, prefix) {
-		return nil, fmt.Errorf("iss %q does not start with %q", issRaw, prefix)
-	}
-	poolID := strings.TrimPrefix(issRaw, prefix)
-	if poolID == "" || strings.Contains(poolID, "/") {
-		return nil, fmt.Errorf("invalid pool id derived from iss %q", issRaw)
-	}
-
-	signing, err := store.loadSigningKey(ctx, poolID)
-	if err != nil {
-		return nil, fmt.Errorf("load signing key for pool %q: %w", poolID, err)
-	}
-
-	verified, err := jwt.Parse(
-		tokenString,
-		func(t *jwt.Token) (interface{}, error) { return signing.Public, nil },
-		jwt.WithValidMethods([]string{"RS256"}),
-		jwt.WithIssuer(issRaw),
-		jwt.WithTimeFunc(store.now),
-		jwt.WithAudience(expectedClientID),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("verify: %w", err)
-	}
-	if !verified.Valid {
-		return nil, errors.New("token not valid")
-	}
-	verifiedClaims, ok := verified.Claims.(jwt.MapClaims)
-	if !ok {
-		return nil, errors.New("verified claims not a map")
-	}
-
-	tokenUse, _ := verifiedClaims["token_use"].(string)
-	if tokenUse != "refresh" {
+	if tokenUse, _ := claims["token_use"].(string); tokenUse != "refresh" {
 		return nil, fmt.Errorf("token_use %q is not %q", tokenUse, "refresh")
 	}
-	if clientID, _ := verifiedClaims["client_id"].(string); clientID != expectedClientID {
+	if clientID, _ := claims["client_id"].(string); clientID != expectedClientID {
 		return nil, errors.New("refresh token client does not match")
 	}
-	if sub, _ := verifiedClaims["sub"].(string); sub == "" {
-		return nil, errors.New("missing sub claim")
-	}
-	return verifiedClaims, nil
+	return claims, nil
 }
 
 // grantOf returns the grant a verified refresh token belongs to. A token
@@ -574,9 +542,10 @@ func grantOf(claims jwt.MapClaims) (tokenGrant, error) {
 	if err != nil {
 		return tokenGrant{}, err
 	}
+	scope, _ := claims["scope"].(string)
 	for _, name := range []string{"auth_time", "iat"} {
 		if value, ok := claims[name].(float64); ok && value > 0 {
-			return tokenGrant{AuthTime: time.Unix(int64(value), 0).UTC(), OriginJTI: jti, AuthVersion: version}, nil
+			return tokenGrant{AuthTime: time.Unix(int64(value), 0).UTC(), OriginJTI: jti, AuthVersion: version, Scope: scope}, nil
 		}
 	}
 	return tokenGrant{}, errors.New("refresh token carries no authentication time")
