@@ -25,7 +25,7 @@ proofs and [agent workflow](AGENT-HARNESS.md) for application-owned scenarios.
 | Operations | Implemented behavior |
 | --- | --- |
 | CreateUserPool, DescribeUserPool, DeleteUserPool | Generated identity, schema, password/sign-in/workflow settings and persisted metadata |
-| CreateUserPoolClient, DescribeUserPoolClient, DeleteUserPoolClient | Client identity/secret, auth flows, attribute permissions and token/challenge lifetimes |
+| CreateUserPoolClient, DescribeUserPoolClient, DeleteUserPoolClient | Client identity/secret, auth flows, attribute permissions, token/challenge lifetimes and managed-login OAuth settings |
 | ListUserPools, ListUserPoolClients | Read-only scoped summaries, empty inventories and authenticated pagination; client lists omit secrets |
 | AdminCreateUser, AdminSetUserPassword | Temporary/permanent password, SUPPRESS, RESEND and captured invitations |
 | AdminGetUser, ListUsers | Attributes, enabled/status/timestamps; email `=`/`^=` filters, pagination, disabled users |
@@ -40,6 +40,8 @@ proofs and [agent workflow](AGENT-HARNESS.md) for application-owned scenarios.
 | AssociateSoftwareToken, VerifySoftwareToken, SetUserMFAPreference, AdminSetUserMFAPreference | Software TOTP enrollment and preferences |
 | GlobalSignOut, AdminUserGlobalSignOut, RevokeToken | Cognito-side grant revocation |
 | `/<pool-id>/.well-known/jwks.json` | Persisted RSA keys for signed tokens; unknown pools return 404 |
+| `/<pool-id>/.well-known/openid-configuration` | OIDC discovery for the pool issuer; unknown pools return 404 |
+| `/oauth2/authorize`, `/login`, `/oauth2/token`, `/oauth2/userInfo`, `/oauth2/revoke`, `/logout` | Managed login: authorization code grant with PKCE S256, refresh grant, userInfo, revocation and sign-out redirects; see [Managed login](#managed-login-oauth-20-and-oidc) |
 
 Unknown operations return `InvalidAction`; optional settings are limited to
 the supported subset below.
@@ -232,10 +234,72 @@ ChangePassword preserves grants. Offline JWT consumers validate signature/expiry
 without current Cognito account/revocation state. Signing keys, users, settings
 and codes persist across restart.
 
+## Managed login (OAuth 2.0 and OIDC)
+
+EventBus serves the Cognito managed-login endpoints so an OIDC relying party
+(for example a backend-for-frontend using go-oidc and x/oauth2) runs unchanged
+against a local pool. Discovery is at `<issuer-base>/<pool-id>/.well-known/openid-configuration`;
+its `issuer` is `<issuer-base>/<pool-id>`, the issuer every token carries.
+
+Enable a client with the CreateUserPoolClient members
+`AllowedOAuthFlowsUserPoolClient: true`, `AllowedOAuthFlows: ["code"]`,
+`AllowedOAuthScopes` (`openid`, `email`, `phone`, `profile`,
+`aws.cognito.signin.user.admin`), `CallbackURLs`, optional `LogoutURLs` and
+`DefaultRedirectURI`, and `SupportedIdentityProviders: ["COGNITO"]`.
+DescribeUserPoolClient returns them. Validation follows the API reference:
+URLs are absolute without fragments, HTTPS except `http://localhost`/loopback,
+app schemes allowed; the default redirect must be a callback URL; enabling
+OAuth needs flows and scopes (`InvalidOAuthFlowException`); the code flow needs
+a callback URL; unknown scopes return `ScopeDoesNotExistException`. Without the
+flag the settings are stored but the endpoints refuse the client. Seed clients
+take the same settings in an `oauth:` block (see
+[examples/cognito_pools.yaml](../examples/cognito_pools.yaml)); with the block,
+the flag defaults to true and identity providers to `[COGNITO]`, and omitting
+it on reapplication keeps the stored settings.
+
+| Endpoint | Behavior |
+| --- | --- |
+| `GET /oauth2/authorize` | Validates `client_id`, `redirect_uri` (exact match; registered loopback HTTP callbacks accept any port), `response_type=code`, `scope`, PKCE (`S256` only) and federation parameters, then redirects to `/login` with the same query. An unknown client or unregistered redirect shows a 400 page; other errors redirect with `error` (`invalid_request`, `unauthorized_client`, `invalid_scope`) and `state`. Reserved scopes the client lacks are ignored; omitted scope means all client scopes. |
+| `GET/POST /login` | Local sign-in form ([dev_managed_login.go](../internal/cognito/dev_managed_login.go)); `login_hint` pre-fills the username. The password check is the one `USER_PASSWORD_AUTH` uses, so disabled, unconfirmed and reset-required users get its messages. Success redirects to `redirect_uri` with `code` and `state`. |
+| `POST /oauth2/token` | `authorization_code` and `refresh_token` grants; `client_secret_basic`, `client_secret_post`, or `client_id` alone for clients without a secret. Codes are single-use, last five minutes and bind client, redirect URI, scope, nonce, PKCE challenge and account revision. Returns access, ID (with `openid`) and refresh (code grant only) tokens with `expires_in`; the ID token carries `nonce`, `aud`, `token_use=id` and boolean `email_verified`. Errors are 400 JSON: `invalid_request`, `invalid_client`, `invalid_grant`, `unauthorized_client` (`invalid_redirect`), `unsupported_grant_type`. |
+| `GET/POST /oauth2/userInfo` | Bearer access token with the `openid` scope; returns the attributes the client may read, selected by `profile`/`email`/`phone`, with string verification flags. Bad requests return 400 and bad tokens 401 with `WWW-Authenticate`. API-issued access tokens (no `openid`) are refused, as in Cognito. |
+| `POST /oauth2/revoke` | Revokes a refresh token and its access tokens; shares one implementation with RevokeToken. Unknown or revoked tokens return 200; access/ID tokens return `unsupported_token_type`; bad client authentication returns 401 `invalid_client`. |
+| `GET /logout` | `client_id` with a registered `logout_uri` redirects there; the `redirect_uri`/`response_type` form returns to sign-in. Tokens stay valid, as in Cognito. |
+
+Deviations and gaps:
+
+- No user pool domain. Cognito serves these endpoints on a prefix or custom
+  domain; EventBus serves them for every pool at `--issuer-base`, and
+  CreateUserPoolDomain is unsupported. Point the relying party at discovery.
+- No managed-login session cookie: every authorization shows the form,
+  `prompt=none` returns `login_required`, and `/logout` only redirects.
+- The form presents no challenges. A user who must set a new password or
+  answer software MFA gets an explicit error naming the challenge; complete it
+  through the API first.
+- Federation is not emulated. `identity_provider` other than `COGNITO`,
+  `idp_identifier`, and SupportedIdentityProviders other than `COGNITO` are
+  rejected rather than ignored. The `resource` parameter is rejected.
+- Only the `code` flow: `response_type=token` and `implicit` /
+  `client_credentials` flows are refused (`unauthorized_client` or
+  InvalidParameterException), and discovery advertises `["code"]`.
+- No branding, localization (`lang`), passkeys or passwordless sign-in.
+  `acr_values`, `max_age` and `lang` are ignored.
+
+AWS references: [authorize](https://docs.aws.amazon.com/cognito/latest/developerguide/authorization-endpoint.html),
+[login](https://docs.aws.amazon.com/cognito/latest/developerguide/login-endpoint.html),
+[token](https://docs.aws.amazon.com/cognito/latest/developerguide/token-endpoint.html),
+[userInfo](https://docs.aws.amazon.com/cognito/latest/developerguide/userinfo-endpoint.html),
+[revoke](https://docs.aws.amazon.com/cognito/latest/developerguide/revocation-endpoint.html),
+[logout](https://docs.aws.amazon.com/cognito/latest/developerguide/logout-endpoint.html),
+[PKCE](https://docs.aws.amazon.com/cognito/latest/developerguide/using-pkce-in-authorization-code.html),
+[domains](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-assign-domain.html),
+[ID token](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-using-the-id-token.html).
+
 ## Explicit limits
 
 Selected unsupported non-default provisioning settings return
-InvalidParameterException before mutation: OAuth/hosted login/federation,
+InvalidParameterException before mutation: OAuth flows other than `code`,
+identity providers other than `COGNITO`,
 analytics/threat protection, device/passkey/passwordless/USER_AUTH modes,
 AWS LambdaConfig ARNs, native email/SMS delivery configuration or message/link
 templates, pool MFA configuration other than OFF, custom invitation templates,
@@ -245,7 +309,7 @@ Session, ForceAliasCreation, risk/analytics input and pre-signup ValidationData
 are also rejected. ClientMetadata is accepted without adding unconfigured
 workflow triggers.
 
-UpdateUserPool/UpdateUserPoolClient, IAM enforcement, cloud delivery and other
+UpdateUserPool/UpdateUserPoolClient, user pool domains, IAM enforcement, cloud delivery and other
 unlisted APIs remain unsupported. These contracts describe the tested local
 subset; SDK proofs are not cloud parity comparisons.
 

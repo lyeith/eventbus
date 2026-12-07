@@ -119,6 +119,11 @@ and [ticket ownership](ISSUE-TRIAGE.md).
   without client secrets.
   Store bootstrap owns one transaction for schema/identity/verification setup;
   the `dev_seed_store.go` adapter uses the native credential owner.
+  Managed login: `oauth.go` owns discovery, authorization validation, codes,
+  token/userInfo/revoke/logout and calls the shared password check and token
+  minting in `auth.go`; `dev_managed_login.go` is only the local sign-in form.
+  `server` routes `/oauth2/*`, `/login`, `/logout` and discovery to Cognito
+  before AWS protocol selection.
 - `gateway` consumes REQUEST authorizers through AWS Lambda Invoke HTTP.
   `iam.go` owns one native SigV4 verifier; `iam_signing.go` parses header/query
   metadata. `iam_credentials.go` publishes immutable signing/identity/permission
