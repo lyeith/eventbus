@@ -228,6 +228,7 @@ func poolPasswordPolicyResponse(policy *PasswordPolicy) map[string]interface{} {
 type createUserPoolClientRequest struct {
 	devCreateUserPoolClientFields
 	clientValidityRequest
+	clientOAuthRequest
 	ClientSecret        *string  `json:"ClientSecret"`
 	ReadAttributes      []string `json:"ReadAttributes"`
 	WriteAttributes     []string `json:"WriteAttributes"`
@@ -259,6 +260,11 @@ func (s *Handler) handleCreateUserPoolClient(w http.ResponseWriter, r *http.Requ
 	validity, err := normalizeClientValidity(req.clientValidityRequest)
 	if err != nil {
 		cognitoJSONError(w, 400, "InvalidParameterException", err.Error())
+		return
+	}
+	oauth, err := normalizeClientOAuth(req.clientOAuthRequest)
+	if err != nil {
+		writeOAuthConfigError(w, err)
 		return
 	}
 	p, err := s.cognito.LookupPool(r.Context(), req.UserPoolID)
@@ -305,7 +311,7 @@ func (s *Handler) handleCreateUserPoolClient(w http.ResponseWriter, r *http.Requ
 		}
 		secret = *req.ClientSecret
 	}
-	c := &CognitoClient{ID: id, PoolID: req.UserPoolID, Name: req.ClientName, Secret: secret, ExplicitAuthFlows: flows, AuthSessionValidity: minutes, Native: req.ClientID == "", TokenValidity: validity, ReadAttributes: reads, WriteAttributes: writes}
+	c := &CognitoClient{ID: id, PoolID: req.UserPoolID, Name: req.ClientName, Secret: secret, ExplicitAuthFlows: flows, AuthSessionValidity: minutes, Native: req.ClientID == "", TokenValidity: validity, ReadAttributes: reads, WriteAttributes: writes, OAuth: oauth}
 	if req.ClientID != "" && req.AccessTokenValidity == nil && req.IdTokenValidity == nil && req.RefreshTokenValidity == nil && req.TokenValidityUnits == nil {
 		c.TokenValidity = nil
 	}

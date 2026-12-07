@@ -34,7 +34,8 @@ func TestNativeUnsupportedSettingsFailBeforeMutation(t *testing.T) {
 	require.NoError(t, env.store.db.QueryRow(`SELECT COUNT(*) FROM pools`).Scan(&pools))
 	require.Equal(t, 1, pools)
 	clientCases := []map[string]any{
-		{"EnableTokenRevocation": false}, {"AllowedOAuthFlowsUserPoolClient": true},
+		{"EnableTokenRevocation": false},
+		{"AllowedOAuthFlows": []string{"implicit"}}, {"SupportedIdentityProviders": []string{"Google"}},
 		{"PreventUserExistenceErrors": "ENABLED"},
 		{"RefreshTokenRotation": map[string]any{"Feature": "ENABLED"}},
 		{"ExplicitAuthFlows": []string{"ALLOW_USER_AUTH"}},

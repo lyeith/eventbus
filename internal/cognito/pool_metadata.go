@@ -228,6 +228,7 @@ func clientResponse(c *CognitoClient) map[string]any {
 	if c.WriteAttributes != nil {
 		out["WriteAttributes"] = c.WriteAttributes
 	}
+	c.OAuth.response(out)
 	return out
 }
 

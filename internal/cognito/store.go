@@ -145,6 +145,8 @@ func (s *CognitoStore) bootstrap() error {
 			jti TEXT PRIMARY KEY,
 			revoked_at INTEGER NOT NULL
 		)`,
+		authorizationCodesTable,
+		`CREATE INDEX IF NOT EXISTS idx_authorization_codes_expires_at ON authorization_codes(expires_at)`,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -301,6 +303,9 @@ func (s *CognitoStore) DeletePool(ctx context.Context, poolID string) (bool, err
 	if _, err := tx.ExecContext(ctx, `DELETE FROM signing_keys WHERE pool_id = ?`, poolID); err != nil {
 		return false, err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM authorization_codes WHERE pool_id = ?`, poolID); err != nil {
+		return false, err
+	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM pools WHERE id = ?`, poolID)
 	if err != nil {
 		return false, err
@@ -385,6 +390,7 @@ type CognitoClient struct {
 	Secret              string
 	ExplicitAuthFlows   []string
 	AuthSessionValidity int
+	OAuth               *ClientOAuthConfig
 }
 
 // LookupClient returns the client row keyed on id. Returns sql.ErrNoRows if

@@ -4,13 +4,14 @@
 package cognito
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"database/sql"
 	"encoding/base32"
 	"errors"
+	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/rs/zerolog/log"
 )
@@ -268,23 +269,38 @@ func (s *Handler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 		cognitoJSONError(w, http.StatusBadRequest, "UnauthorizedException", "Invalid client credentials")
 		return
 	}
-	claims, err := VerifyRefreshToken(r.Context(), s.cognito, s.issuerBase, req.ClientID, req.Token)
-	if err != nil {
-		if strings.Contains(err.Error(), "token_use") {
-			cognitoJSONError(w, http.StatusBadRequest, "UnsupportedTokenTypeException", "Only refresh tokens can be revoked")
-			return
-		}
+	switch err := s.revokeRefreshGrant(r.Context(), client, req.Token); {
+	case err == nil:
+		cognitoJSONResponse(w, http.StatusOK, map[string]interface{}{})
+	case errors.Is(err, errUnsupportedTokenType):
+		cognitoJSONError(w, http.StatusBadRequest, "UnsupportedTokenTypeException", "Only refresh tokens can be revoked")
+	case errors.Is(err, errRefreshTokenRefused):
 		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Invalid token")
-		return
+	default:
+		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
+	}
+}
+
+var errUnsupportedTokenType = errors.New("only refresh tokens can be revoked")
+
+// revokeRefreshGrant is the one refresh-token revocation for RevokeToken and
+// the /oauth2/revoke endpoint. After signature verification, an access or ID
+// token is an unsupported type; a refresh token of another client is refused.
+// Revoking the grant's jti also revokes the access tokens minted from it.
+func (s *Handler) revokeRefreshGrant(ctx context.Context, client *CognitoClient, token string) error {
+	claims, err := verifyIssuedToken(ctx, s.cognito, s.issuerBase, token)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errRefreshTokenRefused, err)
+	}
+	if tokenUse, _ := claims["token_use"].(string); tokenUse != "refresh" {
+		return errUnsupportedTokenType
+	}
+	if clientID, _ := claims["client_id"].(string); clientID != client.ID {
+		return errRefreshTokenRefused
 	}
 	grant, err := grantOf(claims)
 	if err != nil {
-		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Invalid token")
-		return
+		return errRefreshTokenRefused
 	}
-	if err := s.cognito.RevokeRefreshToken(r.Context(), grant.OriginJTI); err != nil {
-		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
-		return
-	}
-	cognitoJSONResponse(w, http.StatusOK, map[string]interface{}{})
+	return s.cognito.RevokeRefreshToken(ctx, grant.OriginJTI)
 }

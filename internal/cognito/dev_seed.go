@@ -45,6 +45,38 @@ type CognitoSeedClient struct {
 	IdTokenValidity      *int                `yaml:"id_token_validity"`
 	RefreshTokenValidity *int                `yaml:"refresh_token_validity"`
 	TokenValidityUnits   *TokenValidityUnits `yaml:"token_validity_units"`
+	OAuth                *CognitoSeedOAuth   `yaml:"oauth"`
+}
+
+// CognitoSeedOAuth supplies the native client OAuth settings for managed
+// login. The same core validation applies as to CreateUserPoolClient. With
+// the block present, allowed_oauth_flows_user_pool_client defaults to true
+// and supported_identity_providers to [COGNITO]; omitting the block on
+// reapplication keeps the stored settings.
+type CognitoSeedOAuth struct {
+	AllowedOAuthFlowsUserPoolClient *bool    `yaml:"allowed_oauth_flows_user_pool_client"`
+	AllowedOAuthFlows               []string `yaml:"allowed_oauth_flows"`
+	AllowedOAuthScopes              []string `yaml:"allowed_oauth_scopes"`
+	CallbackURLs                    []string `yaml:"callback_urls"`
+	LogoutURLs                      []string `yaml:"logout_urls"`
+	DefaultRedirectURI              string   `yaml:"default_redirect_uri"`
+	SupportedIdentityProviders      []string `yaml:"supported_identity_providers"`
+}
+
+func (seed *CognitoSeedOAuth) config() (*ClientOAuthConfig, error) {
+	enabled := true
+	if seed.AllowedOAuthFlowsUserPoolClient != nil {
+		enabled = *seed.AllowedOAuthFlowsUserPoolClient
+	}
+	providers := seed.SupportedIdentityProviders
+	if providers == nil {
+		providers = []string{identityProviderLocal}
+	}
+	return normalizeClientOAuth(clientOAuthRequest{
+		AllowedOAuthFlowsUserPoolClient: &enabled, AllowedOAuthFlows: seed.AllowedOAuthFlows,
+		AllowedOAuthScopes: seed.AllowedOAuthScopes, CallbackURLs: seed.CallbackURLs, LogoutURLs: seed.LogoutURLs,
+		DefaultRedirectURI: seed.DefaultRedirectURI, SupportedIdentityProviders: providers,
+	})
 }
 
 // CognitoSeedUser can supply a deterministic base32 TOTP secret. With a
@@ -159,6 +191,13 @@ func ApplyCognitoSeed(ctx context.Context, store *CognitoStore, seed *CognitoSee
 			client.Secret = c.Secret
 			if validity != nil {
 				client.TokenValidity = validity
+			}
+			if c.OAuth != nil {
+				oauth, err := c.OAuth.config()
+				if err != nil {
+					return fmt.Errorf("client %q oauth: %w", c.ID, err)
+				}
+				client.OAuth = oauth
 			}
 			if err := store.SaveClient(ctx, client); err != nil {
 				return fmt.Errorf("upsert client %q: %w", c.ID, err)

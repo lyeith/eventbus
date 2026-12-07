@@ -22,6 +22,9 @@ type MessagingHandler interface {
 type CognitoHandler interface {
 	ActionHandler
 	ServeJWKS(http.ResponseWriter, *http.Request)
+	ServeOpenIDConfiguration(http.ResponseWriter, *http.Request)
+	// ServeManagedLogin owns /oauth2/*, /login and /logout.
+	ServeManagedLogin(http.ResponseWriter, *http.Request)
 }
 
 type SESHandler interface {
@@ -140,6 +143,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "cognito store not configured", http.StatusServiceUnavailable)
 		} else {
 			s.services.Cognito.ServeJWKS(w, r)
+		}
+		return
+	}
+	if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/.well-known/openid-configuration") {
+		if s.services.Cognito == nil {
+			http.Error(w, "cognito store not configured", http.StatusServiceUnavailable)
+		} else {
+			s.services.Cognito.ServeOpenIDConfiguration(w, r)
+		}
+		return
+	}
+	// Managed login uses browser redirects and form posts, never X-Amz-Target.
+	if r.URL.Path == "/login" || r.URL.Path == "/logout" || strings.HasPrefix(r.URL.Path, "/oauth2/") {
+		if s.services.Cognito == nil {
+			http.Error(w, "cognito store not configured", http.StatusServiceUnavailable)
+		} else {
+			s.services.Cognito.ServeManagedLogin(w, r)
 		}
 		return
 	}
