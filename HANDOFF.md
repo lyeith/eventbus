@@ -1,5 +1,21 @@
 # Handoff
 
+Released v0.24.0 on 2026-12-08:
+https://github.com/lyeith/eventbus/releases/tag/v0.24.0
+Exact tag source a86d91b72042ec3b61c0db893108a7dc56cda991.
+https://github.com/lyeith/eventbus/actions/runs/47984341343
+
+Changes:
+- 0354430 shares the password, grant and token-minting checks.
+- fa5a30f adds managed login OAuth 2.0 and OIDC endpoints.
+- 59149ed proves managed login with go-oidc and x/oauth2.
+- a86d91b documents coverage and gaps.
+
+Known flake: TestConsumerOwnershipFailureFencesAllPollersAndJoinsActualCleanup
+failed once in a full local `go test -race ./...` on a loaded laptop (5 s
+cleanup wait) and passed 5/5 alone; CI passed.
+
+## Earlier: v0.23.0
 Released v0.23.0 on 2026-11-25:
 https://github.com/lyeith/eventbus/releases/tag/v0.23.0
 Exact tag source 2a8b22bc2334590b22e4bf977719beebc2ea3604.

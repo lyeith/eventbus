@@ -2,10 +2,11 @@
 
 Canonical SSD checkout /home/spite/Projects/eventbus, main.
 
-[v0.23.0](https://github.com/lyeith/eventbus/releases/tag/v0.23.0) is public and
-latest. Source 2a8b22bc2334590b22e4bf977719beebc2ea3604 passed CI 45557958852.
-All eight Linux/macOS service and gateway binaries match SHA256SUMS from the
-public release downloads. Temporary release and test resources are removed.
+[v0.24.0](https://github.com/lyeith/eventbus/releases/tag/v0.24.0) is public and
+latest. Source a86d91b72042ec3b61c0db893108a7dc56cda991 passed CI 47984341343.
+The public darwin-arm64 download matches SHA256SUMS. v0.24.0 adds Cognito managed
+login (OIDC discovery, authorization code with PKCE, token, userInfo, revoke,
+logout); see docs/COGNITO.md. Temporary release resources are removed.
 
 Local delivery coverage:
 - SQS mapping Create/Get/List/Update/Delete and tags; filter-based removal,
