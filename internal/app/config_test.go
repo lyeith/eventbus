@@ -37,6 +37,7 @@ func TestCLIConfigDefaultsAndOverrides(t *testing.T) {
 			require.Equal(t, "us-east-1", c.region)
 			require.Equal(t, "000000000000", c.accountID)
 			require.Equal(t, "http://localhost:4100", c.issuerBase)
+			require.False(t, c.issuerFromBoundPort)
 			require.Empty(t, c.jwksBase)
 			require.Empty(t, c.cognitoTriggers)
 			require.Empty(t, c.lambdaFunctions)
@@ -67,6 +68,14 @@ func TestCLIConfigDefaultsAndOverrides(t *testing.T) {
 			require.Equal(t, "deliveries.jsonl", c.sqsDeliveryLog)
 			require.Equal(t, "ses.yaml", c.sesConfig)
 			require.True(t, c.debug)
+		}},
+		{"free port issuer follows the bound port", []string{"--port", "0"}, func(t *testing.T, c config) {
+			require.Equal(t, 0, c.port)
+			require.True(t, c.issuerFromBoundPort)
+		}},
+		{"free port keeps an explicit issuer", []string{"--port", "0", "--issuer-base", "http://localhost:4100"}, func(t *testing.T, c config) {
+			require.Equal(t, "http://localhost:4100", c.issuerBase)
+			require.False(t, c.issuerFromBoundPort)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

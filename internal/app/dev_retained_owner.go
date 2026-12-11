@@ -58,7 +58,8 @@ func loadRetainedFunctions(filename, workDir string, retained *devquiescence.Coo
 	return lambdaservice.NewService(recipe, workDir)
 }
 
-func newRetainedHTTP(owner *devquiescence.Coordinator, router http.Handler, callbackPort int, cleanup http.Handler) (http.Handler, *devRetainedHTTP) {
+// The callback server serves the socket listenEventBus bound on loopback.
+func newRetainedHTTP(owner *devquiescence.Coordinator, router http.Handler, cleanup http.Handler) (http.Handler, *devRetainedHTTP) {
 	if cleanup == nil {
 		cleanup = retainedCleanupHandler(router)
 	}
@@ -72,7 +73,6 @@ func newRetainedHTTP(owner *devquiescence.Coordinator, router http.Handler, call
 		source.ServeHTTP(w, r)
 	})
 	callbacks := &http.Server{
-		Addr:        fmt.Sprintf("127.0.0.1:%d", callbackPort),
 		Handler:     owner.Wrap(devquiescence.Callback, router, cleanup),
 		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 16,
 	}
@@ -167,12 +167,12 @@ func retainedSQSDeletion(action string) bool {
 	}
 }
 
-func (listener *eventBusListener) httpServers() []*http.Server {
-	servers := []*http.Server{listener.server}
+func (listener *eventBusListener) ingress() []eventBusIngress {
+	ingress := []eventBusIngress{{listener.server, listener.sockets.aws}}
 	if listener.devRetained != nil {
-		servers = append(servers, listener.devRetained.callbacks)
+		ingress = append(ingress, eventBusIngress{listener.devRetained.callbacks, listener.sockets.callbacks})
 	}
-	return servers
+	return ingress
 }
 func (listener *eventBusListener) joinRetained(ctx context.Context) error {
 	if listener.devRetained == nil {
@@ -191,8 +191,8 @@ func (listener *eventBusListener) joinRetained(ctx context.Context) error {
 	// reads/writes, then join the envelopes themselves. Never infer that socket
 	// closure means a received SNS publication has stopped.
 	var transportErrs []error
-	for _, server := range listener.httpServers() {
-		transportErrs = append(transportErrs, server.Close())
+	for _, owned := range listener.ingress() {
+		transportErrs = append(transportErrs, owned.server.Close())
 	}
 	remoteErr := listener.devRetained.owner.AbandonRemoteSources()
 	_, joinedErr := listener.devRetained.owner.Quiesce(context.WithoutCancel(ctx))

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -53,7 +54,22 @@ func run(ctx context.Context, cfg config) (resultErr error) {
 	}
 	log.Logger = log.Output(zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: "15:04:05"})
 
-	broker := messaging.NewBroker(cfg.region, cfg.accountID, cfg.port)
+	sockets, err := listenEventBus(cfg)
+	if err != nil {
+		return err
+	}
+	listenerOwns := false
+	defer func() {
+		if !listenerOwns {
+			resultErr = errors.Join(resultErr, sockets.Close())
+		}
+	}()
+	port := boundPort(sockets.aws)
+	if cfg.issuerFromBoundPort {
+		cfg.issuerBase = "http://localhost:" + strconv.Itoa(port)
+	}
+
+	broker := messaging.NewBroker(cfg.region, cfg.accountID, port)
 	firehoseManager := firehose.NewFirehoseManagerWithS3Credentials(cfg.region, cfg.accountID, cfg.s3Endpoint, firehose.S3Credentials{
 		AccessKeyID: cfg.s3AccessKey, SecretAccessKey: cfg.s3SecretKey, SessionToken: cfg.s3SessionToken,
 	})
@@ -73,7 +89,6 @@ func run(ctx context.Context, cfg config) (resultErr error) {
 		return fmt.Errorf("failed to open cognito store: %w", err)
 	}
 	owned := &eventBusLifecycle{store: cognitoStore, firehose: firehoseManager}
-	listenerOwns := false
 	defer func() {
 		if !listenerOwns {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -355,7 +370,6 @@ func run(ctx context.Context, cfg config) (resultErr error) {
 	}
 
 	httpServer := &http.Server{
-		Addr:           fmt.Sprintf(":%d", cfg.port),
 		Handler:        router,
 		ReadTimeout:    30 * time.Second,
 		WriteTimeout:   30 * time.Second,
@@ -365,15 +379,15 @@ func run(ctx context.Context, cfg config) (resultErr error) {
 
 	var devHTTP *devRetainedHTTP
 	if retained != nil {
-		httpServer.Addr = fmt.Sprintf("127.0.0.1:%d", cfg.port)
 		httpServer.WriteTimeout = 0 // Controls use their explicit bounded deadline, up to five minutes.
 		cleanup, err := retainedCleanupInvocations(retained, functions, cfg.retainedCleanupFunctions, cfg.region, cfg.accountID, router)
 		if err != nil {
 			return fmt.Errorf("configure retained cleanup targets: %w", err)
 		}
-		httpServer.Handler, devHTTP = newRetainedHTTP(retained, router, cfg.retainedCallbackPort, cleanup)
+		httpServer.Handler, devHTTP = newRetainedHTTP(retained, router, cleanup)
 	}
 	shutdown := newEventBusListener(httpServer, owned, cfg.shutdownTimeout)
+	shutdown.sockets = sockets
 	shutdown.devRetained = devHTTP
 	shutdown.shutdownPolicy = cfg.shutdownPolicy
 	listenerOwns = true

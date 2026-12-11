@@ -72,7 +72,7 @@ func TestRetainedSESPixelGETIsCountedAndFenced(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	router := withDevSES(http.NotFoundHandler(), &devSESOutcomeProbe{}, pixel)
-	ingress, retained := newRetainedHTTP(owner, router, 4101, nil)
+	ingress, retained := newRetainedHTTP(owner, router, nil)
 	request := func() *http.Request {
 		return httptest.NewRequest(http.MethodGet, ses.DevTrackingPixelPrefix+"token.gif", nil)
 	}

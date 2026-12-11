@@ -23,6 +23,7 @@ type config struct {
 	lambdaFunctions           string
 	workDir                   string
 	issuerBase                string
+	issuerFromBoundPort       bool // --port 0 without --issuer-base: http://localhost:<bound port>.
 	jwksBase                  string
 	cognitoPools              string
 	cognitoTriggers           string
@@ -48,7 +49,7 @@ type config struct {
 // readConfig accepts an owned FlagSet so CLI parsing does not mutate Go's
 // process-global flags. The CLI uses ExitOnError to preserve exit behavior.
 func readConfig(flags *flag.FlagSet, args []string) (config, error) {
-	port := flags.Int("port", 4100, "Port to listen on")
+	port := flags.Int("port", 4100, "Port to listen on (0 picks a free port; the 'EventBus ready' log line reports it)")
 	shutdownPolicy := flags.String("shutdown-policy", string(devShutdownGraceful), "Final shutdown: graceful or discard-pending (cancel pending Lambda Events and target admissions; join active handlers)")
 	shutdownTimeout := flags.Duration("shutdown-timeout", 30*time.Second, "Positive final shutdown budget, including accepted async retries and active handlers")
 	retainedCallbackPort := flags.Int("retained-owner-callback-port", 0, "Opt-in exclusive retained-owner mode: trusted callback loopback port (0 disables)")
@@ -65,8 +66,9 @@ func readConfig(flags *flag.FlagSet, args []string) (config, error) {
 	// Cognito dev service flags. The `iss` claim emitted in tokens is
 	// `<issuer-base>/<pool-id>`; JWKS is served at
 	// `<jwks-base>/<pool-id>/.well-known/jwks.json`. Both default to the
-	// same value so plain local works without flags.
-	issuerBase := flags.String("issuer-base", "http://localhost:4100", "Base URL for Cognito 'iss' claim and JWKS path")
+	// same value so plain local works without flags. With --port 0 nobody can
+	// know the port in advance, so an omitted issuer base follows the bound one.
+	issuerBase := flags.String("issuer-base", "http://localhost:4100", "Base URL for Cognito 'iss' claim and JWKS path (with --port 0: http://localhost:<bound port>)")
 	jwksBase := flags.String("jwks-base", "", "Base URL for JWKS endpoints (defaults to --issuer-base)")
 	cognitoPools := flags.String("cognito-pools", "", "Path to cognito_pools.yaml (optional seed file)")
 	cognitoTriggers := flags.String("cognito-triggers", "", "Application-owned Cognito custom trigger YAML (relative to --work-dir)")
@@ -112,11 +114,14 @@ func readConfig(flags *flag.FlagSet, args []string) (config, error) {
 	if math.IsNaN(*snsRetryDelayScale) || *snsRetryDelayScale <= 0 || *snsRetryDelayScale > 1 {
 		return config{}, fmt.Errorf("sns-retry-delay-scale must be greater than zero and at most one")
 	}
+	issuerBaseSet := false
+	flags.Visit(func(option *flag.Flag) { issuerBaseSet = issuerBaseSet || option.Name == "issuer-base" })
 
 	cfg := config{
 		retainedCallbackPort:      *retainedCallbackPort,
 		retainedCleanupFunctions:  *retainedCleanupFunctions,
 		port:                      *port,
+		issuerFromBoundPort:       *port == 0 && !issuerBaseSet,
 		shutdownPolicy:            devShutdownPolicy(*shutdownPolicy),
 		shutdownTimeout:           *shutdownTimeout,
 		region:                    *region,

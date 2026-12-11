@@ -7,6 +7,7 @@ import (
 
 type cliConfig struct {
 	port                int
+	portSet             bool
 	configuration       string
 	frontendDir         string
 	frontendProxy       string
@@ -21,7 +22,7 @@ type cliConfig struct {
 // An owned FlagSet keeps parsing independent of process-global flags.
 func readCLIConfig(flags *flag.FlagSet, args []string) (cliConfig, error) {
 	var cfg cliConfig
-	flags.IntVar(&cfg.port, "port", 0, "override listener port")
+	flags.IntVar(&cfg.port, "port", 0, "override listener port (an explicit 0 picks a free port; the ready log line reports it)")
 	flags.StringVar(&cfg.configuration, "config", "gateway.yaml", "application-owned gateway fixture")
 	flags.StringVar(&cfg.frontendDir, "frontend-dir", "", "static frontend SPA directory")
 	flags.StringVar(&cfg.frontendProxy, "frontend-proxy", "", "frontend development server URL")
@@ -36,7 +37,10 @@ func readCLIConfig(flags *flag.FlagSet, args []string) (cliConfig, error) {
 		return cliConfig{}, fmt.Errorf("unexpected positional arguments: %q", flags.Args())
 	}
 	flags.Visit(func(option *flag.Flag) {
-		if option.Name == "retained-owner-continuation-port" {
+		switch option.Name {
+		case "port":
+			cfg.portSet = true
+		case "retained-owner-continuation-port":
 			cfg.continuationPortSet = true
 		}
 	})

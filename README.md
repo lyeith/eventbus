@@ -28,6 +28,21 @@ Point the selected app SDK clients at that endpoint, using local credentials and
 `us-east-1`. Stop with Ctrl-C or SIGTERM. The default port is `4100`;
 `./eventbus --help` lists all flags.
 
+Once its listeners are bound, EventBus writes one line to stderr:
+
+```text
+10:15:42 INF EventBus ready port=14100 retained_owner_callback_port=0
+```
+
+Each field is named after its flag and holds the bound port; 0 means that
+listener is off. A harness can start with `--port 0` and read the port from this
+line instead of picking a free port that another process can take first. With
+`--port 0` and no `--issuer-base`, the Cognito issuer is `http://localhost:<port>`,
+which `/health` reports as `cognito_issuer`. Console colors wrap the time, level,
+message and field names, never values; `NO_COLOR=1` turns them off.
+`eventbus-gateway -port 0` works the same way; its JSON ready line is
+`{"level":"info","port":14180,"retained_owner_continuation_port":0,"no_auth":false,"time":"…","message":"EventBus gateway ready"}`.
+
 - [Agent workflow](docs/AGENT-HARNESS.md): configure the app, seed resources,
   run consumers, inspect results and manage state.
 - [Retained-owner recovery](docs/RETAINED-OWNER.md): opt-in source/callback fencing,

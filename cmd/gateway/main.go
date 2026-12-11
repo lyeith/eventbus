@@ -50,7 +50,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	listeners, err := listenGateway(cfg.Port, cfg.RetainedOwnerContinuationPort, application, application.RetainedContinuationHandler())
+	port := cfg.Port
+	if options.portSet {
+		port = options.port // An explicit -port 0 asks the system for a free port.
+	}
+	listeners, err := listenGateway(port, cfg.RetainedOwnerContinuationPort, application, application.RetainedContinuationHandler())
 	if err != nil {
 		return errors.Join(err, application.Close())
 	}
@@ -64,7 +68,13 @@ func run() error {
 		servers = append(servers, owned.server)
 		go func(owned gatewayListener) { failure <- owned.server.Serve(owned.listener) }(owned)
 	}
-	logger.Info().Int("port", cfg.Port).Int("retained_owner_continuation_port", cfg.RetainedOwnerContinuationPort).Bool("no_auth", options.noAuth).Msg("EventBus gateway ready")
+	// The documented harness contract reports bound ports, so -port 0 reports
+	// the chosen one; the continuation port stays 0 when that listener is off.
+	var bound [2]int
+	for i, owned := range listeners {
+		bound[i] = owned.listener.Addr().(*net.TCPAddr).Port
+	}
+	logger.Info().Int("port", bound[0]).Int("retained_owner_continuation_port", bound[1]).Bool("no_auth", options.noAuth).Msg("EventBus gateway ready")
 	remaining := len(servers)
 	var serveErr error
 serving:

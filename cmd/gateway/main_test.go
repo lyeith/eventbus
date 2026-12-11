@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -389,5 +390,89 @@ func TestGatewayCLIStartupValidFlagsStillServeAndShutdown(t *testing.T) {
 	}
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The documented harness contract: start on -port 0, read the bound port from
+// the JSON ready line, then use it.
+func TestGatewayCLIPortZeroReportsTheBoundPort(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("production process cleanup and signals require Linux or Darwin")
+	}
+	directory := t.TempDir()
+	fixture := gatewayCLIStartupFixture(t, directory)
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(directory, "gateway.log")
+	output, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	command := exec.Command(executable, "-test.run=^TestGatewayCLIStartupProcess$", "--", "--config", fixture, "--port", "0")
+	command.Dir = directory
+	command.Env = append(os.Environ(), "EVENTBUS_GATEWAY_CLI_STARTUP_CHILD=1")
+	command.Stdout, command.Stderr = output, output
+	command.WaitDelay = time.Second
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	var waitErr error
+	go func() { waitErr = command.Wait(); close(exited) }()
+	t.Cleanup(func() { _ = command.Process.Kill(); <-exited })
+
+	type readyLine struct {
+		Message          string `json:"message"`
+		Port             int    `json:"port"`
+		ContinuationPort *int   `json:"retained_owner_continuation_port"`
+	}
+	var ready readyLine
+	deadline := time.Now().Add(10 * time.Second)
+	for ready.Message == "" {
+		data, _ := os.ReadFile(logPath)
+		for _, line := range bytes.Split(data, []byte("\n")) {
+			var entry readyLine
+			if json.Unmarshal(line, &entry) == nil && entry.Message == "EventBus gateway ready" {
+				ready = entry
+			}
+		}
+		select {
+		case <-exited:
+			t.Fatalf("gateway exited before its ready line: %v; %s", waitErr, data)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("gateway logged no ready line: %s", data)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ready.Port == 0 || ready.ContinuationPort == nil || *ready.ContinuationPort != 0 {
+		t.Fatalf("ready line did not report the bound ports: %+v", ready)
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	defer client.CloseIdleConnections()
+	response, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/health", ready.Port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, 1024))
+	_ = response.Body.Close()
+	if err != nil || response.StatusCode != http.StatusOK || !bytes.Contains(data, []byte(`"service":"eventbus-gateway"`)) {
+		t.Fatalf("reported port did not serve the gateway: %v; %d %s", err, response.StatusCode, data)
+	}
+	if err := command.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-exited:
+		if waitErr != nil {
+			t.Fatalf("gateway failed shutdown: %v", waitErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("gateway did not stop on SIGINT")
 	}
 }
