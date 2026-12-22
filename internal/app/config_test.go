@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/listen"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,6 +30,7 @@ func TestCLIConfigDefaultsAndOverrides(t *testing.T) {
 		check func(*testing.T, config)
 	}{
 		{"defaults", nil, func(t *testing.T, c config) {
+			require.False(t, c.host.IsSet())
 			require.Equal(t, 4100, c.port)
 			require.Equal(t, "http://localhost:9000", c.s3Endpoint)
 			require.Equal(t, "test", c.s3AccessKey)
@@ -37,7 +39,7 @@ func TestCLIConfigDefaultsAndOverrides(t *testing.T) {
 			require.Equal(t, "us-east-1", c.region)
 			require.Equal(t, "000000000000", c.accountID)
 			require.Equal(t, "http://localhost:4100", c.issuerBase)
-			require.False(t, c.issuerFromBoundPort)
+			require.False(t, c.issuerFromListener)
 			require.Empty(t, c.jwksBase)
 			require.Empty(t, c.cognitoTriggers)
 			require.Empty(t, c.lambdaFunctions)
@@ -71,11 +73,16 @@ func TestCLIConfigDefaultsAndOverrides(t *testing.T) {
 		}},
 		{"free port issuer follows the bound port", []string{"--port", "0"}, func(t *testing.T, c config) {
 			require.Equal(t, 0, c.port)
-			require.True(t, c.issuerFromBoundPort)
+			require.True(t, c.issuerFromListener)
+		}},
+		{"host issuer follows the listener", []string{"--host", "127.0.0.1"}, func(t *testing.T, c config) {
+			require.Equal(t, listen.Loopback, c.host)
+			require.Equal(t, 4100, c.port)
+			require.True(t, c.issuerFromListener)
 		}},
 		{"free port keeps an explicit issuer", []string{"--port", "0", "--issuer-base", "http://localhost:4100"}, func(t *testing.T, c config) {
 			require.Equal(t, "http://localhost:4100", c.issuerBase)
-			require.False(t, c.issuerFromBoundPort)
+			require.False(t, c.issuerFromListener)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

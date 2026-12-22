@@ -13,6 +13,7 @@ internal/
   devcapture/            Harness JSONL append/sync, failure and file ownership
   devactivity/           Optional typed source/descendant ownership ports
   devquiescence/         Retained-owner fence, source leases, cleanup and resumable generations
+  listen/                The -host flag: which address listeners bind and the origin that reaches it
   localexec/             Shared process groups, descendant cleanup and capped output
   gateway/               REQUEST/IAM request authentication and HTTP/Lambda proxy
   lambda/                App-owned multi-language execution, Invoke/Runtime API and child lifetime

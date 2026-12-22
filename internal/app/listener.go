@@ -9,11 +9,11 @@ import (
 	"os"
 	"os/signal"
 	"slices"
-	"strconv"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/listen"
 	"github.com/rs/zerolog/log"
 )
 
@@ -180,17 +180,17 @@ type eventBusSockets struct {
 }
 
 func listenEventBus(cfg config) (eventBusSockets, error) {
-	host := "" // All interfaces, as before; the retained profile stays on loopback.
+	host := cfg.host
 	if cfg.retainedCallbackPort != 0 {
-		host = "127.0.0.1"
+		host = listen.Loopback
 	}
-	aws, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(cfg.port)))
+	aws, err := host.Listen(cfg.port)
 	if err != nil {
 		return eventBusSockets{}, err
 	}
 	sockets := eventBusSockets{aws: aws}
 	if cfg.retainedCallbackPort != 0 {
-		if sockets.callbacks, err = net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.retainedCallbackPort))); err != nil {
+		if sockets.callbacks, err = listen.Loopback.Listen(cfg.retainedCallbackPort); err != nil {
 			return eventBusSockets{}, errors.Join(err, aws.Close())
 		}
 	}

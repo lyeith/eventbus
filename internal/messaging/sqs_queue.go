@@ -89,7 +89,7 @@ func defaultQueueAttributes() map[string]string {
 }
 func newQueue(b *Broker, name string, attrs, tags map[string]string) *Queue {
 	now := time.Now()
-	q := &Queue{Name: name, ARN: fmt.Sprintf("arn:aws:sqs:%s:%s:%s", b.region, b.accountID, name), URL: fmt.Sprintf("http://localhost:%d/queue/%s", b.port, name), messages: make([]*Message, 0), inFlight: make(map[string]*Message), Attributes: attrs, Tags: tags, CreatedTimestamp: now, LastModifiedTimestamp: now, receipts: make(map[string]sqsReceipt), dedup: make(map[string]sqsDedupEntry), attempts: make(map[string]sqsReceiveAttempt), notify: make(chan struct{})}
+	q := &Queue{Name: name, ARN: fmt.Sprintf("arn:aws:sqs:%s:%s:%s", b.region, b.accountID, name), URL: b.origin + "/queue/" + name, messages: make([]*Message, 0), inFlight: make(map[string]*Message), Attributes: attrs, Tags: tags, CreatedTimestamp: now, LastModifiedTimestamp: now, receipts: make(map[string]sqsReceipt), dedup: make(map[string]sqsDedupEntry), attempts: make(map[string]sqsReceiveAttempt), notify: make(chan struct{})}
 	q.cond = sync.NewCond(&q.mu)
 	q.devCustody = newDevQueueCustodyLocked(b)
 	applyQueueDurationsLocked(q)

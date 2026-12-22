@@ -15,6 +15,7 @@ import (
 
 	"github.com/lyeith/eventbus/internal/devquiescence"
 	lambdaservice "github.com/lyeith/eventbus/internal/lambda"
+	"github.com/lyeith/eventbus/internal/listen"
 	"github.com/stretchr/testify/require"
 )
 
@@ -181,4 +182,13 @@ func TestRetainedCleanupFlagRequiresRetainedOwner(t *testing.T) {
 	require.ErrorContains(t, validateRetainedConfig(cfg), "retained-owner-callback-port")
 	cfg.port, cfg.retainedCallbackPort = 4100, 4101
 	require.NoError(t, validateRetainedConfig(cfg))
+}
+
+func TestRetainedOwnerRefusesAnotherHost(t *testing.T) {
+	cfg := runTestConfig(t)
+	cfg.port, cfg.retainedCallbackPort = 4100, 4101
+	cfg.host = listen.Loopback
+	require.NoError(t, validateRetainedConfig(cfg))
+	require.NoError(t, cfg.host.Set("::1"))
+	require.ErrorContains(t, validateRetainedConfig(cfg), "retained-owner mode listens on 127.0.0.1 only")
 }

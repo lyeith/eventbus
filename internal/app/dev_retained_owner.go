@@ -14,6 +14,7 @@ import (
 	"github.com/lyeith/eventbus/internal/awsprotocol"
 	"github.com/lyeith/eventbus/internal/devquiescence"
 	lambdaservice "github.com/lyeith/eventbus/internal/lambda"
+	"github.com/lyeith/eventbus/internal/listen"
 	"github.com/lyeith/eventbus/internal/server"
 )
 
@@ -36,6 +37,9 @@ func validateRetainedConfig(cfg config) error {
 	}
 	if cfg.retainedCallbackPort < 1 || cfg.retainedCallbackPort > 65535 || cfg.retainedCallbackPort == cfg.port {
 		return errors.New("retained-owner-callback-port must be 1..65535 and differ from port")
+	}
+	if cfg.host.IsSet() && cfg.host != listen.Loopback {
+		return fmt.Errorf("retained-owner mode listens on %s only", listen.Loopback)
 	}
 	if cfg.consumersFile != "" {
 		return errors.New("retained-owner mode does not support legacy consumers")

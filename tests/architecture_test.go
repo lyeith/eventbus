@@ -24,7 +24,7 @@ var ownerClasses = map[string]string{
 	"gateway": "gateway", "consumer": "consumer",
 	"cognitotrigger": "runner", "devquiescence": "coordinator",
 	"awsprotocol": "shared", "devcapture": "shared", "devactivity": "shared",
-	"localexec": "shared", "sqsevent": "shared", "testperf": "shared",
+	"listen": "shared", "localexec": "shared", "sqsevent": "shared", "testperf": "shared",
 	"s3delivery": "transport",
 }
 

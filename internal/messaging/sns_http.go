@@ -166,10 +166,10 @@ func (b *Broker) snsControlURL(endpoint, action string, params url.Values) strin
 	params.Set("Action", action)
 	params.Set("Version", "2010-03-31")
 	b.mu.RLock()
-	origin, transport := b.snsHTTPCallbackOrigin, b.snsHTTPTransport
+	listener, origin, transport := b.origin, b.snsHTTPCallbackOrigin, b.snsHTTPTransport
 	b.mu.RUnlock()
 	if origin == "" || transport == nil || !transport.Allows(endpoint) {
-		origin = "http://localhost:" + strconv.Itoa(b.port)
+		origin = listener
 	}
 	return strings.TrimRight(origin, "/") + "/?" + params.Encode()
 }

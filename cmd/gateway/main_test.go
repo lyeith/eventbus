@@ -18,6 +18,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lyeith/eventbus/internal/listen"
 )
 
 func TestShutdownReportsFailedDrainAndJoinsOwnedConsumers(t *testing.T) {
@@ -74,7 +76,7 @@ func TestGatewayPrivateListenerIsLoopbackAndOptional(t *testing.T) {
 		t.Fatal(err)
 	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
-	listeners, err := listenGateway(0, continuationPort, handler, handler)
+	listeners, err := listenGateway(listen.Host{}, 0, continuationPort, handler, handler)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,13 +88,21 @@ func TestGatewayPrivateListenerIsLoopbackAndOptional(t *testing.T) {
 	if len(listeners) != 2 || !listeners[1].listener.Addr().(*net.TCPAddr).IP.IsLoopback() {
 		t.Fatalf("private ingress must be separate loopback: %v", listeners)
 	}
-	ordinary, err := listenGateway(0, 0, handler, nil)
+	ordinary, err := listenGateway(listen.Host{}, 0, 0, handler, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ordinary[0].listener.Close()
-	if len(ordinary) != 1 {
-		t.Fatalf("ordinary mode listeners=%d", len(ordinary))
+	if len(ordinary) != 1 || !ordinary[0].listener.Addr().(*net.TCPAddr).IP.IsUnspecified() {
+		t.Fatalf("ordinary mode must listen once, on every address: %v", ordinary)
+	}
+	selected, err := listenGateway(listen.Loopback, 0, 0, handler, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer selected[0].listener.Close()
+	if address := selected[0].listener.Addr().(*net.TCPAddr); address.IP.String() != "127.0.0.1" {
+		t.Fatalf("-host 127.0.0.1 listens on %s", address)
 	}
 }
 
@@ -112,7 +122,7 @@ func TestGatewayPrivateBindFailureClosesPublicListener(t *testing.T) {
 	defer busyPrivate.Close()
 	privatePort := busyPrivate.Addr().(*net.TCPAddr).Port
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
-	listeners, err := listenGateway(publicPort, privatePort, handler, handler)
+	listeners, err := listenGateway(listen.Host{}, publicPort, privatePort, handler, handler)
 	if err == nil || len(listeners) != 0 {
 		t.Fatalf("busy private ingress was accepted: %v", err)
 	}
@@ -121,7 +131,7 @@ func TestGatewayPrivateBindFailureClosesPublicListener(t *testing.T) {
 		t.Fatalf("failed private bind leaked public listener: %v", err)
 	}
 	check.Close()
-	if _, err := listenGateway(0, privatePort, handler, nil); err == nil {
+	if _, err := listenGateway(listen.Host{}, 0, privatePort, handler, nil); err == nil {
 		t.Fatal("configured private ingress requires its retained handler")
 	}
 }
@@ -191,11 +201,11 @@ func TestShutdownJoinsBothGatewayListenersBeforeSharedOwnerClose(t *testing.T) {
 }
 
 func TestShutdownAfterOneGatewayServeFailureConsumesOnlyRemainingPeer(t *testing.T) {
-	listeners, err := listenGateway(0, 0, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), nil)
+	listeners, err := listenGateway(listen.Host{}, 0, 0, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	peer, err := listenGateway(0, 0, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), nil)
+	peer, err := listenGateway(listen.Host{}, 0, 0, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

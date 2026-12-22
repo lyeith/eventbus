@@ -43,6 +43,23 @@ message and field names, never values; `NO_COLOR=1` turns them off.
 `eventbus-gateway -port 0` works the same way; its JSON ready line is
 `{"level":"info","port":14180,"retained_owner_continuation_port":0,"no_auth":false,"time":"…","message":"EventBus gateway ready"}`.
 
+By default both commands listen on every address of the machine, so others on its
+network can reach them. Set `--host 127.0.0.1` unless a container or another
+machine has to connect:
+
+```sh
+./eventbus --host 127.0.0.1 --port 0
+```
+
+The command then listens on that address only; an address or port that it cannot
+bind is an error at startup. Set the flag with `--port 0` on macOS in particular:
+there, a listener on every address can be given a port that another program
+already holds on 127.0.0.1, and that program then receives the requests.
+
+The value is one IPv4 or IPv6 address, not a name. Queue URLs, SNS links and,
+without `--issuer-base`, the Cognito issuer name it instead of `localhost`. The
+ready line keeps its form.
+
 - [Agent workflow](docs/AGENT-HARNESS.md): configure the app, seed resources,
   run consumers, inspect results and manage state.
 - [Retained-owner recovery](docs/RETAINED-OWNER.md): opt-in source/callback fencing,

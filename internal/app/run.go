@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +19,7 @@ import (
 	"github.com/lyeith/eventbus/internal/eventsource"
 	"github.com/lyeith/eventbus/internal/firehose"
 	lambdaservice "github.com/lyeith/eventbus/internal/lambda"
+	"github.com/lyeith/eventbus/internal/listen"
 	"github.com/lyeith/eventbus/internal/messaging"
 	"github.com/lyeith/eventbus/internal/scheduler"
 	"github.com/lyeith/eventbus/internal/secrets"
@@ -65,11 +65,13 @@ func run(ctx context.Context, cfg config) (resultErr error) {
 		}
 	}()
 	port := boundPort(sockets.aws)
-	if cfg.issuerFromBoundPort {
-		cfg.issuerBase = "http://localhost:" + strconv.Itoa(port)
+	origin := cfg.host.Origin(port)
+	if cfg.issuerFromListener {
+		cfg.issuerBase = origin
 	}
 
 	broker := messaging.NewBroker(cfg.region, cfg.accountID, port)
+	broker.SetOrigin(origin)
 	firehoseManager := firehose.NewFirehoseManagerWithS3Credentials(cfg.region, cfg.accountID, cfg.s3Endpoint, firehose.S3Credentials{
 		AccessKeyID: cfg.s3AccessKey, SecretAccessKey: cfg.s3SecretKey, SessionToken: cfg.s3SessionToken,
 	})
@@ -164,7 +166,7 @@ func run(ctx context.Context, cfg config) (resultErr error) {
 				}},
 			},
 		})
-		if err := retained.SetCallbackOrigin(fmt.Sprintf("http://127.0.0.1:%d", cfg.retainedCallbackPort)); err != nil {
+		if err := retained.SetCallbackOrigin(listen.Loopback.Origin(cfg.retainedCallbackPort)); err != nil {
 			return fmt.Errorf("configure retained callback origin: %w", err)
 		}
 		if err := firehoseManager.SetDevActivity(retained); err != nil {
@@ -199,7 +201,7 @@ func run(ctx context.Context, cfg config) (resultErr error) {
 			}
 			broker.SetSNSHTTPTransport(transport)
 			if cfg.retainedCallbackPort != 0 {
-				broker.SetSNSHTTPCallbackOrigin(fmt.Sprintf("http://127.0.0.1:%d", cfg.retainedCallbackPort))
+				broker.SetSNSHTTPCallbackOrigin(listen.Loopback.Origin(cfg.retainedCallbackPort))
 			}
 		}
 		if cfg.lambdaEventBridgeEndpoint != "" {

@@ -3,9 +3,12 @@ package main
 import (
 	"flag"
 	"fmt"
+
+	"github.com/lyeith/eventbus/internal/listen"
 )
 
 type cliConfig struct {
+	host                listen.Host
 	port                int
 	portSet             bool
 	configuration       string
@@ -22,6 +25,7 @@ type cliConfig struct {
 // An owned FlagSet keeps parsing independent of process-global flags.
 func readCLIConfig(flags *flag.FlagSet, args []string) (cliConfig, error) {
 	var cfg cliConfig
+	flags.Var(&cfg.host, "host", listen.Usage)
 	flags.IntVar(&cfg.port, "port", 0, "override listener port (an explicit 0 picks a free port; the ready log line reports it)")
 	flags.StringVar(&cfg.configuration, "config", "gateway.yaml", "application-owned gateway fixture")
 	flags.StringVar(&cfg.frontendDir, "frontend-dir", "", "static frontend SPA directory")

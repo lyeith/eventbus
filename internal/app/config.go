@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"math"
 	"time"
+
+	"github.com/lyeith/eventbus/internal/listen"
 )
 
 type config struct {
+	host                      listen.Host
 	port                      int
 	shutdownPolicy            devShutdownPolicy
 	shutdownTimeout           time.Duration
@@ -23,7 +26,7 @@ type config struct {
 	lambdaFunctions           string
 	workDir                   string
 	issuerBase                string
-	issuerFromBoundPort       bool // --port 0 without --issuer-base: http://localhost:<bound port>.
+	issuerFromListener        bool // --port 0 or --host without --issuer-base: the bound listener's origin.
 	jwksBase                  string
 	cognitoPools              string
 	cognitoTriggers           string
@@ -49,6 +52,8 @@ type config struct {
 // readConfig accepts an owned FlagSet so CLI parsing does not mutate Go's
 // process-global flags. The CLI uses ExitOnError to preserve exit behavior.
 func readConfig(flags *flag.FlagSet, args []string) (config, error) {
+	var host listen.Host
+	flags.Var(&host, "host", listen.Usage)
 	port := flags.Int("port", 4100, "Port to listen on (0 picks a free port; the 'EventBus ready' log line reports it)")
 	shutdownPolicy := flags.String("shutdown-policy", string(devShutdownGraceful), "Final shutdown: graceful or discard-pending (cancel pending Lambda Events and target admissions; join active handlers)")
 	shutdownTimeout := flags.Duration("shutdown-timeout", 30*time.Second, "Positive final shutdown budget, including accepted async retries and active handlers")
@@ -67,8 +72,9 @@ func readConfig(flags *flag.FlagSet, args []string) (config, error) {
 	// `<issuer-base>/<pool-id>`; JWKS is served at
 	// `<jwks-base>/<pool-id>/.well-known/jwks.json`. Both default to the
 	// same value so plain local works without flags. With --port 0 nobody can
-	// know the port in advance, so an omitted issuer base follows the bound one.
-	issuerBase := flags.String("issuer-base", "http://localhost:4100", "Base URL for Cognito 'iss' claim and JWKS path (with --port 0: http://localhost:<bound port>)")
+	// know the port in advance, and with --host localhost may be another address,
+	// so an omitted issuer base then follows the bound listener.
+	issuerBase := flags.String("issuer-base", "http://localhost:4100", "Base URL for Cognito 'iss' claim and JWKS path (with --port 0 or --host: the bound listener's own URL)")
 	jwksBase := flags.String("jwks-base", "", "Base URL for JWKS endpoints (defaults to --issuer-base)")
 	cognitoPools := flags.String("cognito-pools", "", "Path to cognito_pools.yaml (optional seed file)")
 	cognitoTriggers := flags.String("cognito-triggers", "", "Application-owned Cognito custom trigger YAML (relative to --work-dir)")
@@ -120,8 +126,9 @@ func readConfig(flags *flag.FlagSet, args []string) (config, error) {
 	cfg := config{
 		retainedCallbackPort:      *retainedCallbackPort,
 		retainedCleanupFunctions:  *retainedCleanupFunctions,
+		host:                      host,
 		port:                      *port,
-		issuerFromBoundPort:       *port == 0 && !issuerBaseSet,
+		issuerFromListener:        (*port == 0 || host.IsSet()) && !issuerBaseSet,
 		shutdownPolicy:            devShutdownPolicy(*shutdownPolicy),
 		shutdownTimeout:           *shutdownTimeout,
 		region:                    *region,

@@ -20,6 +20,7 @@ import (
 
 	"github.com/lyeith/eventbus/internal/cognito"
 	"github.com/lyeith/eventbus/internal/firehose"
+	"github.com/lyeith/eventbus/internal/listen"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/require"
@@ -34,6 +35,36 @@ func TestRunBindFailureOpensNothing(t *testing.T) {
 	require.ErrorContains(t, run(context.Background(), cfg), "address already in use")
 	_, err = os.Stat(cfg.cognitoDB)
 	require.ErrorIs(t, err, os.ErrNotExist, "a port conflict must fail before stores open")
+}
+
+func TestListenEventBusBindsTheSelectedAddress(t *testing.T) {
+	free := func() int {
+		reserved, err := listen.Loopback.Listen(0)
+		require.NoError(t, err)
+		defer reserved.Close()
+		return boundPort(reserved)
+	}
+	for _, test := range []struct {
+		name       string
+		cfg        config
+		everywhere bool
+	}{
+		{"default", config{}, true},
+		{"host", config{host: listen.Loopback}, false},
+		{"retained", config{retainedCallbackPort: free()}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			sockets, err := listenEventBus(test.cfg)
+			require.NoError(t, err)
+			defer sockets.Close()
+			bound := sockets.aws.Addr().(*net.TCPAddr).IP
+			require.Equal(t, test.everywhere, bound.IsUnspecified(), "bound %s", bound)
+			require.Equal(t, !test.everywhere, bound.IsLoopback(), "bound %s", bound)
+			if sockets.callbacks != nil {
+				require.True(t, sockets.callbacks.Addr().(*net.TCPAddr).IP.IsLoopback())
+			}
+		})
+	}
 }
 
 func TestEventBusServeFailureReleasesConstructedResources(t *testing.T) {
@@ -91,11 +122,18 @@ func TestEventBusReadyReportsEveryBoundListener(t *testing.T) {
 // The documented harness contract: start on --port 0, read the bound port from
 // the ready line, then use it. URLs EventBus derives name that port too.
 func TestCLIPortZeroReportsTheBoundPort(t *testing.T) {
+	t.Run("every address", func(t *testing.T) { requireCLIPortZero(t, "localhost") })
+	t.Run("one address", func(t *testing.T) { requireCLIPortZero(t, "127.0.0.1", "--host", "127.0.0.1") })
+}
+
+func requireCLIPortZero(t *testing.T, host string, flags ...string) {
+	t.Helper()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("production process cleanup and signals require Linux or Darwin")
 	}
 	directory := t.TempDir()
 	args, _ := cliStartupArguments(directory, 0)
+	args = append(args, flags...)
 	executable, err := os.Executable()
 	require.NoError(t, err)
 	logPath := filepath.Join(directory, "eventbus.log")
@@ -144,7 +182,7 @@ func TestCLIPortZeroReportsTheBoundPort(t *testing.T) {
 	}
 	require.NoError(t, json.NewDecoder(response.Body).Decode(&health))
 	require.NoError(t, response.Body.Close())
-	require.Equal(t, "http://localhost:"+port, health.Issuer, "an omitted issuer base follows the bound port")
+	require.Equal(t, "http://"+host+":"+port, health.Issuer, "an omitted issuer base follows the bound listener")
 	request, err := http.NewRequest(http.MethodPost, endpoint+"/", strings.NewReader(`{"QueueName":"bound"}`))
 	require.NoError(t, err)
 	request.Header.Set("Content-Type", "application/x-amz-json-1.0")
@@ -154,7 +192,7 @@ func TestCLIPortZeroReportsTheBoundPort(t *testing.T) {
 	var queue struct{ QueueUrl string }
 	require.NoError(t, json.NewDecoder(response.Body).Decode(&queue))
 	require.NoError(t, response.Body.Close())
-	require.Equal(t, "http://localhost:"+port+"/queue/bound", queue.QueueUrl)
+	require.Equal(t, "http://"+host+":"+port+"/queue/bound", queue.QueueUrl)
 
 	require.NoError(t, command.Process.Signal(syscall.SIGTERM))
 	select {

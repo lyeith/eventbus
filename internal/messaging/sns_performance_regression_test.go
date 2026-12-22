@@ -100,7 +100,7 @@ func TestSNSSharedEnvelopePreservesRawFilteringAndSubscriptionSpecificLambdaEven
 		require.Equal(t, message, record.SNS.Message)
 		require.Equal(t, "String", record.SNS.MessageAttributes["number"].Type)
 		require.Equal(t, "String", record.SNS.MessageAttributes["array"].Type)
-		require.Equal(t, fmt.Sprintf("http://localhost:%d/?Action=Unsubscribe&SubscriptionArn=%s", broker.port, url.QueryEscape(lambdaSubscriptions[index].ARN)), record.SNS.UnsubscribeURL)
+		require.Equal(t, fmt.Sprintf("%s/?Action=Unsubscribe&SubscriptionArn=%s", broker.origin, url.QueryEscape(lambdaSubscriptions[index].ARN)), record.SNS.UnsubscribeURL)
 	}
 	records := snsLambdaCaptureRecords(t, &capture)
 	require.Len(t, records, 3, "publication intent plus each distinct Lambda admission must remain captured")

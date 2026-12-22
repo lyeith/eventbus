@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lyeith/eventbus/internal/gateway"
+	"github.com/lyeith/eventbus/internal/listen"
 	"github.com/rs/zerolog"
 )
 
@@ -54,7 +55,7 @@ func run() error {
 	if options.portSet {
 		port = options.port // An explicit -port 0 asks the system for a free port.
 	}
-	listeners, err := listenGateway(port, cfg.RetainedOwnerContinuationPort, application, application.RetainedContinuationHandler())
+	listeners, err := listenGateway(options.host, port, cfg.RetainedOwnerContinuationPort, application, application.RetainedContinuationHandler())
 	if err != nil {
 		return errors.Join(err, application.Close())
 	}
@@ -107,30 +108,32 @@ type gatewayListener struct {
 
 // Bind all ingress before serving. A failed private bind cannot leave a public
 // gateway running without its configured continuation peer.
-func listenGateway(port, continuationPort int, public, continuation http.Handler) ([]gatewayListener, error) {
+func listenGateway(host listen.Host, port, continuationPort int, public, continuation http.Handler) ([]gatewayListener, error) {
 	endpoints := []struct {
-		address string
+		host    listen.Host
+		port    int
 		handler http.Handler
-	}{{fmt.Sprintf(":%d", port), public}}
+	}{{host, port, public}}
 	if continuationPort != 0 {
 		if continuation == nil {
 			return nil, errors.New("retained gateway continuation handler is unavailable")
 		}
 		endpoints = append(endpoints, struct {
-			address string
+			host    listen.Host
+			port    int
 			handler http.Handler
-		}{fmt.Sprintf("127.0.0.1:%d", continuationPort), continuation})
+		}{listen.Loopback, continuationPort, continuation})
 	}
 	var listeners []gatewayListener
 	for _, endpoint := range endpoints {
-		listener, err := net.Listen("tcp", endpoint.address)
+		listener, err := endpoint.host.Listen(endpoint.port)
 		if err != nil {
 			for _, owned := range listeners {
 				err = errors.Join(err, owned.listener.Close())
 			}
 			return nil, err
 		}
-		server := &http.Server{Addr: endpoint.address, Handler: endpoint.handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
+		server := &http.Server{Handler: endpoint.handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
 		listeners = append(listeners, gatewayListener{server: server, listener: listener})
 	}
 	return listeners, nil

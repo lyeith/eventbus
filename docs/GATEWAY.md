@@ -12,6 +12,7 @@ go build -o eventbus-gateway ./cmd/gateway
 curl -fsS http://localhost:14180/.eventbus/ready
 ```
 
+`-host 127.0.0.1` listens on that address only; the default is every address.
 `-port 0` binds a free port. Once its listeners are bound, the gateway logs a
 JSON `EventBus gateway ready` line whose `port` and
 `retained_owner_continuation_port` fields hold the bound ports (0 when off); see

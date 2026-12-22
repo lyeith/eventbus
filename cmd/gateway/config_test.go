@@ -6,6 +6,8 @@ import (
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/lyeith/eventbus/internal/listen"
 )
 
 func TestGatewayCLIConfigDefaultsAndOverrides(t *testing.T) {
@@ -16,11 +18,11 @@ func TestGatewayCLIConfigDefaultsAndOverrides(t *testing.T) {
 	}{
 		{"defaults", nil, cliConfig{configuration: "gateway.yaml"}},
 		{"overrides", []string{
-			"--port", "14180", "--config", "private/gateway.yaml",
+			"--host", "127.0.0.1", "--port", "14180", "--config", "private/gateway.yaml",
 			"--frontend-dir", "dist", "--frontend-proxy", "http://127.0.0.1:5173",
 			"--no-auth", "--retained-owner-control-url", "http://127.0.0.1:4100/__eventbus/dev/retained-owner",
 			"--retained-owner-continuation-port", "14181", "--debug",
-		}, cliConfig{port: 14180, portSet: true, configuration: "private/gateway.yaml", frontendDir: "dist", frontendProxy: "http://127.0.0.1:5173", noAuth: true, retainedControl: "http://127.0.0.1:4100/__eventbus/dev/retained-owner", continuationPort: 14181, continuationPortSet: true, debug: true}},
+		}, cliConfig{host: listen.Loopback, port: 14180, portSet: true, configuration: "private/gateway.yaml", frontendDir: "dist", frontendProxy: "http://127.0.0.1:5173", noAuth: true, retainedControl: "http://127.0.0.1:4100/__eventbus/dev/retained-owner", continuationPort: 14181, continuationPortSet: true, debug: true}},
 		{"explicit-zero-override", []string{"--retained-owner-continuation-port=0"}, cliConfig{configuration: "gateway.yaml", continuationPortSet: true}},
 		{"explicit-free-port", []string{"--port=0"}, cliConfig{portSet: true, configuration: "gateway.yaml"}},
 		{"empty-delimiter", []string{"--port", "14180", "--"}, cliConfig{port: 14180, portSet: true, configuration: "gateway.yaml"}},

@@ -2,6 +2,7 @@ package messaging
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -22,7 +23,7 @@ type Broker struct {
 	mu                    sync.RWMutex
 	region                string
 	accountID             string
-	port                  int
+	origin                string
 	sns                   *snsState
 	sqs                   *sqsBrokerState
 	capture               *SNSCapture
@@ -47,8 +48,17 @@ func NewBroker(region, accountID string, port int) *Broker {
 		arnIndex:  make(map[string]*Queue),
 		region:    region,
 		accountID: accountID,
-		port:      port,
+		origin:    "http://localhost:" + strconv.Itoa(port),
 	}
+}
+
+// SetOrigin selects the base URL at which clients reach this broker, for queue
+// URLs and SNS links; set it before queues exist. The default is
+// http://localhost:<port>.
+func (b *Broker) SetOrigin(origin string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.origin = origin
 }
 
 // StartRequeueLoop runs a background goroutine that periodically requeues

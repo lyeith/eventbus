@@ -66,7 +66,7 @@ func (broker *Broker) buildSNSLambdaEvent(subscription *Subscription, body strin
 			envelope.MessageAttributes[name] = attribute
 		}
 	}
-	unsubscribe := fmt.Sprintf("http://localhost:%d/?Action=Unsubscribe&SubscriptionArn=%s", broker.port, url.QueryEscape(subscription.ARN))
+	unsubscribe := broker.origin + "/?Action=Unsubscribe&SubscriptionArn=" + url.QueryEscape(subscription.ARN)
 	event := struct {
 		Records []snsLambdaRecord `json:"Records"`
 	}{Records: []snsLambdaRecord{{
