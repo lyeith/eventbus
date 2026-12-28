@@ -547,7 +547,7 @@ func (service *Service) invokeOwned(parent context.Context, entry executableFunc
 			launched = preserveLaunchEvidence(launched, failure("Runtime.ExitError", "Function process terminated by development worker crash"))
 			launched.devWorkerCrash = true
 		}
-		launched = service.applyExecutionPolicy(launched)
+		launched = service.applyExecutionPolicy(entry.name, launched)
 		// Actual native cleanup decides this launch before any optional evidence
 		// join. Internal Init retry never releases the admitted invocation owner.
 		var record runtimePhaseRecord

@@ -1,5 +1,6 @@
-// Package cognitotrigger owns configured custom-authentication event/result
-// contracts and deadlines. App supplies a managed runtime through Execution;
+// Package cognitotrigger owns the configured Cognito triggers: custom
+// authentication and the custom email sender, their event/result contracts
+// and deadlines. App supplies a managed runtime through Execution;
 // Cognito owns challenge state and operation-specific response validation.
 package cognitotrigger
 
@@ -7,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"regexp"
 	"strings"
@@ -20,7 +22,11 @@ const (
 	DefineAuthChallenge         = "DefineAuthChallenge"
 	CreateAuthChallenge         = "CreateAuthChallenge"
 	VerifyAuthChallengeResponse = "VerifyAuthChallengeResponse"
-	defaultTimeoutSeconds       = 5
+	CustomEmailSender           = "CustomEmailSender"
+	// Cognito's limit for the triggers it waits for. It calls a custom sender
+	// asynchronously, so Lambda's own limit applies to that one.
+	defaultTimeoutSeconds = 5
+	senderTimeoutSeconds  = 900
 )
 
 type Config struct {
@@ -43,10 +49,15 @@ func (config *Config) Validate() error { return validateConfig(config) }
 
 func HandlerReference(reference string) (string, string, error) { return handlerReference(reference) }
 
+// Pool configures the three custom-authentication handlers together, a custom
+// email sender with its KMS key, or both.
 type Pool struct {
 	DefineAuthChallenge         *Entry `yaml:"DefineAuthChallenge"`
 	CreateAuthChallenge         *Entry `yaml:"CreateAuthChallenge"`
 	VerifyAuthChallengeResponse *Entry `yaml:"VerifyAuthChallengeResponse"`
+	CustomEmailSender           *Entry `yaml:"CustomEmailSender"`
+	// KMSKeyID is LambdaConfig's member of that name, given as a key ARN.
+	KMSKeyID string `yaml:"KMSKeyID"`
 }
 
 type Entry struct {
@@ -55,12 +66,16 @@ type Entry struct {
 	Env            map[string]string `yaml:"env"`
 }
 
-func (p Pool) entries() map[string]*Entry {
-	return map[string]*Entry{
+// Entries returns the configured handlers by trigger name.
+func (p Pool) Entries() map[string]*Entry {
+	entries := map[string]*Entry{
 		DefineAuthChallenge:         p.DefineAuthChallenge,
 		CreateAuthChallenge:         p.CreateAuthChallenge,
 		VerifyAuthChallengeResponse: p.VerifyAuthChallengeResponse,
+		CustomEmailSender:           p.CustomEmailSender,
 	}
+	maps.DeleteFunc(entries, func(_ string, entry *Entry) bool { return entry == nil })
+	return entries
 }
 
 // Load accepts exactly one YAML document and rejects unknown configuration
@@ -115,15 +130,27 @@ func validateConfig(config *Config) error {
 		if strings.TrimSpace(poolID) == "" {
 			return errors.New("Cognito trigger pool ID must not be empty")
 		}
-		for name, entry := range pool.entries() {
-			if entry == nil {
-				return fmt.Errorf("Cognito trigger pool %q requires %s", poolID, name)
+		entries := pool.Entries()
+		if pool.CustomEmailSender == nil || pool.DefineAuthChallenge != nil || pool.CreateAuthChallenge != nil || pool.VerifyAuthChallengeResponse != nil {
+			for _, name := range []string{DefineAuthChallenge, CreateAuthChallenge, VerifyAuthChallengeResponse} {
+				if entries[name] == nil {
+					return fmt.Errorf("Cognito trigger pool %q requires %s", poolID, name)
+				}
+			}
+		}
+		if (pool.CustomEmailSender == nil) != (pool.KMSKeyID == "") {
+			return fmt.Errorf("Cognito trigger pool %q requires CustomEmailSender and KMSKeyID together", poolID)
+		}
+		for name, entry := range entries {
+			limit := defaultTimeoutSeconds
+			if name == CustomEmailSender {
+				limit = senderTimeoutSeconds
 			}
 			if _, _, err := handlerReference(entry.Handler); err != nil {
 				return fmt.Errorf("Cognito trigger pool %q %s: %w", poolID, name, err)
 			}
-			if entry.TimeoutSeconds < 0 || entry.TimeoutSeconds > defaultTimeoutSeconds {
-				return fmt.Errorf("Cognito trigger pool %q %s timeout_seconds must be between 1 and 5, or omitted", poolID, name)
+			if entry.TimeoutSeconds < 0 || entry.TimeoutSeconds > limit {
+				return fmt.Errorf("Cognito trigger pool %q %s timeout_seconds must be between 1 and %d, or omitted", poolID, name, limit)
 			}
 			for key, value := range entry.Env {
 				if !envName.MatchString(key) || strings.ContainsRune(value, 0) {

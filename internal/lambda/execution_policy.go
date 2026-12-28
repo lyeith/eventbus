@@ -15,7 +15,8 @@ type ExecutionPolicy struct {
 	PrivateErrors    bool
 	// ValidateResponse runs on serialized success before a worker may be reused.
 	// It must be immutable, concurrency-safe, and contain no transport/lifecycle I/O.
-	ValidateResponse func([]byte) error
+	// Functions of one private service can have different response contracts.
+	ValidateResponse func(function string, payload []byte) error
 }
 
 func validateExecutionPolicy(policy *ExecutionPolicy) error {
@@ -39,7 +40,7 @@ func responseLimit(input invocation) int {
 func responseTooLarge(input invocation) invocationResult {
 	return failure("Function.ResponseSizeTooLarge", fmt.Sprintf("Response exceeds the %d byte limit", responseLimit(input)))
 }
-func (service *Service) applyExecutionPolicy(result invocationResult) invocationResult {
+func (service *Service) applyExecutionPolicy(function string, result invocationResult) invocationResult {
 	policy := service.executionPolicy
 	if policy == nil {
 		return result
@@ -50,7 +51,7 @@ func (service *Service) applyExecutionPolicy(result invocationResult) invocation
 	}
 	if result.diagnostics.tailBytes > int64(logLimit) {
 		result = preserveLaunchEvidence(result, failure("EventBus.InvalidResponse", "Private execution output limit exceeded"))
-	} else if !result.functionError && policy.ValidateResponse != nil && policy.ValidateResponse(result.payload) != nil {
+	} else if !result.functionError && policy.ValidateResponse != nil && policy.ValidateResponse(function, result.payload) != nil {
 		result = preserveLaunchEvidence(result, failure("EventBus.InvalidResponse", "Private execution returned an invalid response"))
 	}
 	if policy.PrivateErrors && result.functionError {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -39,19 +40,15 @@ func newCognitoTriggerExecution(config *cognitotrigger.Config, workDir string) (
 	}
 	sort.Strings(poolIDs)
 	identities := make(map[string]string)
+	returning := make(map[string]bool)
 	node := config.Node
 	if node == "" {
 		node = "node"
 	}
 	for _, poolID := range poolIDs {
-		pool := config.Pools[poolID]
-		entries := map[string]*cognitotrigger.Entry{
-			cognitotrigger.DefineAuthChallenge:         pool.DefineAuthChallenge,
-			cognitotrigger.CreateAuthChallenge:         pool.CreateAuthChallenge,
-			cognitotrigger.VerifyAuthChallengeResponse: pool.VerifyAuthChallengeResponse,
-		}
+		entries := config.Pools[poolID].Entries()
 		targets[poolID] = make(map[string]string)
-		for _, name := range []string{cognitotrigger.DefineAuthChallenge, cognitotrigger.CreateAuthChallenge, cognitotrigger.VerifyAuthChallengeResponse} {
+		for _, name := range slices.Sorted(maps.Keys(entries)) {
 			entry := entries[name]
 			module, exported, err := cognitotrigger.HandlerReference(entry.Handler)
 			if err != nil {
@@ -61,15 +58,21 @@ func newCognitoTriggerExecution(config *cognitotrigger.Config, workDir string) (
 			if timeout == 0 {
 				timeout = 5
 			}
+			// Cognito expects nothing back from a custom email sender.
+			returnsEvent := name != cognitotrigger.CustomEmailSender
 			identity, _ := json.Marshal(struct {
 				Pool, Module, Export string
+				ReturnsEvent         bool
 				Timeout              int
 				Env                  map[string]string
-			}{poolID, module, exported, timeout, entry.Env})
+			}{poolID, module, exported, returnsEvent, timeout, entry.Env})
 			target := identities[string(identity)]
 			if target == "" {
 				target = fmt.Sprintf("cognito_trigger_%d", len(functions)+1)
 				identities[string(identity)] = target
+				if returnsEvent {
+					returning[target] = true
+				}
 				functions[target] = lambdaservice.Function{Runtime: "node", Command: []string{node}, Handler: module + "#" + exported,
 					Environment: maps.Clone(entry.Env), Timeout: time.Duration(timeout) * time.Second, ContextFunctionName: exported}
 			}
@@ -79,7 +82,13 @@ func newCognitoTriggerExecution(config *cognitotrigger.Config, workDir string) (
 	recipe := &lambdaservice.Config{Functions: functions, DevActivity: config.DevActivity,
 		ExecutionPolicy: &lambdaservice.ExecutionPolicy{MaxResponseBytes: cognitotrigger.MaxResultBytes,
 			MaxLogBytes: cognitotrigger.MaxDiagnosticBytes, PrivateErrors: true,
-			ValidateResponse: func(payload []byte) error { _, err := cognitotrigger.DecodeResponse(payload); return err }}}
+			ValidateResponse: func(function string, payload []byte) error {
+				if !returning[function] {
+					return nil
+				}
+				_, err := cognitotrigger.DecodeResponse(payload)
+				return err
+			}}}
 	if config.DevWarm != nil {
 		recipe.DevWarm = &lambdaservice.DevWarmConfig{MaxWorkers: config.DevWarm.MaxWorkers, MaxConcurrency: config.DevWarm.MaxConcurrency}
 	}

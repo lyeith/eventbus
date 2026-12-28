@@ -63,6 +63,7 @@ type retainedExecution interface {
 // deadline. Execution owns the actual joined child and retained-worker boundary.
 type Runner struct {
 	pools        map[string]map[string]time.Duration
+	senderKeys   map[string]string
 	execution    Execution
 	mu           sync.Mutex
 	closed       bool
@@ -81,10 +82,10 @@ func New(config *Config, execution Execution) (*Runner, error) {
 	if execution == nil {
 		return nil, errors.New("Cognito trigger execution must be configured")
 	}
-	runner := &Runner{pools: make(map[string]map[string]time.Duration), execution: execution, active: make(map[uint64]context.CancelFunc), done: make(chan struct{}), devActivity: config.DevActivity}
+	runner := &Runner{pools: make(map[string]map[string]time.Duration), senderKeys: make(map[string]string), execution: execution, active: make(map[uint64]context.CancelFunc), done: make(chan struct{}), devActivity: config.DevActivity}
 	for poolID, pool := range config.Pools {
 		entries := make(map[string]time.Duration)
-		for name, entry := range pool.entries() {
+		for name, entry := range pool.Entries() {
 			seconds := entry.TimeoutSeconds
 			if seconds == 0 {
 				seconds = defaultTimeoutSeconds
@@ -92,15 +93,26 @@ func New(config *Config, execution Execution) (*Runner, error) {
 			entries[name] = time.Duration(seconds) * time.Second
 		}
 		runner.pools[poolID] = entries
+		if pool.CustomEmailSender != nil {
+			runner.senderKeys[poolID] = pool.KMSKeyID
+		}
 	}
 	return runner, nil
 }
+
+// Supports reports whether the pool has custom authentication, whose three
+// handlers are configured together.
 func (r *Runner) Supports(poolID string) bool {
+	return r.SupportsTrigger(poolID, DefineAuthChallenge)
+}
+
+// EmailSenderKey returns the KMS key ARN of the pool's custom email sender.
+func (r *Runner) EmailSenderKey(poolID string) (string, bool) {
 	if r == nil {
-		return false
+		return "", false
 	}
-	_, ok := r.pools[poolID]
-	return ok
+	key, ok := r.senderKeys[poolID]
+	return key, ok
 }
 func (r *Runner) SupportsTrigger(poolID, name string) bool {
 	if r == nil {
@@ -131,15 +143,57 @@ func DecodeResponse(payload []byte) (map[string]any, error) {
 	}
 	return result, nil
 }
+
+// Invoke runs a trigger Cognito waits for and returns its decoded event.
 func (r *Runner) Invoke(ctx context.Context, poolID, name string, event map[string]any) (map[string]any, error) {
+	admitted, err := r.admit(ctx, poolID, name)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := admitted.execute(event)
+	if err != nil {
+		return nil, err
+	}
+	result, err := DecodeResponse(payload)
+	if err != nil {
+		return nil, &InvocationError{Kind: InvalidResponse, Trigger: name}
+	}
+	return result, nil
+}
+
+// InvokeAsync runs a trigger nobody waits for. Admission is synchronous, so
+// Close joins every accepted event; what the handler returns is ignored, and
+// failed receives its error, if it has one.
+func (r *Runner) InvokeAsync(poolID, name string, event map[string]any, failed func(error)) error {
+	admitted, err := r.admit(context.Background(), poolID, name)
+	if err != nil {
+		return err
+	}
+	go func() {
+		if _, err := admitted.execute(event); err != nil {
+			failed(err)
+		}
+	}()
+	return nil
+}
+
+// admission is one accepted invocation: its deadline and its release.
+type admission struct {
+	runner       *Runner
+	poolID, name string
+	id           uint64
+	ctx          context.Context
+	cancel       context.CancelFunc
+	release      func(error)
+}
+
+func (r *Runner) admit(ctx context.Context, poolID, name string) (*admission, error) {
 	if !r.SupportsTrigger(poolID, name) {
 		return nil, &InvocationError{Kind: NotConfigured, Trigger: name}
 	}
-	execution, cancel := context.WithTimeout(ctx, r.pools[poolID][name])
-	defer cancel()
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.closed {
-		r.mu.Unlock()
 		return nil, &InvocationError{Kind: Closed, Trigger: name}
 	}
 	r.next++
@@ -149,13 +203,18 @@ func (r *Runner) Invoke(ctx context.Context, poolID, name string, event map[stri
 		var err error
 		release, err = r.devActivity.BeginActivity("cognito_trigger", fmt.Sprintf("trigger-%d", id))
 		if err != nil || release == nil {
-			r.mu.Unlock()
 			return nil, &InvocationError{Kind: Closed, Trigger: name}
 		}
 	}
+	execution, cancel := context.WithTimeout(ctx, r.pools[poolID][name])
 	r.active[id] = cancel
 	r.inflight.Add(1)
-	r.mu.Unlock()
+	return &admission{runner: r, poolID: poolID, name: name, id: id, ctx: execution, cancel: cancel, release: release}, nil
+}
+
+func (a *admission) execute(event map[string]any) ([]byte, error) {
+	r, name := a.runner, a.name
+	defer a.cancel()
 	var ownershipErr error
 	executionEntered, executionReturned := false, false
 	defer func() {
@@ -164,10 +223,10 @@ func (r *Runner) Invoke(ctx context.Context, poolID, name string, event map[stri
 			ownershipErr = errors.Join(ownershipErr, errors.New("Cognito trigger ownership did not complete"))
 		}
 		r.mu.Lock()
-		delete(r.active, id)
+		delete(r.active, a.id)
 		r.ownershipErr = errors.Join(r.ownershipErr, ownershipErr)
-		if release != nil {
-			release(ownershipErr)
+		if a.release != nil {
+			a.release(ownershipErr)
 		}
 		r.inflight.Done()
 		r.mu.Unlock()
@@ -180,11 +239,11 @@ func (r *Runner) Invoke(ctx context.Context, poolID, name string, event map[stri
 		return nil, &InvocationError{Kind: InvalidResponse, Trigger: name, Cause: err}
 	}
 	executionEntered = true
-	output, err := r.execution.Execute(execution, poolID, name, input)
+	output, err := r.execution.Execute(a.ctx, a.poolID, name, input)
 	executionReturned = true
 	ownershipErr = output.OwnershipErr
-	if execution.Err() != nil {
-		return nil, &InvocationError{Kind: Timeout, Trigger: name, Cause: execution.Err()}
+	if a.ctx.Err() != nil {
+		return nil, &InvocationError{Kind: Timeout, Trigger: name, Cause: a.ctx.Err()}
 	}
 	if err != nil || ownershipErr != nil {
 		return nil, &InvocationError{Kind: HandlerFailure, Trigger: name, Cause: errors.Join(err, ownershipErr)}
@@ -196,11 +255,7 @@ func (r *Runner) Invoke(ctx context.Context, poolID, name string, event map[stri
 		}
 		return nil, &InvocationError{Kind: kind, Trigger: name}
 	}
-	result, err := DecodeResponse(output.Payload)
-	if err != nil {
-		return nil, &InvocationError{Kind: InvalidResponse, Trigger: name}
-	}
-	return result, nil
+	return output.Payload, nil
 }
 
 // Close fences/cancels admission, then an uncanceled owner joins every invocation
