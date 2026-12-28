@@ -1,4 +1,4 @@
-# Application-owned Cognito custom triggers
+# Application-owned Cognito triggers
 
 EventBus executes the application's actual `DefineAuthChallenge`,
 `CreateAuthChallenge` and `VerifyAuthChallengeResponse` handlers. Cognito owns
@@ -22,7 +22,8 @@ pools:
     VerifyAuthChallengeResponse: {handler: ./auth/verify.mjs#handler}
 ```
 
-Each configured pool requires all three handlers. The optional top-level `node`
+Custom authentication requires all three handlers. A pool may instead, or also,
+configure a [custom email sender](#custom-email-sender). The optional top-level `node`
 selects an executable; it defaults to `node`. Startup rejects incomplete
 configuration, unknown fields, missing executables and missing handler files.
 Custom authentication for an unconfigured pool fails.
@@ -70,6 +71,74 @@ override defaults. Trigger diagnostics are bounded and discarded, including with
 EventBus `--debug`; private execution cannot enable Lambda diagnostic or async
 capture. Keep private answers and credentials out of application logs. EventBus
 never logs event/result JSON or reflects a thrown message into an API error.
+
+## Custom email sender
+
+A pool with `CustomEmailSender` and `KMSKeyID` hands every email it would send to
+the application's handler, with the code encrypted, as Cognito's
+[custom email sender](https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-lambda-custom-email-sender.html) does:
+
+```yaml
+pools:
+  us-east-1_LocalPool:
+    KMSKeyID: arn:aws:kms:us-east-1:000000000000:key/11111111-2222-3333-4444-555555555555
+    CustomEmailSender:
+      handler: ./auth/email-sender.mjs#handler
+      timeout_seconds: 30
+      env:
+        KEY_ARN: arn:aws:kms:us-east-1:000000000000:key/11111111-2222-3333-4444-555555555555
+        AWS_REGION: us-east-1
+        AWS_ACCESS_KEY_ID: test
+        AWS_SECRET_ACCESS_KEY: test
+        AWS_ENDPOINT_URL_KMS: http://localhost:14100
+```
+
+`KMSKeyID` is any well-formed key ARN; the key need not exist. The event has
+`version`, `region`, `userPoolId`, `userName`, `callerContext`, `triggerSource` and
+`request` with `type: customEmailSenderRequestV1`, `code`, `userAttributes` and,
+where the table says so, `clientMetadata`.
+
+| `triggerSource` | Sent by | `clientMetadata` |
+| --- | --- | --- |
+| `CustomEmailSender_SignUp` | SignUp | yes |
+| `CustomEmailSender_Authentication` | The EMAIL_OTP choice | that of RespondToAuthChallenge; InitiateAuth's is not passed |
+| `CustomEmailSender_ForgotPassword` | ForgotPassword | yes |
+| `CustomEmailSender_ResendCode` | ResendConfirmationCode | no |
+| `CustomEmailSender_VerifyUserAttribute` | GetUserAttributeVerificationCode | no |
+| `CustomEmailSender_UpdateUserAttribute` | UpdateUserAttributes, AdminUpdateUserAttributes | no |
+| `CustomEmailSender_AdminCreateUser` | AdminCreateUser; `code` is the temporary password | no |
+
+`request.code` is the base64 of an
+[AWS Encryption SDK message](https://docs.aws.amazon.com/encryption-sdk/latest/developer-guide/message-format.html)
+for that key, with the encryption context `userpool-id`. EventBus answers
+[KMS Decrypt](https://docs.aws.amazon.com/kms/latest/APIReference/API_Decrypt.html)
+for its data key; the SDK for JavaScript and Python read the endpoint from
+[AWS_ENDPOINT_URL_KMS](https://docs.aws.amazon.com/sdkref/latest/guide/feature-ss-endpoints.html).
+A temporary password has `<` and `>` as `&lt;` and `&gt;`, as in Cognito.
+
+The caller does not wait for the handler. Its return value is ignored. A failure
+or timeout is logged with its kind, without the code, and the caller is not
+told, so the person can only ask for another code. `timeout_seconds` may be up to 900. Shutdown joins accepted events.
+
+What differs from AWS:
+
+- The message uses format version 1 and algorithm suite 01 78, without key
+  commitment or signature. The commitment policy has to allow it, as Cognito's
+  example does with `REQUIRE_ENCRYPT_ALLOW_DECRYPT`. The AWS documentation does
+  not say which suite Cognito uses.
+- KMS has Decrypt and no other operation. Its key material lasts for one process:
+  a code captured before a restart cannot be decrypted after it.
+- A failed handler is not retried. AWS documents the invocation as asynchronous
+  but no retry for it.
+- `callerContext.clientId` is empty for administrator calls.
+- `CustomEmailSender_AccountTakeOverNotification` is never sent, there being no
+  threat protection. There is no custom SMS sender; SMS stays in the capture.
+
+EventBus's tests decode the message from the published format. They do not run
+the AWS Encryption SDK.
+
+Embedded hosts pass `app.NewCognitoEmailSender(runner, keys)` as Cognito's
+`EmailSender` and the same `kms.New()` value as the server's `KMS` service.
 
 ## Warm trigger execution
 
@@ -120,7 +189,7 @@ curl -X POST \
 HTTP 200 returns
 `{"pool_id":"us-east-1_LocalPool","trigger":"CreateAuthChallenge","status":"reloaded"}`.
 No request body is required. Select the configured `DefineAuthChallenge`,
-`CreateAuthChallenge` or `VerifyAuthChallengeResponse` name.
+`CreateAuthChallenge`, `VerifyAuthChallengeResponse` or `CustomEmailSender` name.
 
 Identical entries within that pool share one imported generation. Reloading
 any one of them replaces that shared generation for all matching entries.

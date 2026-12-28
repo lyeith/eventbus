@@ -11,6 +11,9 @@ pools:
       require_lowercase: true
       require_digits: true
       require_symbols: false
+    # Sign-in by an emailed code, and confirmation codes for self-service sign-up.
+    allowed_first_auth_factors: [PASSWORD, EMAIL_OTP]
+    auto_verified_attributes: [email]
     clients:
       - id: local-client-1
         # Empty means no SECRET_HASH requirement; set a value to test it.
@@ -26,6 +29,12 @@ pools:
           allowed_oauth_scopes: [openid, email, profile]
           callback_urls: [http://localhost:5173/auth/callback]
           logout_urls: [http://localhost:5173/]
+      # A confidential server-side client for USER_AUTH through the API.
+      - id: local-backend-1
+        secret: local-backend-secret-change-me
+        explicit_auth_flows: [ALLOW_USER_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+        auth_session_validity: 5
+        prevent_user_existence_errors: ENABLED
     users:
       - email: user@example.local
         password: Dev1!Pass

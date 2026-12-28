@@ -34,8 +34,8 @@ proofs and [agent workflow](AGENT-HARNESS.md) for application-owned scenarios.
 | ForgotPassword, ConfirmForgotPassword | Verified recovery destination, captured code and password reset |
 | GetUser, UpdateUserAttributes, AdminUpdateUserAttributes | Client-aware reads/writes and atomic attribute batches |
 | GetUserAttributeVerificationCode, VerifyUserAttribute | Email/phone verification with captured codes |
-| InitiateAuth, AdminInitiateAuth | Password, refresh, USER_SRP_AUTH and SRP-backed CUSTOM_AUTH |
-| RespondToAuthChallenge, AdminRespondToAuthChallenge | PASSWORD_VERIFIER, CUSTOM_CHALLENGE, NEW_PASSWORD_REQUIRED and software TOTP; legacy fixture SMS MFA |
+| InitiateAuth, AdminInitiateAuth | Password, refresh, USER_SRP_AUTH, SRP-backed CUSTOM_AUTH and, for InitiateAuth, [USER_AUTH](#choice-based-sign-in-and-emailed-codes) |
+| RespondToAuthChallenge, AdminRespondToAuthChallenge | SELECT_CHALLENGE, PASSWORD, PASSWORD_SRP, EMAIL_OTP, PASSWORD_VERIFIER, CUSTOM_CHALLENGE, NEW_PASSWORD_REQUIRED and software TOTP; legacy fixture SMS MFA |
 | ChangePassword | Authorized password replacement with existing grants preserved |
 | AssociateSoftwareToken, VerifySoftwareToken, SetUserMFAPreference, AdminSetUserMFAPreference | Software TOTP enrollment and preferences |
 | GlobalSignOut, AdminUserGlobalSignOut, RevokeToken | Cognito-side grant revocation |
@@ -85,20 +85,22 @@ AWS partition.
 | UsernameAttributes / AliasAttributes | Email only, mutually exclusive; omitted means canonical username sign-in |
 | UsernameConfiguration.CaseSensitive | Defaults true; false normalizes sign-in identities |
 | Policies.PasswordPolicy | Defaults: minimum 8, uppercase/lowercase/numbers/symbols required, temporary password lifetime 7 days |
+| Policies.SignInPolicy.AllowedFirstAuthFactors | `PASSWORD` and `EMAIL_OTP`; `SMS_OTP` and `WEB_AUTHN` are refused |
 | Schema | Standard defaults plus declared custom/developer attributes; constraints enforced |
 | AutoVerifiedAttributes | Email and/or phone; omitted sends no signup confirmation code |
 | AdminCreateUserConfig.AllowAdminCreateUserOnly | Defaults false; true refuses SignUp |
 | AccountRecoverySetting.RecoveryMechanisms | Prioritized verified_email/verified_phone_number, or sole admin_only; omitted tries verified phone then email |
 | GenerateSecret / ClientSecret | Generated secret or supplied valid secret; mutually exclusive |
 | ExplicitAuthFlows | Defaults ALLOW_REFRESH_TOKEN_AUTH, ALLOW_USER_SRP_AUTH, ALLOW_CUSTOM_AUTH |
+| PreventUserExistenceErrors | `LEGACY` (default) or `ENABLED`; see [Unknown users](#unknown-users) |
 | AuthSessionValidity | Challenge lifetime 3–15 minutes; defaults 3 |
 | ReadAttributes / WriteAttributes | Client attribute permissions described below |
 | AccessTokenValidity / IdTokenValidity / RefreshTokenValidity / TokenValidityUnits | Persisted independent token lifetimes described below |
 
 Enable `ALLOW_USER_PASSWORD_AUTH` for direct password authentication and
 `ALLOW_ADMIN_USER_PASSWORD_AUTH` for admin password authentication. Supported
-legacy flow names cannot be mixed with `ALLOW_*` names. `ALLOW_USER_AUTH` is
-rejected. Sign-in rules cannot change after users exist.
+legacy flow names cannot be mixed with `ALLOW_*` names. `ALLOW_USER_AUTH` enables
+choice-based sign-in; no client has it without asking. Sign-in rules cannot change after users exist.
 
 Username, email and `sub` are separate: `sub` is the durable identity; an email
 alias signs in only after verification. Email-as-username pools generate a
@@ -193,6 +195,95 @@ mutation can remain after delivery fails, so inspect state before retrying.
 A concurrent account/contact change may leave an obsolete captured intent while
 the API refuses issuance; capture alone does not prove successful admission.
 
+A pool with a [custom email sender](CUSTOM-TRIGGERS.md#custom-email-sender)
+sends all its email through that handler, and none of it reaches the capture.
+
+## Choice-based sign-in and emailed codes
+
+A client with `ALLOW_USER_AUTH` starts InitiateAuth with `AuthFlow: USER_AUTH`
+([selection](https://docs.aws.amazon.com/cognito/latest/developerguide/authentication-flows-selection-sdk.html),
+[methods](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-authentication-flow-methods.html)).
+`AuthParameters` are `USERNAME`, `SECRET_HASH` for a confidential client,
+optionally `PREFERRED_CHALLENGE`, and `PASSWORD` or `SRP_A` for those choices.
+
+1. Without an available preference the answer is `SELECT_CHALLENGE` with
+   `AvailableChallenges` and a `Session`.
+2. Answer with `ChallengeName: SELECT_CHALLENGE` and `ANSWER: EMAIL_OTP`. The
+   result is an `EMAIL_OTP` challenge with a new `Session`, the medium and the
+   masked destination. `ANSWER: PASSWORD` or `PASSWORD_SRP`, or either as the
+   `ChallengeName`, continues with the password.
+3. Answer `EMAIL_OTP` with `EMAIL_OTP_CODE`. The result carries tokens.
+
+Every response repeats `USERNAME`, the submitted name or the canonical
+Username, and its `SECRET_HASH`. A password choice is always available to a user
+who has a password. An emailed code is offered when the pool allows `EMAIL_OTP`
+and the user is CONFIRMED or UNCONFIRMED, has an email address, and has no active
+MFA preference. A correct code verifies the address and confirms an UNCONFIRMED
+user.
+
+A code has six digits, kept as a string with its leading zeros. It is stored,
+digested, in the challenge session that sent it and nowhere else, so it cannot
+answer another challenge, client or person. It lives as long as that session:
+`AuthSessionValidity`, 3 to 15 minutes, 3 by default. It is dead once used, and
+when the address or the account's grants change.
+
+| Answer | Error |
+| --- | --- |
+| Wrong code | `CodeMismatchException`; the session stays usable for five wrong codes |
+| Right code after five wrong ones, a used session, another client or username | `NotAuthorizedException` |
+| Expired session or changed address | `ExpiredCodeException` |
+
+A pool that allows `EMAIL_OTP` also accepts accounts without a password: SignUp
+without `Password` but with an email address, and AdminCreateUser without
+`TemporaryPassword`, which creates a CONFIRMED user
+([passwordless](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-authentication-flow-methods.html)).
+
+Not documented by AWS, and decided here:
+
+- The number of wrong codes, and that a session survives them.
+- FORCE_CHANGE_PASSWORD and RESET_REQUIRED users are offered no emailed code.
+- AdminCreateUser without `TemporaryPassword` in such a pool needs
+  `MessageAction=SUPPRESS`, because the invitation such a user gets is not described.
+
+Differences: AvailableChallenges lists every available factor in a fixed order. `Session` from ConfirmSignUp,
+`ACCESS_TOKEN`, `TARGET_ACR_VALUES` and `MAX_AGE` are refused with
+`InvalidParameterException`, and AdminInitiateAuth has no USER_AUTH.
+
+### Unknown users
+
+With `PreventUserExistenceErrors: ENABLED`, a user who does not exist or is
+disabled is answered as [AWS describes](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pool-managing-errors.html):
+
+| Request | Answer |
+| --- | --- |
+| USER_AUTH | A challenge the pool allows; no code is sent and no answer completes it |
+| Password | `NotAuthorizedException`, "Incorrect username or password." |
+| ForgotPassword, ResendConfirmationCode | Simulated `CodeDeliveryDetails`; also for a user without a verified recovery address |
+| ConfirmForgotPassword, ConfirmSignUp | `CodeMismatchException` |
+
+With `LEGACY` these return `UserNotFoundException`. SignUp returns
+`UsernameExistsException` for a taken username in both. Differences: AWS picks a random challenge
+for USER_AUTH, and simulates the first SRP step, which EventBus refuses with
+`NotAuthorizedException`. Response times are not equalized.
+
+### Authentication methods in tokens
+
+Access and ID tokens carry `amr`, and refreshing keeps it. AWS adds it to
+tokens ["from any sign-in entry point"](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-step-up-authentication.html),
+so tokens from InitiateAuth and RespondToAuthChallenge have it as well as those
+from managed login.
+
+| Sign-in | `amr` |
+| --- | --- |
+| Password, SRP, new password | `["pwd"]` |
+| Emailed code | `["email_otp"]` |
+| Password and authenticator app | `["pwd","otp","mfa"]` |
+| Password and the fixture SMS code | `["pwd","sms","mfa"]` |
+
+Tokens from custom authentication have no `amr`, because AWS does not document its
+value. Neither do tokens refreshed from a sign-in made before this
+version. The `acr` claim is not emulated.
+
 ## Development fixtures and custom auth
 
 Native behavior is the default. Select `--cognito-profile legacy-fixtures`
@@ -215,7 +306,10 @@ or password set once to establish an SRP verifier; keep the identity database.
 Legacy clients without explicit policy use process `--access-token-ttl` /
 `--refresh-token-ttl` (defaults 1 hour / 24 hours). YAML client
 access_token_validity, id_token_validity, refresh_token_validity and
-token_validity_units override those defaults and persist; unit fields are
+token_validity_units override those defaults and persist. Pools also take
+allowed_first_auth_factors and auto_verified_attributes, and clients
+explicit_auth_flows, auth_session_validity and prevent_user_existence_errors,
+with the values of the native settings; an omitted one keeps what is stored; unit fields are
 access_token, id_token and refresh_token.
 
 Configure application-owned Node Define/Create/Verify handlers through
@@ -282,7 +376,8 @@ Deviations and gaps:
 - Only the `code` flow: `response_type=token` and `implicit` /
   `client_credentials` flows are refused (`unauthorized_client` or
   InvalidParameterException), and discovery advertises `["code"]`.
-- No branding, localization (`lang`), passkeys or passwordless sign-in.
+- No branding, localization (`lang`), passkeys, or sign-in by emailed code: the
+  form takes a password. The API has [emailed codes](#choice-based-sign-in-and-emailed-codes).
   `acr_values`, `max_age` and `lang` are ignored.
 
 AWS references: [authorize](https://docs.aws.amazon.com/cognito/latest/developerguide/authorization-endpoint.html),
@@ -300,14 +395,17 @@ AWS references: [authorize](https://docs.aws.amazon.com/cognito/latest/developer
 Selected unsupported non-default provisioning settings return
 InvalidParameterException before mutation: OAuth flows other than `code`,
 identity providers other than `COGNITO`,
-analytics/threat protection, device/passkey/passwordless/USER_AUTH modes,
+analytics/threat protection, device, passkey and SMS-code sign-in,
 AWS LambdaConfig ARNs, native email/SMS delivery configuration or message/link
 templates, pool MFA configuration other than OFF, custom invitation templates,
-non-default deprecated UnusedAccountValidityDays, refresh-token rotation,
-disabling token revocation and PreventUserExistenceErrors=ENABLED. Workflow
+non-default deprecated UnusedAccountValidityDays, refresh-token rotation
+and disabling token revocation. Workflow
 Session, ForceAliasCreation, risk/analytics input and pre-signup ValidationData
-are also rejected. ClientMetadata is accepted without adding unconfigured
-workflow triggers.
+are also rejected. ClientMetadata reaches configured triggers only.
+
+Repeated wrong passwords do not lock a user out. AWS
+[locks sign-in](https://docs.aws.amazon.com/cognito/latest/developerguide/authentication-flow-things-to-know.html) for one second after
+five failures and doubles that up to about 15 minutes.
 
 UpdateUserPool/UpdateUserPoolClient, user pool domains, IAM enforcement, cloud delivery and other
 unlisted APIs remain unsupported. These contracts describe the tested local

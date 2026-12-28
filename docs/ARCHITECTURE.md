@@ -27,6 +27,7 @@ internal/
   firehose/              Processing, partition buffers, GZIP and retained S3 delivery
   scheduler/             One-time schedule state, idempotency and Lambda admission
   events/                Default-bus rate rules, target transformation and recurring Lambda admission
+  kms/                   Decrypt and Encryption SDK messages for Cognito's custom email sender
   ssm/                   Parameter state and HTTP adapter
   secrets/               Secret/version/stage state and asynchronous rotation workflow
   testperf/              Performance-tag observation summaries; no runtime policy or timing assertions

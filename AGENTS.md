@@ -50,6 +50,11 @@ before configuring endpoints or cleaning fixtures.
   the admitted payload; keep queue state private.
 - `internal/cognito` owns lifecycle, SRP and persisted challenge decisions; its
   TriggerInvoker port receives an application-owned runner from `internal/app`.
+  `prepareDelivery` in `notifications.go` is the only sender of codes and
+  invitations, and picks the pool's EmailSender or the capture. A sign-in code
+  lives in its challenge session; do not store it by user.
+- `internal/kms` answers Decrypt for what EventBus itself encrypted. It is not a
+  KMS emulator; `app` joins it to the trigger runner.
 - `internal/cognitotrigger` owns configured events, strict responses, admission
   and deadlines through its Execution port. `app` composes a private Lambda
   runtime instance; Lambda owns fresh/warm Node execution and child cleanup.

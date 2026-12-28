@@ -1,5 +1,5 @@
 # Application-owned handler files are resolved against --work-dir.
-# Each configured pool requires all three triggers. The default timeout is
+# Custom authentication requires all three of its triggers. The default timeout is
 # Cognito's 5-second synchronous limit; a smaller local timeout is optional.
 # Optional reuse across steps (omission keeps fresh execution):
 # dev_warm: {max_workers: 3}
@@ -17,3 +17,15 @@ pools:
         AWS_ENDPOINT_URL_SES: http://localhost:14100
     VerifyAuthChallengeResponse:
       handler: ./auth/verify.mjs#handler
+    # Hands all the pool's email to the application. request.code is decrypted
+    # with KMS Decrypt, which EventBus answers. Any well-formed key ARN works.
+    # KMSKeyID: arn:aws:kms:us-east-1:000000000000:key/11111111-2222-3333-4444-555555555555
+    # CustomEmailSender:
+    #   handler: ./auth/email-sender.mjs#handler
+    #   timeout_seconds: 30
+    #   env:
+    #     KEY_ARN: arn:aws:kms:us-east-1:000000000000:key/11111111-2222-3333-4444-555555555555
+    #     AWS_REGION: us-east-1
+    #     AWS_ACCESS_KEY_ID: test
+    #     AWS_SECRET_ACCESS_KEY: test
+    #     AWS_ENDPOINT_URL_KMS: http://localhost:14100
