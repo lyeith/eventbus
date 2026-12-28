@@ -55,6 +55,7 @@ type Services struct {
 	LambdaWorkerDev http.Handler
 	Scheduler       http.Handler
 	Events          ActionHandler
+	KMS             ActionHandler
 	CognitoURLs     *CognitoURLs
 	QueryBodyLimit  int64
 }
@@ -195,6 +196,8 @@ func (s *Server) handleAWSAction(w http.ResponseWriter, r *http.Request) {
 			handler = s.services.Cognito
 		case strings.HasPrefix(target, "AWSEvents."):
 			handler = s.services.Events
+		case strings.HasPrefix(target, "TrentService."):
+			handler = s.services.KMS
 		case strings.HasPrefix(target, "AmazonSQS."):
 			handler = s.services.Messaging
 		default:
