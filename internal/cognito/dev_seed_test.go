@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/bcrypt"
+	"gopkg.in/yaml.v3"
 )
 
 const sampleSeedYAML = `
@@ -35,6 +36,21 @@ func writeSeedFile(t *testing.T, body string) string {
 	path := filepath.Join(t.TempDir(), "cognito_pools.yaml")
 	require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
 	return path
+}
+
+func TestSeedListRoundTrip(t *testing.T) {
+	for _, list := range []seedList{nil, {}, {"value"}} {
+		pool := CognitoSeedPool{ID: "pool", Region: "us-east-1", AllowedFirstAuthFactors: list, AutoVerifiedAttributes: list,
+			Clients: []CognitoSeedClient{{ID: "client", ExplicitAuthFlows: list}}}
+		data, err := yaml.Marshal(CognitoSeedFile{Pools: []CognitoSeedPool{pool}})
+		require.NoError(t, err)
+		seed, err := LoadCognitoSeed(writeSeedFile(t, string(data)))
+		require.NoError(t, err)
+		got := seed.Pools[0]
+		require.Equal(t, list, got.AllowedFirstAuthFactors)
+		require.Equal(t, list, got.AutoVerifiedAttributes)
+		require.Equal(t, list, got.Clients[0].ExplicitAuthFlows)
+	}
 }
 
 func TestLoadCognitoSeed_HappyPath(t *testing.T) {

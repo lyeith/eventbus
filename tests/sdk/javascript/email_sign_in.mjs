@@ -5,7 +5,11 @@ import {
 } from "@aws-sdk/client-cognito-identity-provider";
 import { expectError, parameters, poolID, secretHash, send, verifyTokens } from "./common.mjs";
 
-const amr = result => JSON.parse(Buffer.from(result.AccessToken.split(".")[1], "base64url")).amr;
+function assertAMR(result, method) {
+  for (const token of [result.IdToken, result.AccessToken]) {
+    assert.deepEqual(JSON.parse(Buffer.from(token.split(".")[1], "base64url")).amr, [method]);
+  }
+}
 async function mail(source) {
   const response = await fetch(process.env.MAILBOX_URL, { signal: AbortSignal.timeout(20000) });
   const letter = await response.json();
@@ -52,11 +56,11 @@ const wrong = letter.code.replace(/^./, digit => String((Number(digit) + 1) % 10
 await expectError(() => respond("EMAIL_OTP", username, challenge.Session, { EMAIL_OTP_CODE: wrong }, "x"), "CodeMismatchException");
 const signedIn = (await respond("EMAIL_OTP", username, challenge.Session, { EMAIL_OTP_CODE: letter.code }, "x")).AuthenticationResult;
 await verifyTokens(signedIn, state);
-assert.deepEqual(amr(signedIn), ["email_otp"]);
+assertAMR(signedIn, "email_otp");
 await expectError(() => respond("EMAIL_OTP", username, challenge.Session, { EMAIL_OTP_CODE: letter.code }, "x"), "NotAuthorizedException");
 
 const byPassword = await initiate(username, { PREFERRED_CHALLENGE: "PASSWORD", PASSWORD: password });
-assert.deepEqual(amr(byPassword.AuthenticationResult), ["pwd"]);
+assertAMR(byPassword.AuthenticationResult, "pwd");
 
 const stranger = await initiate("nobody@example.test", { PREFERRED_CHALLENGE: "EMAIL_OTP" });
 assert.equal(stranger.ChallengeName, "EMAIL_OTP");

@@ -24,6 +24,7 @@ pools:
     #   handler: ./auth/email-sender.mjs#handler
     #   timeout_seconds: 30
     #   env:
+    #     KEY_ID: 11111111-2222-3333-4444-555555555555
     #     KEY_ARN: arn:aws:kms:us-east-1:000000000000:key/11111111-2222-3333-4444-555555555555
     #     AWS_REGION: us-east-1
     #     AWS_ACCESS_KEY_ID: test

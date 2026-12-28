@@ -86,6 +86,7 @@ pools:
       handler: ./auth/email-sender.mjs#handler
       timeout_seconds: 30
       env:
+        KEY_ID: 11111111-2222-3333-4444-555555555555
         KEY_ARN: arn:aws:kms:us-east-1:000000000000:key/11111111-2222-3333-4444-555555555555
         AWS_REGION: us-east-1
         AWS_ACCESS_KEY_ID: test
@@ -134,8 +135,9 @@ What differs from AWS:
 - `CustomEmailSender_AccountTakeOverNotification` is never sent, there being no
   threat protection. There is no custom SMS sender; SMS stays in the capture.
 
-EventBus's tests decode the message from the published format. They do not run
-the AWS Encryption SDK.
+The repository tests decode the published message format. A separate
+end-to-end check used `@aws-crypto/client-node` 5.0.2 with the key ID,
+key ARN and a loopback KMS endpoint. The SDK is an application dependency.
 
 Embedded hosts pass `app.NewCognitoEmailSender(runner, keys)` as Cognito's
 `EmailSender` and the same `kms.New()` value as the server's `KMS` service.

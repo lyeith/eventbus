@@ -395,6 +395,11 @@ func (s *Handler) mintTokens(ctx context.Context, clientID string, user *Cognito
 	if err != nil {
 		return tokenSet{}, err
 	}
+	// Keep the v0.26 claim set unless this client opts into choice-based
+	// sign-in. Refresh always inherits the original grant.
+	if includeRefresh && !clientAllowsAuthFlow(client, authFlowChoice) {
+		grant.AMR = nil
+	}
 	var tokens tokenSet
 	tokens.ExpiresIn = int(accessTTL.Seconds())
 	if tokens.Access, err = SignAccessToken(ctx, s.cognito, s.issuerBase, user.PoolID, clientID, user.Sub, user.Email, grant, accessTTL); err != nil {

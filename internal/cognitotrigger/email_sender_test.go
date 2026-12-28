@@ -43,14 +43,20 @@ func TestEmailSenderIsNotAwaitedButIsJoined(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, senderKeyARN, key)
 
+	reported := make(chan struct{})
 	failed := make(chan error, 1)
-	require.NoError(t, runner.InvokeAsync("p", CustomEmailSender, map[string]any{}, func(err error) { failed <- err }))
+	require.NoError(t, runner.InvokeAsync("p", CustomEmailSender, map[string]any{}, func(err error) { failed <- err; <-reported }))
 	<-entered
 	expired, cancel := context.WithCancel(t.Context())
 	cancel()
 	require.Error(t, runner.Close(expired), "an accepted event is still running")
 	require.Error(t, runner.InvokeAsync("p", CustomEmailSender, map[string]any{}, func(error) {}), "closed")
 	close(release)
-	require.NoError(t, runner.Close(t.Context()))
 	require.Error(t, <-failed)
+	runner.mu.Lock()
+	active := len(runner.active)
+	runner.mu.Unlock()
+	close(reported)
+	require.NoError(t, runner.Close(t.Context()))
+	require.Equal(t, 1, active, "shutdown must join failure reporting")
 }

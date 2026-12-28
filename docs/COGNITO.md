@@ -34,7 +34,7 @@ proofs and [agent workflow](AGENT-HARNESS.md) for application-owned scenarios.
 | ForgotPassword, ConfirmForgotPassword | Verified recovery destination, captured code and password reset |
 | GetUser, UpdateUserAttributes, AdminUpdateUserAttributes | Client-aware reads/writes and atomic attribute batches |
 | GetUserAttributeVerificationCode, VerifyUserAttribute | Email/phone verification with captured codes |
-| InitiateAuth, AdminInitiateAuth | Password, refresh, USER_SRP_AUTH, SRP-backed CUSTOM_AUTH and, for InitiateAuth, [USER_AUTH](#choice-based-sign-in-and-emailed-codes) |
+| InitiateAuth, AdminInitiateAuth | Password, refresh, USER_SRP_AUTH, SRP-backed CUSTOM_AUTH and [USER_AUTH](#choice-based-sign-in-and-emailed-codes) |
 | RespondToAuthChallenge, AdminRespondToAuthChallenge | SELECT_CHALLENGE, PASSWORD, PASSWORD_SRP, EMAIL_OTP, PASSWORD_VERIFIER, CUSTOM_CHALLENGE, NEW_PASSWORD_REQUIRED and software TOTP; legacy fixture SMS MFA |
 | ChangePassword | Authorized password replacement with existing grants preserved |
 | AssociateSoftwareToken, VerifySoftwareToken, SetUserMFAPreference, AdminSetUserMFAPreference | Software TOTP enrollment and preferences |
@@ -182,9 +182,9 @@ from process logs. Records append across restart and have discriminator
 Match `operation`, `pool_id`, `username`/`user_sub` and `purpose` to the scenario.
 The API returns a masked CodeDeliveryDetails destination; capture retains the
 full destination and `code` or `temporary_password` for agent verification.
-Purposes are signup, recovery, attribute:email, attribute:phone_number and
-invitation. No email/SMS leaves the harness. Application-owned custom challenge
-mail sent through SES appears in [SES capture](SES.md).
+Purposes are signup, recovery, attribute:email, attribute:phone_number,
+invitation and signin. The built-in capture sends no email or SMS.
+Application-owned custom challenge mail sent through SES appears in [SES capture](SES.md).
 
 Signup/attribute codes last 24 hours; recovery codes last 1 hour. Codes are
 single-use and bind user, destination and account revision; reissue replaces
@@ -196,11 +196,16 @@ A concurrent account/contact change may leave an obsolete captured intent while
 the API refuses issuance; capture alone does not prove successful admission.
 
 A pool with a [custom email sender](CUSTOM-TRIGGERS.md#custom-email-sender)
-sends all its email through that handler, and none of it reaches the capture.
+sends all its email through that handler. Only SMS reaches the capture.
+For verification and recovery, the database transaction covers admission to
+the sender. A refusal preserves the previous code. The handler runs
+asynchronously and can fail after admission, in which case the new code
+remains in effect. Check the server warning and request another code.
+Sign-in stores a separate challenge before delivery for each request.
 
 ## Choice-based sign-in and emailed codes
 
-A client with `ALLOW_USER_AUTH` starts InitiateAuth with `AuthFlow: USER_AUTH`
+A client with `ALLOW_USER_AUTH` starts InitiateAuth or [AdminInitiateAuth](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_AdminInitiateAuth.html) with `AuthFlow: USER_AUTH`
 ([selection](https://docs.aws.amazon.com/cognito/latest/developerguide/authentication-flows-selection-sdk.html),
 [methods](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-authentication-flow-methods.html)).
 `AuthParameters` are `USERNAME`, `SECRET_HASH` for a confidential client,
@@ -229,7 +234,7 @@ when the address or the account's grants change.
 
 | Answer | Error |
 | --- | --- |
-| Wrong code | `CodeMismatchException`; the session stays usable for five wrong codes |
+| Wrong code | `CodeMismatchException`; the fifth wrong answer ends the session |
 | Right code after five wrong ones, a used session, another client or username | `NotAuthorizedException` |
 | Expired session or changed address | `ExpiredCodeException` |
 
@@ -245,9 +250,11 @@ Not documented by AWS, and decided here:
 - AdminCreateUser without `TemporaryPassword` in such a pool needs
   `MessageAction=SUPPRESS`, because the invitation such a user gets is not described.
 
-Differences: AvailableChallenges lists every available factor in a fixed order. `Session` from ConfirmSignUp,
-`ACCESS_TOKEN`, `TARGET_ACR_VALUES` and `MAX_AGE` are refused with
-`InvalidParameterException`, and AdminInitiateAuth has no USER_AUTH.
+AvailableChallenges lists every available factor in a fixed order.
+EventBus does not implement [immediate sign-in after confirmation](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_InitiateAuth.html).
+Both initiation APIs ignore a top-level `Session` and start a new flow.
+`ACCESS_TOKEN`, `TARGET_ACR_VALUES` and `MAX_AGE` in AuthParameters return
+`InvalidParameterException`.
 
 ### Unknown users
 
@@ -268,10 +275,11 @@ for USER_AUTH, and simulates the first SRP step, which EventBus refuses with
 
 ### Authentication methods in tokens
 
-Access and ID tokens carry `amr`, and refreshing keeps it. AWS adds it to
-tokens ["from any sign-in entry point"](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-step-up-authentication.html),
-so tokens from InitiateAuth and RespondToAuthChallenge have it as well as those
-from managed login.
+For compatibility with v0.26.0, only clients with `ALLOW_USER_AUTH` get
+`amr` on new sign-ins. This differs from [Cognito's AMR behavior](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-step-up-authentication.html).
+Enabling the flow adds the claim to access and ID tokens for the methods
+below, including managed login. Update exact claim comparisons before
+enabling it. Refresh preserves the original grant's methods.
 
 | Sign-in | `amr` |
 | --- | --- |
@@ -309,8 +317,10 @@ access_token_validity, id_token_validity, refresh_token_validity and
 token_validity_units override those defaults and persist. Pools also take
 allowed_first_auth_factors and auto_verified_attributes, and clients
 explicit_auth_flows, auth_session_validity and prevent_user_existence_errors,
-with the values of the native settings; an omitted one keeps what is stored; unit fields are
-access_token, id_token and refresh_token.
+with the values of the native settings. Omitted settings retain stored values.
+An empty list clears auto_verified_attributes or explicit_auth_flows.
+allowed_first_auth_factors requires at least one entry. Token validity units
+use access_token, id_token and refresh_token.
 
 Configure application-owned Node Define/Create/Verify handlers through
 [custom trigger configuration](CUSTOM-TRIGGERS.md), with ALLOW_CUSTOM_AUTH.

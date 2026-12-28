@@ -50,7 +50,7 @@ func TestNewPasswordInitialAssignmentOfRequiredImmutableStandardAttribute(t *tes
 func TestNewPasswordContactReplacementInvalidatesOldVerification(t *testing.T) {
 	env := newWorkflowEnvironment(t, nil, map[string]any{"ReadAttributes": []string{"email", "email_verified", "phone_number", "phone_number_verified"}})
 	user, response := inviteForCompletion(t, env, []map[string]string{{"Name": "email", "Value": "old@example.test"}, {"Name": "email_verified", "Value": "true"}, {"Name": "phone_number", "Value": "+15551234567"}, {"Name": "phone_number_verified", "Value": "true"}})
-	require.NoError(t, env.store.putVerification(t.Context(), user, verificationSpec{"attribute:email", "email", "old@example.test", "123456", env.store.now().Add(time.Hour)}, func() error { return nil }))
+	require.NoError(t, env.store.putVerification(t.Context(), user, verificationSpec{"attribute:email", "email", "old@example.test", "123456", env.store.now().Add(time.Hour)}, nil))
 	values := response["ChallengeResponses"].(map[string]string)
 	values["userAttributes.email"] = "new@example.test"
 	values["userAttributes.phone_number"] = "+15557654321"

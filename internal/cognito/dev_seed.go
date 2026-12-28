@@ -21,6 +21,12 @@ type CognitoSeedFile struct {
 	Pools []CognitoSeedPool `yaml:"pools"`
 }
 
+// YAML normally writes a nil slice as [] and omitempty drops both.
+// Preserve the difference between retaining and clearing a stored setting.
+type seedList []string
+
+func (list seedList) IsZero() bool { return list == nil }
+
 type CognitoSeedPool struct {
 	ID             string             `yaml:"id"`
 	Region         string             `yaml:"region"`
@@ -28,8 +34,8 @@ type CognitoSeedPool struct {
 	PasswordPolicy *PasswordPolicy    `yaml:"password_policy"`
 	// Native pool settings, validated as CreateUserPool validates them. An
 	// omitted one keeps what is stored.
-	AllowedFirstAuthFactors []string            `yaml:"allowed_first_auth_factors"`
-	AutoVerifiedAttributes  []string            `yaml:"auto_verified_attributes"`
+	AllowedFirstAuthFactors seedList            `yaml:"allowed_first_auth_factors,omitempty"`
+	AutoVerifiedAttributes  seedList            `yaml:"auto_verified_attributes,omitempty"`
 	Clients                 []CognitoSeedClient `yaml:"clients"`
 	Users                   []CognitoSeedUser   `yaml:"users"`
 }
@@ -52,7 +58,7 @@ type CognitoSeedClient struct {
 	OAuth                *CognitoSeedOAuth   `yaml:"oauth"`
 	// Native client settings, validated as CreateUserPoolClient validates
 	// them. An omitted one keeps what is stored.
-	ExplicitAuthFlows          []string `yaml:"explicit_auth_flows"`
+	ExplicitAuthFlows          seedList `yaml:"explicit_auth_flows,omitempty"`
 	AuthSessionValidity        *int     `yaml:"auth_session_validity"`
 	PreventUserExistenceErrors string   `yaml:"prevent_user_existence_errors"`
 }
@@ -211,12 +217,12 @@ func ApplyCognitoSeed(ctx context.Context, store *CognitoStore, seed *CognitoSee
 				}
 				client.OAuth = oauth
 			}
-			if len(c.ExplicitAuthFlows) != 0 || c.AuthSessionValidity != nil {
+			if c.ExplicitAuthFlows != nil || c.AuthSessionValidity != nil {
 				flows, minutes, err := createClientAuthConfig(c.ExplicitAuthFlows, c.AuthSessionValidity)
 				if err != nil {
 					return fmt.Errorf("client %q: %w", c.ID, err)
 				}
-				if len(c.ExplicitAuthFlows) != 0 {
+				if c.ExplicitAuthFlows != nil {
 					client.ExplicitAuthFlows = flows
 				}
 				if c.AuthSessionValidity != nil {
@@ -275,20 +281,20 @@ func ApplyCognitoSeed(ctx context.Context, store *CognitoStore, seed *CognitoSee
 }
 
 func applySeedPoolSettings(ctx context.Context, store *CognitoStore, seed CognitoSeedPool) error {
-	if len(seed.AllowedFirstAuthFactors) == 0 && len(seed.AutoVerifiedAttributes) == 0 {
+	if seed.AllowedFirstAuthFactors == nil && seed.AutoVerifiedAttributes == nil {
 		return nil
 	}
 	pool, err := store.LookupPool(ctx, seed.ID)
 	if err != nil {
 		return err
 	}
-	if len(seed.AllowedFirstAuthFactors) != 0 {
+	if seed.AllowedFirstAuthFactors != nil {
 		if err = validateFirstAuthFactors(seed.AllowedFirstAuthFactors); err != nil {
 			return err
 		}
 		pool.FirstAuthFactors = seed.AllowedFirstAuthFactors
 	}
-	if len(seed.AutoVerifiedAttributes) != 0 {
+	if seed.AutoVerifiedAttributes != nil {
 		if err = NormalizePoolWorkflowConfig(seed.AutoVerifiedAttributes, nil, nil); err != nil {
 			return err
 		}

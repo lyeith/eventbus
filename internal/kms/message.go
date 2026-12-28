@@ -73,14 +73,15 @@ func (s *Service) EncryptMessage(arn string, plaintext []byte, encryptionContext
 
 	// The header tag authenticates everything written so far, under IV zero.
 	// The frame's IV is its sequence number, so the two never coincide.
-	message := bytes.NewBuffer(bytes.Clone(header.Bytes()))
 	headerIV := make([]byte, gcmNonceBytes)
+	tag := gcm.Seal(nil, headerIV, nil, header.Bytes())
+	message := &header
 	message.Write(headerIV)
-	message.Write(gcm.Seal(nil, headerIV, nil, header.Bytes()))
+	message.Write(tag)
 
 	const sequence = 1
 	frameIV := binary.BigEndian.AppendUint32(make([]byte, gcmNonceBytes-4), sequence)
-	aad := append(bytes.Clone(messageID), finalFrameLabel...)
+	aad := append(messageID, finalFrameLabel...)
 	aad = binary.BigEndian.AppendUint32(aad, sequence)
 	aad = binary.BigEndian.AppendUint64(aad, uint64(len(plaintext)))
 	put32(message, finalFrame)

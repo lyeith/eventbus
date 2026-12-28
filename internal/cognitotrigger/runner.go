@@ -150,7 +150,7 @@ func (r *Runner) Invoke(ctx context.Context, poolID, name string, event map[stri
 	if err != nil {
 		return nil, err
 	}
-	payload, err := admitted.execute(event)
+	payload, err := admitted.execute(event, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -169,11 +169,7 @@ func (r *Runner) InvokeAsync(poolID, name string, event map[string]any, failed f
 	if err != nil {
 		return err
 	}
-	go func() {
-		if _, err := admitted.execute(event); err != nil {
-			failed(err)
-		}
-	}()
+	go admitted.execute(event, failed)
 	return nil
 }
 
@@ -212,7 +208,7 @@ func (r *Runner) admit(ctx context.Context, poolID, name string) (*admission, er
 	return &admission{runner: r, poolID: poolID, name: name, id: id, ctx: execution, cancel: cancel, release: release}, nil
 }
 
-func (a *admission) execute(event map[string]any) ([]byte, error) {
+func (a *admission) execute(event map[string]any, failed func(error)) (payload []byte, err error) {
 	r, name := a.runner, a.name
 	defer a.cancel()
 	var ownershipErr error
@@ -234,6 +230,14 @@ func (a *admission) execute(event map[string]any) ([]byte, error) {
 			panic(recovered)
 		}
 	}()
+	// Report failures before releasing the invocation and waking Close.
+	if failed != nil {
+		defer func() {
+			if err != nil {
+				failed(err)
+			}
+		}()
+	}
 	input, err := json.Marshal(event)
 	if err != nil || len(input) > MaxEventBytes {
 		return nil, &InvocationError{Kind: InvalidResponse, Trigger: name, Cause: err}

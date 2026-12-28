@@ -48,9 +48,8 @@ func verificationDigest(salt, code string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// putVerification replaces the code for one user and purpose, and commits it
-// only if send succeeds. send runs inside the transaction, so it must not use
-// this store.
+// putVerification commits a replacement after optional custom sender
+// admission. The callback must not access this store or wait for delivery.
 func (s *CognitoStore) putVerification(ctx context.Context, user *CognitoUser, spec verificationSpec, send func() error) error {
 	var saltBytes [16]byte
 	if _, err := rand.Read(saltBytes[:]); err != nil {
@@ -80,8 +79,10 @@ func (s *CognitoStore) putVerification(ctx context.Context, user *CognitoUser, s
 	if count == 0 {
 		return errTokenRevoked
 	}
-	if err = send(); err != nil {
-		return err
+	if send != nil {
+		if err = send(); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

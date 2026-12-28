@@ -264,7 +264,7 @@ func TestManagedLoginCodeFlowIssuesCognitoTokens(t *testing.T) {
 	}
 	id := unverifiedClaims(t, tokens["id_token"].(string))
 	require.Equal(t, "nonce-1", id["nonce"])
-	require.Equal(t, []any{"pwd"}, id["amr"])
+	require.NotContains(t, id, "amr")
 	require.Equal(t, f.client, id["aud"])
 	require.Equal(t, f.issuer, id["iss"])
 	require.Equal(t, "id", id["token_use"])
@@ -307,7 +307,7 @@ func TestManagedLoginCodeFlowIssuesCognitoTokens(t *testing.T) {
 	require.Equal(t, http.StatusOK, status, "%v", refreshed)
 	require.Nil(t, refreshed["refresh_token"], "refresh does not rotate")
 	renewed := unverifiedClaims(t, refreshed["id_token"].(string))
-	require.Equal(t, []any{"pwd"}, renewed["amr"])
+	require.NotContains(t, renewed, "amr")
 	require.Nil(t, renewed["nonce"], "nonce belongs to the authorization request only")
 	require.Equal(t, id["auth_time"], renewed["auth_time"])
 	require.Equal(t, "openid email profile", unverifiedClaims(t, refreshed["access_token"].(string))["scope"])

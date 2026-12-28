@@ -352,7 +352,16 @@ func TestPasswordlessAccounts(t *testing.T) {
 	requireRefusal(t, "InvalidPasswordException", status, body)
 }
 
-// amr is stated by every way of signing in and kept by refreshing.
+func TestPasswordWithoutChoicePreservesClaims(t *testing.T) {
+	env := newWorkflowEnvironment(t, nil, nil)
+	env.confirmed(t, "person")
+	status, body := postCognito(t, env.server.URL, "InitiateAuth", map[string]any{"ClientId": env.client, "AuthFlow": "USER_PASSWORD_AUTH", "AuthParameters": env.withHash("person", map[string]string{"PASSWORD": "InitialPass1!"})})
+	require.Equal(t, http.StatusOK, status, body)
+	result := requireAMR(t, body)
+	requireTokenAMR(t, result["RefreshToken"].(string))
+}
+
+// Choice-enabled clients keep the original methods on refresh.
 func TestAMR(t *testing.T) {
 	env := newChoiceEnvironment(t, nil)
 	env.confirmed(t, "person")
@@ -452,7 +461,15 @@ func TestCustomEmailSenderReceivesEveryLetter(t *testing.T) {
 	call("GetUserAttributeVerificationCode", map[string]any{"AccessToken": access, "AttributeName": "email"})
 	last("VerifyUserAttribute", false, "person")
 	call("UpdateUserAttributes", map[string]any{"AccessToken": access, "UserAttributes": []map[string]string{{"Name": "email", "Value": "moved@example.test"}}})
-	last("UpdateUserAttribute", false, "person")
+	checkRecipient := func(want string) {
+		t.Helper()
+		last("UpdateUserAttribute", false, "person")
+		request := sender.sent[len(sender.sent)-1].event["request"].(map[string]any)
+		require.Equal(t, want, request["userAttributes"].(map[string]string)["email"])
+	}
+	checkRecipient("moved@example.test")
+	call("AdminUpdateUserAttributes", map[string]any{"UserPoolId": env.pool, "Username": "person", "UserAttributes": []map[string]string{{"Name": "email", "Value": "again@example.test"}}})
+	checkRecipient("again@example.test")
 	call("AdminCreateUser", map[string]any{"UserPoolId": env.pool, "Username": "guest", "TemporaryPassword": "Tmp<Pass>1!", "DesiredDeliveryMediums": []string{"EMAIL"}, "UserAttributes": []map[string]string{{"Name": "email", "Value": "guest@example.test"}}})
 	require.Equal(t, "Tmp&lt;Pass&gt;1!", last("AdminCreateUser", false, "guest"))
 	require.Zero(t, env.capture.count(), "the sender replaces the built-in delivery")
@@ -531,6 +548,17 @@ func TestSeedNativeSignInSettings(t *testing.T) {
 	require.Equal(t, []string{"email"}, pool.AutoVerifiedAttributes)
 	require.True(t, slices.Contains(client.ExplicitAuthFlows, "ALLOW_USER_AUTH"), fmt.Sprint(client.ExplicitAuthFlows))
 	require.Equal(t, "ENABLED", client.PreventUserExistenceErrors)
+	seed.AutoVerifiedAttributes = []string{}
+	seed.Clients[0].ExplicitAuthFlows = []string{}
+	require.NoError(t, ApplyCognitoSeed(t.Context(), store, &CognitoSeedFile{Pools: []CognitoSeedPool{seed}}))
+	pool, err = store.LookupPool(t.Context(), seed.ID)
+	require.NoError(t, err)
+	require.Empty(t, pool.AutoVerifiedAttributes)
+	client, err = store.LookupClient(t.Context(), "client")
+	require.NoError(t, err)
+	require.Equal(t, []string{}, client.ExplicitAuthFlows)
+	seed.AllowedFirstAuthFactors = []string{}
+	require.Error(t, ApplyCognitoSeed(t.Context(), store, &CognitoSeedFile{Pools: []CognitoSeedPool{seed}}))
 	seed.AllowedFirstAuthFactors = []string{"SMS_OTP"}
 	require.Error(t, ApplyCognitoSeed(t.Context(), store, &CognitoSeedFile{Pools: []CognitoSeedPool{seed}}))
 }

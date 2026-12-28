@@ -199,35 +199,41 @@ func (s *Handler) customSender(poolID string) bool {
 
 // prepareDelivery is the one owner of every message Cognito sends: codes for
 // signing up, recovering, proving an attribute and signing in, and
-// invitations. It returns where the message goes and the act of sending it,
-// which touches no Cognito state. A pool's custom email sender replaces the
-// built-in delivery of all its email.
+// invitations. Finish synchronous capture before taking the store lock.
+// Only the custom sender's nonblocking admission can run inside a transaction.
 func (s *Handler) prepareDelivery(ctx context.Context, message managedMessage) (codeDeliveryDetails, func() error, error) {
 	details := deliveryDetails(message.attribute, message.destination)
-	var send func() error
+	purpose := "verification"
+	if message.kind.purpose == "signin" || message.kind.purpose == "invitation" {
+		purpose = message.kind.purpose
+	}
+	failure := workflowCodeError("CodeDeliveryFailureException", "Failed to deliver "+purpose+" message")
 	if details.DeliveryMedium == "EMAIL" && s.customSender(message.user.PoolID) {
 		event, secret, err := s.customEmail(ctx, message)
 		if err != nil {
 			return details, nil, err
 		}
-		send = func() error { return s.emailSender.Send(message.user.PoolID, event, secret) }
-	} else if s.notifications != nil {
+		return details, func() error {
+			if s.emailSender.Send(message.user.PoolID, event, secret) != nil {
+				return failure
+			}
+			return nil
+		}, nil
+	}
+	if s.notifications != nil {
 		notification := Notification{Operation: message.kind.operation, PoolID: message.user.PoolID, ClientID: message.clientID,
 			Username: message.user.Username, UserSub: message.user.Sub, Destination: message.destination, DeliveryMedium: details.DeliveryMedium,
 			AttributeName: message.attribute, Purpose: message.kind.verificationPurpose(message.attribute), Code: message.code, TemporaryPassword: message.temporaryPassword, Timestamp: s.cognito.now().UTC()}
-		send = func() error { return s.notifications.Deliver(ctx, notification) }
-	}
-	return details, func() error {
-		if send == nil || send() != nil {
-			return workflowCodeError("CodeDeliveryFailureException", "Failed to deliver "+message.kind.purpose+" message")
+		if s.notifications.Deliver(ctx, notification) == nil {
+			return details, nil, nil
 		}
-		return nil
-	}, nil
+	}
+	return details, nil, failure
 }
 
 func (s *Handler) deliver(ctx context.Context, message managedMessage) (codeDeliveryDetails, error) {
 	details, send, err := s.prepareDelivery(ctx, message)
-	if err != nil {
+	if err != nil || send == nil {
 		return details, err
 	}
 	return details, send()
@@ -247,7 +253,11 @@ func (s *Handler) customEmail(ctx context.Context, message managedMessage) (map[
 	if message.kind.clientMetadata {
 		request["clientMetadata"] = message.metadata
 	}
-	event, err := s.triggerEvent(ctx, message.clientID, message.user, message.kind.source, request)
+	// An attribute update can leave the caller's user snapshot with the
+	// previous address. Send to the destination bound to this code.
+	recipient := *message.user
+	recipient.Email = message.destination
+	event, err := s.triggerEvent(ctx, message.clientID, &recipient, message.kind.source, request)
 	if message.temporaryPassword != "" {
 		// Cognito escapes these in a temporary password, and only there:
 		// https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-lambda-custom-sender-triggers.html

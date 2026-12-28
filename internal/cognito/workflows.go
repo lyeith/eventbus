@@ -173,8 +173,8 @@ func selectRecoveryDestination(pool *CognitoPool, attributes map[string]string) 
 	return "", "", errNoRecoveryDestination
 }
 
-// issueVerification stores a code and sends it as one step: an answer waits
-// until the code exists, and a failed delivery keeps the code sent before.
+// Capture precedes storage. Custom sender admission shares the transaction
+// so an immediate answer waits for commit. Either refusal keeps the old code.
 func (s *Handler) issueVerification(ctx context.Context, kind messageKind, clientID string, user *CognitoUser, attribute, destination string, metadata map[string]string, ttl time.Duration) (codeDeliveryDetails, error) {
 	code, err := generateVerificationCode()
 	if err != nil {
