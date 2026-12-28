@@ -196,6 +196,7 @@ func (s *CognitoStore) bootstrap() error {
 		`ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE challenge_sessions ADD COLUMN state_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE challenge_sessions ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE authorization_codes ADD COLUMN amr TEXT NOT NULL DEFAULT ''`,
 	}
 	for _, stmt := range migrations {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
@@ -391,6 +392,9 @@ type CognitoClient struct {
 	ExplicitAuthFlows   []string
 	AuthSessionValidity int
 	OAuth               *ClientOAuthConfig
+	// PreventUserExistenceErrors is "ENABLED", "LEGACY", or empty for clients
+	// stored before it was kept, which behave as LEGACY.
+	PreventUserExistenceErrors string
 }
 
 // LookupClient returns the client row keyed on id. Returns sql.ErrNoRows if

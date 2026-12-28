@@ -25,6 +25,8 @@ type CognitoPool struct {
 	AutoVerifiedAttributes []string
 	AccountRecoverySetting *AccountRecoverySetting
 	AdminCreateUserConfig  *AdminCreateUserConfig
+	// FirstAuthFactors is Policies.SignInPolicy.AllowedFirstAuthFactors.
+	FirstAuthFactors []string
 }
 
 func (s *CognitoStore) LookupPool(ctx context.Context, id string) (*CognitoPool, error) {
@@ -190,6 +192,14 @@ func (s *Handler) poolResponse(p *CognitoPool) map[string]any {
 	if p.PasswordPolicy != nil {
 		out["Policies"] = map[string]any{"PasswordPolicy": poolPasswordPolicyResponse(p.PasswordPolicy)}
 	}
+	if p.FirstAuthFactors != nil {
+		policies, _ := out["Policies"].(map[string]any)
+		if policies == nil {
+			policies = map[string]any{}
+			out["Policies"] = policies
+		}
+		policies["SignInPolicy"] = signInPolicy{p.FirstAuthFactors}
+	}
 	if p.SchemaAttributes != nil {
 		out["SchemaAttributes"] = p.SchemaAttributes
 	}
@@ -227,6 +237,9 @@ func clientResponse(c *CognitoClient) map[string]any {
 	}
 	if c.WriteAttributes != nil {
 		out["WriteAttributes"] = c.WriteAttributes
+	}
+	if c.PreventUserExistenceErrors != "" {
+		out["PreventUserExistenceErrors"] = c.PreventUserExistenceErrors
 	}
 	c.OAuth.response(out)
 	return out

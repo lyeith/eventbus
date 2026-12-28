@@ -260,7 +260,7 @@ func (s *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 // owner and issues an authorization code. It returns the client redirect, or
 // a refusal to show on the sign-in page.
 func (s *Handler) completeManagedSignIn(ctx context.Context, request *authorizationRequest, login, password string) (string, *authFlowError, error) {
-	user, next, failure, err := s.verifyPasswordSignIn(ctx, request.client.PoolID, login, password)
+	user, next, failure, err := s.verifyPasswordSignIn(ctx, request.client, login, password)
 	if err != nil || failure != nil {
 		return "", failure, err
 	}
@@ -274,6 +274,7 @@ func (s *Handler) completeManagedSignIn(ctx context.Context, request *authorizat
 		PoolID: user.PoolID, ClientID: request.client.ID, Sub: user.Sub, AuthVersion: user.AuthVersion,
 		AuthTime: s.cognito.now(), RedirectURI: request.redirectURI, Scope: request.scope,
 		Nonce: request.nonce, CodeChallenge: request.codeChallenge,
+		AMR: completedFactors(factorPassword),
 	})
 	if errors.Is(err, errAuthenticationInvalid) {
 		return "", &authFlowError{"NotAuthorizedException", "Authentication is no longer valid"}, nil
@@ -433,7 +434,7 @@ func (s *Handler) redeemAuthorizationCode(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.writeOAuthTokens(w, r, client, user, tokenGrant{
-		AuthTime: grant.AuthTime, OriginJTI: newJTI(), AuthVersion: grant.AuthVersion, Scope: grant.Scope, Nonce: grant.Nonce,
+		AuthTime: grant.AuthTime, OriginJTI: newJTI(), AuthVersion: grant.AuthVersion, Scope: grant.Scope, Nonce: grant.Nonce, AMR: grant.AMR,
 	}, true)
 }
 

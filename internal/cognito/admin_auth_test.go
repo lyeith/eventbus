@@ -279,7 +279,7 @@ func TestWriteAuthenticated_RejectsStaleAccountSnapshot(t *testing.T) {
 				require.NoError(t, err)
 			}
 			response := httptest.NewRecorder()
-			handler.writeAuthenticated(response, httptest.NewRequest(http.MethodPost, "/", nil), adminAuthPool, adminAuthClient, user, "test")
+			handler.writeAuthenticated(response, httptest.NewRequest(http.MethodPost, "/", nil), adminAuthPool, adminAuthClient, user, nil, "test")
 			assert.Equal(t, http.StatusBadRequest, response.Code)
 			assert.Contains(t, response.Body.String(), "NotAuthorizedException")
 			assert.NotContains(t, response.Body.String(), "AuthenticationResult")

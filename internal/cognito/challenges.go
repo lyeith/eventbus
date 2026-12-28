@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 )
@@ -13,6 +14,7 @@ import (
 var supportedChallenges = map[string]bool{
 	"SOFTWARE_TOKEN_MFA": true, "SMS_MFA": true,
 	"NEW_PASSWORD_REQUIRED": true, "PASSWORD_VERIFIER": true, "CUSTOM_CHALLENGE": true,
+	challengeSelect: true, challengePassword: true, challengePasswordSRP: true, challengeEmailOTP: true,
 }
 
 type respondToAuthChallengeRequest struct {
@@ -67,6 +69,14 @@ func (s *Handler) respondToAuthChallenge(w http.ResponseWriter, r *http.Request,
 		cognitoJSONError(w, http.StatusBadRequest, "InvalidParameterException", fmt.Sprintf("Unsupported ChallengeName: %s", req.ChallengeName))
 		return
 	}
+	if req.ChallengeName == challengePassword || req.ChallengeName == challengePasswordSRP {
+		// Naming the choice directly is the documented short form of selecting it.
+		req.ChallengeResponses = maps.Clone(req.ChallengeResponses)
+		if req.ChallengeResponses == nil {
+			req.ChallengeResponses = map[string]string{}
+		}
+		req.ChallengeResponses["ANSWER"], req.ChallengeName = req.ChallengeName, challengeSelect
+	}
 	client, err := s.cognito.LookupClient(r.Context(), req.ClientID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -109,11 +119,15 @@ func (s *Handler) respondToAuthChallenge(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	if row.ExpiresAt <= s.cognito.now().Unix() {
-		if row.StateJSON != "" {
+		if row.StateJSON != "" && req.ChallengeName != challengeEmailOTP {
 			invalidChallengeSession(w)
 		} else {
 			cognitoJSONError(w, http.StatusBadRequest, "ExpiredCodeException", "Code has expired")
 		}
+		return
+	}
+	if req.ChallengeName == challengeSelect || req.ChallengeName == challengeEmailOTP {
+		s.respondChoice(w, r, req, client, row)
 		return
 	}
 	user, err := s.cognito.LookupUserBySub(r.Context(), row.Sub)
@@ -148,6 +162,8 @@ func (s *Handler) respondToAuthChallenge(w http.ResponseWriter, r *http.Request,
 		invalidChallengeSession(w)
 		return
 	}
+	// Both codes here are second factors: a password always came first.
+	factor := factorTOTP
 	switch req.ChallengeName {
 	case "SOFTWARE_TOKEN_MFA":
 		code := req.ChallengeResponses["SOFTWARE_TOKEN_MFA_CODE"]
@@ -156,6 +172,7 @@ func (s *Handler) respondToAuthChallenge(w http.ResponseWriter, r *http.Request,
 			return
 		}
 	case "SMS_MFA":
+		factor = factorSMS
 		if !s.allowLegacyFixtureAuth(client) || !isSixDigits(req.ChallengeResponses["SMS_MFA_CODE"]) {
 			cognitoJSONError(w, http.StatusBadRequest, "CodeMismatchException", "Invalid code")
 			return
@@ -171,7 +188,7 @@ func (s *Handler) respondToAuthChallenge(w http.ResponseWriter, r *http.Request,
 		state.History = append(state.History, challengeResult{Name: req.ChallengeName, Result: true})
 		s.advanceCustomAuth(w, r, client, user, state, req.ClientMetadata)
 	} else {
-		s.writeAuthenticated(w, r, row.PoolID, row.ClientID, user, "RespondToAuthChallenge")
+		s.writeAuthenticated(w, r, row.PoolID, row.ClientID, user, completedFactors(factorPassword, factor), "RespondToAuthChallenge")
 	}
 }
 
@@ -264,7 +281,7 @@ func (s *Handler) respondNewPassword(w http.ResponseWriter, r *http.Request, req
 	} else if row.StateJSON != "" && state.Mode == "custom" {
 		s.advanceCustomAuth(w, r, client, user, state, req.ClientMetadata)
 	} else {
-		s.writeAuthenticated(w, r, user.PoolID, client.ID, user, "RespondToAuthChallenge")
+		s.writeAuthenticated(w, r, user.PoolID, client.ID, user, completedFactors(factorPassword), "RespondToAuthChallenge")
 	}
 }
 

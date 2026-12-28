@@ -19,6 +19,8 @@ func TestNativeUnsupportedSettingsFailBeforeMutation(t *testing.T) {
 		{"AdminCreateUserConfig": map[string]any{"InviteMessageTemplate": map[string]any{"EmailMessage": "Hello {####}"}}},
 		{"Policies": map[string]any{"PasswordPolicy": map[string]any{"PasswordHistorySize": 2}}},
 		{"Policies": map[string]any{"PasswordPolicy": map[string]any{"min_length": 10}}},
+		{"Policies": map[string]any{"SignInPolicy": map[string]any{"AllowedFirstAuthFactors": []string{"WEB_AUTHN"}}}},
+		{"Policies": map[string]any{"SignInPolicy": map[string]any{"AllowedFirstAuthFactors": []string{}}}},
 		{"VerificationMessageTemplate": map[string]any{"DefaultEmailOption": "CONFIRM_WITH_LINK"}},
 	}
 	for _, settings := range poolCases {
@@ -36,9 +38,8 @@ func TestNativeUnsupportedSettingsFailBeforeMutation(t *testing.T) {
 	clientCases := []map[string]any{
 		{"EnableTokenRevocation": false},
 		{"AllowedOAuthFlows": []string{"implicit"}}, {"SupportedIdentityProviders": []string{"Google"}},
-		{"PreventUserExistenceErrors": "ENABLED"},
+		{"PreventUserExistenceErrors": "SOMETIMES"},
 		{"RefreshTokenRotation": map[string]any{"Feature": "ENABLED"}},
-		{"ExplicitAuthFlows": []string{"ALLOW_USER_AUTH"}},
 		{"ReadAttributes": []string{"custom:undeclared"}},
 		{"WriteAttributes": []string{"email_verified"}},
 	}

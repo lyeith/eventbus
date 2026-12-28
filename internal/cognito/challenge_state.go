@@ -4,7 +4,9 @@ package cognito
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 )
@@ -28,50 +30,72 @@ type authChallengeState struct {
 	Private          map[string]string `json:"private,omitempty"`
 	Metadata         string            `json:"metadata,omitempty"`
 	PasswordVerified bool              `json:"password_verified"`
+	// Choice-based sign-in (choice_auth.go).
+	Login string      `json:"login,omitempty"`
+	Code  *signInCode `json:"code,omitempty"`
 }
 
 func (s *Handler) issueStateChallenge(w http.ResponseWriter, r *http.Request, client *CognitoClient, user *CognitoUser, name string, parameters map[string]string, state *authChallengeState) {
+	wire, err := s.createChallenge(r.Context(), client, user, name, state)
+	if err != nil {
+		writeAuthError(w, err, name)
+		return
+	}
+	cognitoJSONResponse(w, http.StatusOK, map[string]any{"ChallengeName": name, "Session": wire, "ChallengeParameters": parameters})
+}
+
+// createChallenge persists a challenge for a user, or for a hidden one (nil)
+// that no answer can complete, and returns its opaque Session.
+func (s *Handler) createChallenge(ctx context.Context, client *CognitoClient, user *CognitoUser, name string, state *authChallengeState) (string, error) {
 	stateJSON := ""
 	if state != nil {
 		encoded, err := json.Marshal(state)
 		if err != nil {
-			cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", "Failed to encode challenge state")
-			return
+			return "", err
 		}
 		stateJSON = string(encoded)
 	}
-	signing, err := s.cognito.ensureSigningKey(r.Context(), client.PoolID)
+	signing, err := s.cognito.ensureSigningKey(ctx, client.PoolID)
 	if err != nil {
-		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", "Failed to create challenge session")
-		return
+		return "", err
 	}
 	privatePEM, err := encodePrivateKeyPEM(signing.Private)
 	if err != nil {
-		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", "Failed to create challenge session")
-		return
+		return "", err
 	}
 	wire, random, err := EncodeChallengeSession([]byte(privatePEM))
 	if err != nil {
-		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", "Failed to create challenge session")
-		return
+		return "", err
 	}
 	ttl := time.Duration(client.AuthSessionValidity) * time.Minute
 	if ttl <= 0 {
 		ttl = challengeSessionTTL
 	}
 	key := challengeSessionDBKey(random)
-	if err := s.cognito.CreateChallengeSessionWithState(r.Context(), key, user.Sub, client.PoolID, client.ID, name, ttl, stateJSON); err != nil {
-		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "User cannot continue authentication")
-		return
+	if user == nil {
+		return wire, s.cognito.createHiddenChallenge(ctx, key, client, name, ttl, stateJSON)
+	}
+	refused := workflowCodeError("NotAuthorizedException", "User cannot continue authentication")
+	if err := s.cognito.CreateChallengeSessionWithState(ctx, key, user.Sub, client.PoolID, client.ID, name, ttl, stateJSON); err != nil {
+		return "", refused
 	}
 	// Prevent a disable/reset racing between password validation and insertion.
-	current, err := s.cognito.LookupUserBySub(r.Context(), user.Sub)
+	current, err := s.cognito.LookupUserBySub(ctx, user.Sub)
 	if err != nil || !current.Enabled || current.AuthVersion != user.AuthVersion {
-		_, _ = s.cognito.ConsumeChallengeSession(r.Context(), key)
-		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "User cannot continue authentication")
+		_, _ = s.cognito.ConsumeChallengeSession(ctx, key)
+		return "", refused
+	}
+	return wire, nil
+}
+
+// writeAuthError reports a refusal with its Cognito code and logs the rest.
+func writeAuthError(w http.ResponseWriter, err error, action string) {
+	var workflow *workflowError
+	if errors.As(err, &workflow) || errors.Is(err, errUserHidden) || errors.Is(err, errUserDisabled) || errors.Is(err, errTokenRevoked) || errors.Is(err, errEmailAliasExists) || errors.Is(err, sql.ErrNoRows) {
+		writeWorkflowError(w, err)
 		return
 	}
-	cognitoJSONResponse(w, http.StatusOK, map[string]any{"ChallengeName": name, "Session": wire, "ChallengeParameters": parameters})
+	authInternalError(w, err, action)
 }
 
 func (s *Handler) newPasswordParameters(ctx context.Context, user *CognitoUser, client *CognitoClient) (map[string]string, error) {

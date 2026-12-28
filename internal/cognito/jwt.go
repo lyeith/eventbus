@@ -261,6 +261,28 @@ type tokenGrant struct {
 	AuthVersion int64
 	Scope       string
 	Nonce       string
+	// AMR lists the methods the person completed (completedFactors). Like
+	// AuthTime it belongs to the authentication, so refreshing keeps it. It is
+	// empty for custom authentication and for grants from before it was kept.
+	AMR []string
+}
+
+// The amr values Cognito documents for the factors implemented here:
+// https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-step-up-authentication.html
+const (
+	factorPassword = "pwd"
+	factorTOTP     = "otp"
+	factorSMS      = "sms"
+	factorEmailOTP = "email_otp"
+	factorsCombine = "mfa"
+)
+
+// completedFactors is the amr of a sign-in that took these distinct factors.
+func completedFactors(factors ...string) []string {
+	if len(factors) > 1 {
+		return append(factors, factorsCombine)
+	}
+	return factors
 }
 
 const defaultAPIScope = "aws.cognito.signin.user.admin"
@@ -364,6 +386,7 @@ func SignAccessToken(
 		return "", errors.New("client does not belong to token pool")
 	}
 	claims["scope"] = grant.accessScope()
+	grant.setAMR(claims)
 	if client.Native {
 		delete(claims, "email")
 		delete(claims, "aud")
@@ -443,6 +466,7 @@ func SignIDToken(ctx context.Context, store *CognitoStore, issuerBase, poolID, c
 	}) {
 		claims[name] = value
 	}
+	grant.setAMR(claims)
 	if grant.Nonce != "" {
 		claims["nonce"] = grant.Nonce
 	}
@@ -498,6 +522,7 @@ func SignRefreshToken(
 	if grant.Scope != "" {
 		claims["scope"] = grant.Scope
 	}
+	grant.setAMR(claims)
 	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 	tok.Header["kid"] = signing.Kid
 	signed, err := tok.SignedString(signing.Private)
@@ -528,6 +553,15 @@ func VerifyRefreshToken(
 	return claims, nil
 }
 
+// setAMR states the grant's methods. Without any it removes the claim, which
+// a user attribute of that name could otherwise have supplied.
+func (grant tokenGrant) setAMR(claims jwt.MapClaims) {
+	delete(claims, "amr")
+	if len(grant.AMR) != 0 {
+		claims["amr"] = grant.AMR
+	}
+}
+
 // grantOf returns the grant a verified refresh token belongs to. A token
 // minted before refresh tokens carried `auth_time` falls back to its `iat`:
 // this service mints refresh tokens only when a person authenticates and
@@ -543,9 +577,17 @@ func grantOf(claims jwt.MapClaims) (tokenGrant, error) {
 		return tokenGrant{}, err
 	}
 	scope, _ := claims["scope"].(string)
+	var amr []string
+	if values, ok := claims["amr"].([]any); ok {
+		for _, value := range values {
+			if method, ok := value.(string); ok {
+				amr = append(amr, method)
+			}
+		}
+	}
 	for _, name := range []string{"auth_time", "iat"} {
 		if value, ok := claims[name].(float64); ok && value > 0 {
-			return tokenGrant{AuthTime: time.Unix(int64(value), 0).UTC(), OriginJTI: jti, AuthVersion: version, Scope: scope}, nil
+			return tokenGrant{AuthTime: time.Unix(int64(value), 0).UTC(), OriginJTI: jti, AuthVersion: version, Scope: scope, AMR: amr}, nil
 		}
 	}
 	return tokenGrant{}, errors.New("refresh token carries no authentication time")

@@ -14,7 +14,7 @@ func TestWorkflowVerificationPersistsAcrossStoreRestart(t *testing.T) {
 	require.NoError(t, store.UpsertPool(t.Context(), "persisted-pool", "us-east-1"))
 	user, err := store.CreateUserIdentity(t.Context(), "persisted-pool", "stable-user", "mail@example.test", "InitialPass1!", "UNCONFIRMED", map[string]string{"email": "mail@example.test", "email_verified": "false"})
 	require.NoError(t, err)
-	require.NoError(t, store.putVerification(t.Context(), user, verificationSpec{"signup", "email", user.Email, "012345", store.now().Add(24 * time.Hour)}))
+	require.NoError(t, store.putVerification(t.Context(), user, verificationSpec{"signup", "email", user.Email, "012345", store.now().Add(24 * time.Hour)}, func() error { return nil }))
 	require.NoError(t, store.Close())
 	store, err = OpenCognitoStore(path)
 	require.NoError(t, err)
@@ -35,7 +35,7 @@ func TestWorkflowCodeAttemptLimitDoesNotConfirmUser(t *testing.T) {
 	require.NoError(t, store.UpsertPool(t.Context(), "attempts-pool", "us-east-1"))
 	user, err := store.CreateUserIdentity(t.Context(), "attempts-pool", "attempt-user", "mail@example.test", "InitialPass1!", "UNCONFIRMED", map[string]string{"email": "mail@example.test"})
 	require.NoError(t, err)
-	require.NoError(t, store.putVerification(t.Context(), user, verificationSpec{"signup", "email", user.Email, "012345", store.now().Add(24 * time.Hour)}))
+	require.NoError(t, store.putVerification(t.Context(), user, verificationSpec{"signup", "email", user.Email, "012345", store.now().Add(24 * time.Hour)}, func() error { return nil }))
 	for range 5 {
 		var workflow *workflowError
 		require.ErrorAs(t, store.confirmVerification(t.Context(), user, "signup", "999999", true), &workflow)
@@ -47,6 +47,6 @@ func TestWorkflowCodeAttemptLimitDoesNotConfirmUser(t *testing.T) {
 	unchanged, err := store.LookupUserBySub(t.Context(), user.Sub)
 	require.NoError(t, err)
 	require.Equal(t, "UNCONFIRMED", unchanged.Status)
-	require.NoError(t, store.putVerification(t.Context(), user, verificationSpec{"signup", "email", user.Email, "123456", store.now().Add(24 * time.Hour)}))
+	require.NoError(t, store.putVerification(t.Context(), user, verificationSpec{"signup", "email", user.Email, "123456", store.now().Add(24 * time.Hour)}, func() error { return nil }))
 	require.NoError(t, store.confirmVerification(t.Context(), user, "signup", "123456", true))
 }

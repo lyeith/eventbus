@@ -150,7 +150,113 @@ func validateInvitationDelivery(attributes map[string]string, desiredMediums []s
 	return nil
 }
 
-func (s *Handler) deliverInvitation(ctx context.Context, clientID string, user *CognitoUser, temporaryPassword string, desiredMediums []string) error {
+// messageKind is one of the messages Cognito sends by itself. Its source is
+// the custom email sender's trigger source; Cognito passes the caller's
+// ClientMetadata on for three of them.
+// https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-lambda-custom-email-sender.html
+type messageKind struct {
+	operation      string
+	purpose        string
+	source         string
+	clientMetadata bool
+}
+
+var (
+	signUpMessage               = messageKind{"SignUp", "signup", "CustomEmailSender_SignUp", true}
+	resendMessage               = messageKind{"ResendConfirmationCode", "signup", "CustomEmailSender_ResendCode", false}
+	recoveryMessage             = messageKind{"ForgotPassword", "recovery", "CustomEmailSender_ForgotPassword", true}
+	invitationMessage           = messageKind{"AdminCreateUser", "invitation", "CustomEmailSender_AdminCreateUser", false}
+	verifyAttributeMessage      = messageKind{"GetUserAttributeVerificationCode", "attribute", "CustomEmailSender_VerifyUserAttribute", false}
+	updateAttributeMessage      = messageKind{"UpdateUserAttributes", "attribute", "CustomEmailSender_UpdateUserAttribute", false}
+	adminUpdateAttributeMessage = messageKind{"AdminUpdateUserAttributes", "attribute", "CustomEmailSender_UpdateUserAttribute", false}
+)
+
+func signInMessage(operation string) messageKind {
+	return messageKind{operation, "signin", "CustomEmailSender_Authentication", true}
+}
+
+// managedMessage is one message to one person: a code, or an invitation's
+// temporary password.
+type managedMessage struct {
+	kind                    messageKind
+	clientID                string
+	user                    *CognitoUser
+	attribute, destination  string
+	code, temporaryPassword string
+	metadata                map[string]string
+}
+
+// EmailSender runs a pool's custom email sender. Send returns once the
+// handler is accepted: like Cognito, the caller never learns how it ended.
+type EmailSender interface {
+	Sends(poolID string) bool
+	Send(poolID string, event map[string]any, secret string) error
+}
+
+func (s *Handler) customSender(poolID string) bool {
+	return s.emailSender != nil && s.emailSender.Sends(poolID)
+}
+
+// prepareDelivery is the one owner of every message Cognito sends: codes for
+// signing up, recovering, proving an attribute and signing in, and
+// invitations. It returns where the message goes and the act of sending it,
+// which touches no Cognito state. A pool's custom email sender replaces the
+// built-in delivery of all its email.
+func (s *Handler) prepareDelivery(ctx context.Context, message managedMessage) (codeDeliveryDetails, func() error, error) {
+	details := deliveryDetails(message.attribute, message.destination)
+	var send func() error
+	if details.DeliveryMedium == "EMAIL" && s.customSender(message.user.PoolID) {
+		event, secret, err := s.customEmail(ctx, message)
+		if err != nil {
+			return details, nil, err
+		}
+		send = func() error { return s.emailSender.Send(message.user.PoolID, event, secret) }
+	} else if s.notifications != nil {
+		notification := Notification{Operation: message.kind.operation, PoolID: message.user.PoolID, ClientID: message.clientID,
+			Username: message.user.Username, UserSub: message.user.Sub, Destination: message.destination, DeliveryMedium: details.DeliveryMedium,
+			AttributeName: message.attribute, Purpose: message.kind.verificationPurpose(message.attribute), Code: message.code, TemporaryPassword: message.temporaryPassword, Timestamp: s.cognito.now().UTC()}
+		send = func() error { return s.notifications.Deliver(ctx, notification) }
+	}
+	return details, func() error {
+		if send == nil || send() != nil {
+			return workflowCodeError("CodeDeliveryFailureException", "Failed to deliver "+message.kind.purpose+" message")
+		}
+		return nil
+	}, nil
+}
+
+func (s *Handler) deliver(ctx context.Context, message managedMessage) (codeDeliveryDetails, error) {
+	details, send, err := s.prepareDelivery(ctx, message)
+	if err != nil {
+		return details, err
+	}
+	return details, send()
+}
+
+// verificationPurpose keys a stored code. Each attribute has its own.
+func (kind messageKind) verificationPurpose(attribute string) string {
+	if kind.purpose == "attribute" {
+		return "attribute:" + attribute
+	}
+	return kind.purpose
+}
+
+// customEmail is the sender's event and the secret to encrypt into it.
+func (s *Handler) customEmail(ctx context.Context, message managedMessage) (map[string]any, string, error) {
+	request := map[string]any{"type": "customEmailSenderRequestV1"}
+	if message.kind.clientMetadata {
+		request["clientMetadata"] = message.metadata
+	}
+	event, err := s.triggerEvent(ctx, message.clientID, message.user, message.kind.source, request)
+	if message.temporaryPassword != "" {
+		// Cognito escapes these in a temporary password, and only there:
+		// https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-lambda-custom-sender-triggers.html
+		return event, strings.NewReplacer("<", "&lt;", ">", "&gt;").Replace(message.temporaryPassword), err
+	}
+	return event, message.code, err
+}
+
+func (s *Handler) deliverInvitation(ctx context.Context, user *CognitoUser, temporaryPassword string, desiredMediums []string) error {
 	if len(desiredMediums) == 0 {
 		desiredMediums = []string{"SMS"}
 	}
@@ -166,9 +272,8 @@ func (s *Handler) deliverInvitation(ctx context.Context, clientID string, user *
 		if medium == "SMS" {
 			attribute = "phone_number"
 		}
-		notification := Notification{Operation: "AdminCreateUser", PoolID: user.PoolID, ClientID: clientID, Username: user.Username, UserSub: user.Sub, Destination: attributes[attribute], DeliveryMedium: medium, AttributeName: attribute, Purpose: "invitation", TemporaryPassword: temporaryPassword, Timestamp: s.cognito.now().UTC()}
-		if s.notifications == nil || s.notifications.Deliver(ctx, notification) != nil {
-			return &workflowError{"CodeDeliveryFailureException", "Failed to deliver invitation message"}
+		if _, err = s.deliver(ctx, managedMessage{kind: invitationMessage, user: user, attribute: attribute, destination: attributes[attribute], temporaryPassword: temporaryPassword}); err != nil {
+			return err
 		}
 	}
 	return nil

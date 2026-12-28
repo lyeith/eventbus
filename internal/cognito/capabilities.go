@@ -53,7 +53,7 @@ func (req *createUserPoolRequest) UnmarshalJSON(raw []byte) error {
 		return err
 	}
 	if decoded.Policies != nil {
-		if err := validateNativeFields(decoded.Policies.raw, []string{"PasswordPolicy"}, map[string]string{"SignInPolicy": "{\"AllowedFirstAuthFactors\":[\"PASSWORD\"]}"}); err != nil {
+		if err := validateNativeFields(decoded.Policies.raw, []string{"PasswordPolicy", "SignInPolicy"}, nil); err != nil {
 			return err
 		}
 	}
@@ -76,7 +76,7 @@ func (req *createUserPoolClientRequest) UnmarshalJSON(raw []byte) error {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return err
 	}
-	if err := validateNativeFields(raw, []string{"UserPoolId", "ClientName", "ClientId", "ClientSecret", "GenerateSecret", "ExplicitAuthFlows", "AuthSessionValidity", "AccessTokenValidity", "IdTokenValidity", "RefreshTokenValidity", "TokenValidityUnits", "ReadAttributes", "WriteAttributes", "AllowedOAuthFlowsUserPoolClient", "AllowedOAuthFlows", "AllowedOAuthScopes", "CallbackURLs", "LogoutURLs", "DefaultRedirectURI", "SupportedIdentityProviders"}, map[string]string{"EnableTokenRevocation": "true", "PreventUserExistenceErrors": "\"LEGACY\"", "RefreshTokenRotation": "{\"Feature\":\"DISABLED\"}", "EnablePropagateAdditionalUserContextData": "false"}); err != nil {
+	if err := validateNativeFields(raw, []string{"UserPoolId", "ClientName", "ClientId", "ClientSecret", "GenerateSecret", "ExplicitAuthFlows", "AuthSessionValidity", "AccessTokenValidity", "IdTokenValidity", "RefreshTokenValidity", "TokenValidityUnits", "ReadAttributes", "WriteAttributes", "AllowedOAuthFlowsUserPoolClient", "AllowedOAuthFlows", "AllowedOAuthScopes", "CallbackURLs", "LogoutURLs", "DefaultRedirectURI", "SupportedIdentityProviders", "PreventUserExistenceErrors"}, map[string]string{"EnableTokenRevocation": "true", "RefreshTokenRotation": "{\"Feature\":\"DISABLED\"}", "EnablePropagateAdditionalUserContextData": "false"}); err != nil {
 		return err
 	}
 	*req = createUserPoolClientRequest(decoded)

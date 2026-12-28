@@ -2,6 +2,7 @@ package cognito
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -14,7 +15,7 @@ import (
 )
 
 // Signup and recovery requests share public client-secret admission. Metadata
-// has no effect without the corresponding Lambda trigger; risk/analytics and
+// reaches only the custom email sender; risk/analytics and
 // immediate USER_AUTH signup sessions are explicitly outside this subset.
 type publicWorkflowRequest struct {
 	ClientID           string             `json:"ClientId"`
@@ -43,6 +44,8 @@ func writeWorkflowError(w http.ResponseWriter, err error) {
 		code, message, status = validation.Code, validation.Message, http.StatusBadRequest
 	case errors.Is(err, errTokenRevoked), errors.Is(err, errUserDisabled):
 		code, message, status = "NotAuthorizedException", "User is disabled or this authorization is no longer valid", http.StatusBadRequest
+	case errors.Is(err, errUserHidden):
+		code, message, status = "NotAuthorizedException", "Incorrect username or password.", http.StatusBadRequest
 	case errors.Is(err, errEmailAliasExists):
 		code, message, status = "AliasExistsException", "An account with this verified alias already exists", http.StatusBadRequest
 	case errors.Is(err, errUsernameExists):
@@ -96,9 +99,25 @@ func workflowAttributes(input []cognitoAttribute) (map[string]string, error) {
 	}
 	return attributes, nil
 }
-func (s *Handler) workflowUser(ctx context.Context, poolID, username string) (*CognitoUser, error) {
-	user, err := s.cognito.ResolveSignInUser(ctx, poolID, username)
-	if err != nil {
+
+// errUserHidden stands for an account the client must not learn about: with
+// PreventUserExistenceErrors=ENABLED, one that does not exist or is disabled.
+// An operation that simulates success handles it; everywhere else it reads as
+// Cognito's generic refusal.
+var errUserHidden = errors.New("user existence is hidden from this app client")
+
+const preventUserExistence = "ENABLED"
+
+func (s *Handler) workflowUser(ctx context.Context, client *CognitoClient, username string) (*CognitoUser, error) {
+	user, err := s.cognito.ResolveSignInUser(ctx, client.PoolID, username)
+	missing := errors.Is(err, sql.ErrNoRows)
+	if err != nil && !missing {
+		return nil, err
+	}
+	if client.PreventUserExistenceErrors == preventUserExistence && (missing || !user.Enabled) {
+		return nil, errUserHidden
+	}
+	if missing {
 		return nil, err
 	}
 	if !user.Enabled {
@@ -106,6 +125,19 @@ func (s *Handler) workflowUser(ctx context.Context, poolID, username string) (*C
 	}
 	return user, nil
 }
+
+// simulatedDelivery is where a code for an unknown user claims to have gone.
+// Cognito documents that the answer follows the username's format, without
+// its exact form: an email address is masked like a real one, and any other
+// name gives letters that stay the same for that name.
+func simulatedDelivery(username string) codeDeliveryDetails {
+	if !strings.Contains(username, "@") {
+		sum := sha256.Sum256([]byte(username))
+		username = string([]byte{'a' + sum[0]%26, '@', 'a' + sum[1]%26})
+	}
+	return deliveryDetails("email", username)
+}
+
 func validWorkflowCode(code string) bool {
 	return code != "" && utf8.RuneCountInString(code) <= 2048 && !strings.ContainsFunc(code, unicode.IsSpace)
 }
@@ -120,6 +152,9 @@ func selectSignupDestination(pool *CognitoPool, attributes map[string]string) (s
 	}
 	return "", ""
 }
+
+var errNoRecoveryDestination = workflowCodeError("InvalidParameterException", "Cannot reset password: no eligible verified recovery destination")
+
 func selectRecoveryDestination(pool *CognitoPool, attributes map[string]string) (string, string, error) {
 	mechanisms := []RecoveryMechanism{{"verified_phone_number", 1}, {"verified_email", 2}}
 	if pool.AccountRecoverySetting != nil {
@@ -135,22 +170,21 @@ func selectRecoveryDestination(pool *CognitoPool, attributes map[string]string) 
 			return name, attributes[name], nil
 		}
 	}
-	return "", "", workflowCodeError("InvalidParameterException", "Cannot reset password: no eligible verified recovery destination")
+	return "", "", errNoRecoveryDestination
 }
-func (s *Handler) issueVerification(ctx context.Context, operation, clientID string, user *CognitoUser, purpose, attribute, destination string, ttl time.Duration) (codeDeliveryDetails, error) {
-	details := deliveryDetails(attribute, destination)
+
+// issueVerification stores a code and sends it as one step: an answer waits
+// until the code exists, and a failed delivery keeps the code sent before.
+func (s *Handler) issueVerification(ctx context.Context, kind messageKind, clientID string, user *CognitoUser, attribute, destination string, metadata map[string]string, ttl time.Duration) (codeDeliveryDetails, error) {
 	code, err := generateVerificationCode()
+	if err != nil {
+		return codeDeliveryDetails{}, err
+	}
+	details, send, err := s.prepareDelivery(ctx, managedMessage{kind: kind, clientID: clientID, user: user, attribute: attribute, destination: destination, code: code, metadata: metadata})
 	if err != nil {
 		return details, err
 	}
-	notification := Notification{Operation: operation, PoolID: user.PoolID, ClientID: clientID, Username: user.Username, UserSub: user.Sub, Destination: destination, DeliveryMedium: details.DeliveryMedium, AttributeName: attribute, Purpose: purpose, Code: code, Timestamp: s.cognito.now().UTC()}
-	if s.notifications == nil || s.notifications.Deliver(ctx, notification) != nil {
-		return details, workflowCodeError("CodeDeliveryFailureException", "Failed to deliver verification message")
-	}
-	if err = s.cognito.putVerification(ctx, user, verificationSpec{purpose, attribute, destination, code, s.cognito.now().Add(ttl)}); err != nil {
-		return details, err
-	}
-	return details, nil
+	return details, s.cognito.putVerification(ctx, user, verificationSpec{kind.verificationPurpose(attribute), attribute, destination, code, s.cognito.now().Add(ttl)}, send)
 }
 
 func (s *Handler) handleSignUp(w http.ResponseWriter, r *http.Request) {
@@ -198,16 +232,26 @@ func (s *Handler) handleSignUp(w http.ResponseWriter, r *http.Request) {
 		writeWorkflowError(w, err)
 		return
 	}
-	if message := lifecyclePasswordValidation(req.Password, policy); message != "" {
-		writeWorkflowError(w, workflowCodeError("InvalidPasswordException", message))
-		return
+	// Without a password the person can sign in only by an emailed code, so
+	// the pool must offer that and the account must have an address.
+	passwordless := req.Password == "" && pool.offersEmailCode() && attributes["email"] != ""
+	if !passwordless {
+		if message := lifecyclePasswordValidation(req.Password, policy); message != "" {
+			writeWorkflowError(w, workflowCodeError("InvalidPasswordException", message))
+			return
+		}
 	}
 	for _, name := range []string{"email", "phone_number"} {
 		if attributes[name] != "" {
 			attributes[name+"_verified"] = "false"
 		}
 	}
-	user, err := s.cognito.CreateUserIdentity(r.Context(), pool.ID, req.Username, attributes["email"], req.Password, "UNCONFIRMED", attributes)
+	var user *CognitoUser
+	if passwordless {
+		user, err = s.cognito.CreatePasswordlessUser(r.Context(), pool.ID, req.Username, attributes["email"], "UNCONFIRMED", attributes)
+	} else {
+		user, err = s.cognito.CreateUserIdentity(r.Context(), pool.ID, req.Username, attributes["email"], req.Password, "UNCONFIRMED", attributes)
+	}
 	if err != nil {
 		writeWorkflowError(w, err)
 		return
@@ -219,7 +263,7 @@ func (s *Handler) handleSignUp(w http.ResponseWriter, r *http.Request) {
 		if attribute == "email" {
 			destination = user.Email
 		}
-		details, err := s.issueVerification(r.Context(), "SignUp", client.ID, user, "signup", attribute, destination, 24*time.Hour)
+		details, err := s.issueVerification(r.Context(), signUpMessage, client.ID, user, attribute, destination, req.ClientMetadata, 24*time.Hour)
 		if err != nil {
 			writeWorkflowError(w, err)
 			return
@@ -229,7 +273,7 @@ func (s *Handler) handleSignUp(w http.ResponseWriter, r *http.Request) {
 	cognitoJSONResponse(w, http.StatusOK, body)
 }
 func (s *Handler) handleConfirmSignUp(w http.ResponseWriter, r *http.Request) {
-	req, _, pool, ok := s.readPublicWorkflow(w, r)
+	req, client, _, ok := s.readPublicWorkflow(w, r)
 	if !ok {
 		return
 	}
@@ -237,7 +281,11 @@ func (s *Handler) handleConfirmSignUp(w http.ResponseWriter, r *http.Request) {
 		writeWorkflowError(w, workflowCodeError("InvalidParameterException", "ConfirmationCode is required and must contain 1 to 2048 non-whitespace characters"))
 		return
 	}
-	user, err := s.workflowUser(r.Context(), pool.ID, req.Username)
+	user, err := s.workflowUser(r.Context(), client, req.Username)
+	if errors.Is(err, errUserHidden) {
+		writeWorkflowError(w, workflowCodeError("CodeMismatchException", "Invalid verification code provided, please try again"))
+		return
+	}
 	if err != nil {
 		writeWorkflowError(w, err)
 		return
@@ -253,7 +301,11 @@ func (s *Handler) handleResendConfirmationCode(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
-	user, err := s.workflowUser(r.Context(), pool.ID, req.Username)
+	user, err := s.workflowUser(r.Context(), client, req.Username)
+	if errors.Is(err, errUserHidden) {
+		cognitoJSONResponse(w, http.StatusOK, map[string]interface{}{"CodeDeliveryDetails": simulatedDelivery(req.Username)})
+		return
+	}
 	if err != nil {
 		writeWorkflowError(w, err)
 		return
@@ -272,7 +324,7 @@ func (s *Handler) handleResendConfirmationCode(w http.ResponseWriter, r *http.Re
 		writeWorkflowError(w, workflowCodeError("InvalidParameterException", "No auto-verified contact attribute is available"))
 		return
 	}
-	details, err := s.issueVerification(r.Context(), "ResendConfirmationCode", client.ID, user, "signup", attribute, destination, 24*time.Hour)
+	details, err := s.issueVerification(r.Context(), resendMessage, client.ID, user, attribute, destination, req.ClientMetadata, 24*time.Hour)
 	if err != nil {
 		writeWorkflowError(w, err)
 		return
@@ -284,12 +336,21 @@ func (s *Handler) handleForgotPassword(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, err := s.workflowUser(r.Context(), pool.ID, req.Username)
+	user, err := s.workflowUser(r.Context(), client, req.Username)
+	if errors.Is(err, errUserHidden) {
+		cognitoJSONResponse(w, http.StatusOK, map[string]interface{}{"CodeDeliveryDetails": simulatedDelivery(req.Username)})
+		return
+	}
 	if err != nil {
 		writeWorkflowError(w, err)
 		return
 	}
+	hidden := client.PreventUserExistenceErrors == preventUserExistence
 	if user.Status == "UNCONFIRMED" {
+		if hidden {
+			cognitoJSONResponse(w, http.StatusOK, map[string]interface{}{"CodeDeliveryDetails": simulatedDelivery(req.Username)})
+			return
+		}
 		writeWorkflowError(w, workflowCodeError("InvalidParameterException", "Cannot reset password for an unconfirmed user"))
 		return
 	}
@@ -299,11 +360,15 @@ func (s *Handler) handleForgotPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	attribute, destination, err := selectRecoveryDestination(pool, attrs)
+	if errors.Is(err, errNoRecoveryDestination) && hidden {
+		cognitoJSONResponse(w, http.StatusOK, map[string]interface{}{"CodeDeliveryDetails": simulatedDelivery(req.Username)})
+		return
+	}
 	if err != nil {
 		writeWorkflowError(w, err)
 		return
 	}
-	details, err := s.issueVerification(r.Context(), "ForgotPassword", client.ID, user, "recovery", attribute, destination, time.Hour)
+	details, err := s.issueVerification(r.Context(), recoveryMessage, client.ID, user, attribute, destination, req.ClientMetadata, time.Hour)
 	if err != nil {
 		writeWorkflowError(w, err)
 		return
@@ -311,7 +376,7 @@ func (s *Handler) handleForgotPassword(w http.ResponseWriter, r *http.Request) {
 	cognitoJSONResponse(w, http.StatusOK, map[string]interface{}{"CodeDeliveryDetails": details})
 }
 func (s *Handler) handleConfirmForgotPassword(w http.ResponseWriter, r *http.Request) {
-	req, _, pool, ok := s.readPublicWorkflow(w, r)
+	req, client, pool, ok := s.readPublicWorkflow(w, r)
 	if !ok {
 		return
 	}
@@ -319,7 +384,11 @@ func (s *Handler) handleConfirmForgotPassword(w http.ResponseWriter, r *http.Req
 		writeWorkflowError(w, workflowCodeError("InvalidParameterException", "ConfirmationCode is required"))
 		return
 	}
-	user, err := s.workflowUser(r.Context(), pool.ID, req.Username)
+	user, err := s.workflowUser(r.Context(), client, req.Username)
+	if errors.Is(err, errUserHidden) {
+		writeWorkflowError(w, workflowCodeError("CodeMismatchException", "Invalid verification code provided, please try again"))
+		return
+	}
 	if err != nil {
 		writeWorkflowError(w, err)
 		return

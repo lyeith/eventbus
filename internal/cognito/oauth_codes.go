@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -42,6 +43,7 @@ type authorizationCode struct {
 	RedirectURI           string
 	Scope                 string
 	Nonce                 string
+	AMR                   []string
 	CodeChallenge         string
 	ExpiresAt             int64
 }
@@ -66,9 +68,9 @@ func (s *CognitoStore) createAuthorizationCode(ctx context.Context, grant author
 	code := base64.RawURLEncoding.EncodeToString(raw)
 	now := s.now()
 	result, err := s.db.ExecContext(ctx, `INSERT INTO authorization_codes
-		(code_digest,pool_id,client_id,sub,auth_version,auth_time,redirect_uri,scope,nonce,code_challenge,used,created_at,expires_at)
-		SELECT ?,pool_id,?,sub,auth_version,?,?,?,?,?,0,?,? FROM users WHERE sub=? AND pool_id=? AND enabled=1 AND auth_version=?`,
-		authorizationCodeDigest(code), grant.ClientID, grant.AuthTime.Unix(), grant.RedirectURI, grant.Scope, grant.Nonce, grant.CodeChallenge,
+		(code_digest,pool_id,client_id,sub,auth_version,auth_time,redirect_uri,scope,nonce,code_challenge,amr,used,created_at,expires_at)
+		SELECT ?,pool_id,?,sub,auth_version,?,?,?,?,?,?,0,?,? FROM users WHERE sub=? AND pool_id=? AND enabled=1 AND auth_version=?`,
+		authorizationCodeDigest(code), grant.ClientID, grant.AuthTime.Unix(), grant.RedirectURI, grant.Scope, grant.Nonce, grant.CodeChallenge, strings.Join(grant.AMR, " "),
 		now.Unix(), now.Add(authorizationCodeTTL).Unix(), grant.Sub, grant.PoolID, grant.AuthVersion)
 	if err != nil {
 		return "", err
@@ -89,11 +91,12 @@ func (s *CognitoStore) createAuthorizationCode(ctx context.Context, grant author
 func (s *CognitoStore) consumeAuthorizationCode(ctx context.Context, code, clientID string) (*authorizationCode, error) {
 	var grant authorizationCode
 	var authTime int64
+	var amr string
 	err := s.db.QueryRowContext(ctx, `UPDATE authorization_codes SET used=1
 		WHERE code_digest=? AND client_id=? AND used=0
-		RETURNING pool_id,client_id,sub,auth_version,auth_time,redirect_uri,scope,nonce,code_challenge,expires_at`,
+		RETURNING pool_id,client_id,sub,auth_version,auth_time,redirect_uri,scope,nonce,code_challenge,amr,expires_at`,
 		authorizationCodeDigest(code), clientID).Scan(&grant.PoolID, &grant.ClientID, &grant.Sub, &grant.AuthVersion, &authTime,
-		&grant.RedirectURI, &grant.Scope, &grant.Nonce, &grant.CodeChallenge, &grant.ExpiresAt)
+		&grant.RedirectURI, &grant.Scope, &grant.Nonce, &grant.CodeChallenge, &amr, &grant.ExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errAuthorizationCodeInvalid
 	}
@@ -104,6 +107,7 @@ func (s *CognitoStore) consumeAuthorizationCode(ctx context.Context, code, clien
 		return nil, errAuthorizationCodeInvalid
 	}
 	grant.AuthTime = time.Unix(authTime, 0).UTC()
+	grant.AMR = strings.Fields(amr)
 	return &grant, nil
 }
 

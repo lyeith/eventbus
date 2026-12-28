@@ -151,8 +151,21 @@ func (s *CognitoStore) ResolveSignInUser(ctx context.Context, poolID, login stri
 // CreateUserIdentity stores the immutable username/sub and all initial
 // attributes together with bcrypt and SRP credentials in one transaction.
 func (s *CognitoStore) CreateUserIdentity(ctx context.Context, poolID, username, email, plaintext, status string, attributes map[string]string) (*CognitoUser, error) {
-	if poolID == "" || username == "" || plaintext == "" {
-		return nil, errors.New("pool, username and password required")
+	if plaintext == "" {
+		return nil, errors.New("password required")
+	}
+	return s.createUser(ctx, poolID, username, email, plaintext, status, attributes)
+}
+
+// CreatePasswordlessUser stores an account that no password matches. Its
+// caller has established that the pool offers another way to sign in.
+func (s *CognitoStore) CreatePasswordlessUser(ctx context.Context, poolID, username, email, status string, attributes map[string]string) (*CognitoUser, error) {
+	return s.createUser(ctx, poolID, username, email, "", status, attributes)
+}
+
+func (s *CognitoStore) createUser(ctx context.Context, poolID, username, email, plaintext, status string, attributes map[string]string) (*CognitoUser, error) {
+	if poolID == "" || username == "" {
+		return nil, errors.New("pool and username required")
 	}
 	if status != "CONFIRMED" && status != "FORCE_CHANGE_PASSWORD" && status != "UNCONFIRMED" {
 		return nil, errors.New("unsupported user status")
@@ -167,13 +180,14 @@ func (s *CognitoStore) CreateUserIdentity(ctx context.Context, poolID, username,
 	if config.EmailAsUsername {
 		username = sub
 	}
-	hash, err := hashUserPassword(plaintext)
-	if err != nil {
-		return nil, err
-	}
-	salt, verifier, err := makeSRPCredentials(poolID, username, plaintext)
-	if err != nil {
-		return nil, err
+	var hash, salt, verifier string
+	if plaintext != "" {
+		if hash, err = hashUserPassword(plaintext); err != nil {
+			return nil, err
+		}
+		if salt, verifier, err = makeSRPCredentials(poolID, username, plaintext); err != nil {
+			return nil, err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -449,8 +463,8 @@ func (s *CognitoStore) ListPoolUsers(ctx context.Context, poolID string, options
 // grants atomically; successful concurrent responses can consume only once.
 func (s *CognitoStore) ConsumeChallengeSession(ctx context.Context, sessionID string) (bool, error) {
 	result, err := s.db.ExecContext(ctx, `UPDATE challenge_sessions SET used=1 WHERE session=? AND used=0 AND expires_at>?
-		AND EXISTS(SELECT 1 FROM users WHERE users.sub=challenge_sessions.sub AND users.pool_id=challenge_sessions.pool_id
-			AND users.enabled=1 AND users.auth_version=challenge_sessions.auth_version)`, sessionID, s.now().Unix())
+		AND (sub='' OR EXISTS(SELECT 1 FROM users WHERE users.sub=challenge_sessions.sub AND users.pool_id=challenge_sessions.pool_id
+			AND users.enabled=1 AND users.auth_version=challenge_sessions.auth_version))`, sessionID, s.now().Unix())
 	if err != nil {
 		return false, err
 	}

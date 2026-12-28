@@ -140,7 +140,7 @@ func (s *Handler) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) 
 			writeWorkflowError(w, err)
 			return
 		}
-		if s.notifications == nil {
+		if s.notifications == nil && !s.customSender(pool.ID) {
 			writeWorkflowError(w, workflowCodeError("CodeDeliveryFailureException", "Invitation notification capture failed"))
 			return
 		}
@@ -151,16 +151,26 @@ func (s *Handler) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	password := req.TemporaryPassword
-	if password == "" {
+	passwordless := password == "" && req.MessageAction != "RESEND" && pool.offersEmailCode()
+	if passwordless {
+		// Cognito generates no password when the pool has a passwordless factor.
+		// What its invitation then says is not documented, so none is invented.
+		if email == "" || deliver {
+			writeWorkflowError(w, workflowCodeError("InvalidParameterException", "A user without TemporaryPassword needs an email address and MessageAction=SUPPRESS in a pool that allows EMAIL_OTP"))
+			return
+		}
+	} else if password == "" {
 		password, err = generatePolicyPassword(policy)
 		if err != nil {
 			cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", "failed to generate temporary password")
 			return
 		}
 	}
-	if message := lifecyclePasswordValidation(password, policy); message != "" {
-		cognitoJSONError(w, http.StatusBadRequest, "InvalidPasswordException", message)
-		return
+	if !passwordless {
+		if message := lifecyclePasswordValidation(password, policy); message != "" {
+			cognitoJSONError(w, http.StatusBadRequest, "InvalidPasswordException", message)
+			return
+		}
 	}
 	var user *CognitoUser
 	if req.MessageAction == "RESEND" {
@@ -178,6 +188,8 @@ func (s *Handler) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) 
 		if err == nil {
 			user, err = s.cognito.LookupUserBySub(r.Context(), user.Sub)
 		}
+	} else if passwordless {
+		user, err = s.cognito.CreatePasswordlessUser(r.Context(), req.UserPoolID, req.Username, email, "CONFIRMED", attributes)
 	} else {
 		user, err = s.cognito.CreateUserIdentity(r.Context(), req.UserPoolID, req.Username, email, password, "FORCE_CHANGE_PASSWORD", attributes)
 	}
@@ -199,7 +211,7 @@ func (s *Handler) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if deliver {
-		if err = s.deliverInvitation(r.Context(), "", user, password, req.DesiredDeliveryMediums); err != nil {
+		if err = s.deliverInvitation(r.Context(), user, password, req.DesiredDeliveryMediums); err != nil {
 			writeWorkflowError(w, err)
 			return
 		}

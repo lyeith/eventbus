@@ -22,6 +22,7 @@ const (
 	authFlowAdminUserPassword = "ADMIN_USER_PASSWORD_AUTH"
 	authFlowUserSRP           = "USER_SRP_AUTH"
 	authFlowCustom            = "CUSTOM_AUTH"
+	authFlowChoice            = "USER_AUTH"
 )
 
 // authorizeAccessToken adds current Cognito account and revocation checks to
@@ -188,16 +189,19 @@ func (s *Handler) dispatchAuth(w http.ResponseWriter, r *http.Request, client *C
 		s.handleCustomInitiateAuth(w, r, client, req.AuthParameters)
 	case authFlowUserSRP:
 		s.handleSRPInitiateAuth(w, r, client, req.AuthParameters)
+	case authFlowChoice:
+		s.handleChoiceAuth(w, r, client, req.AuthParameters, action)
 	default:
 		cognitoJSONError(w, http.StatusBadRequest, "InvalidParameterException", "Unsupported AuthFlow: "+req.AuthFlow)
 	}
 }
 
-// A nil configuration preserves legacy fixture clients. Explicit configuration
+// A nil configuration preserves legacy fixture clients, except that nobody
+// gets choice-based sign-in without asking for it. Explicit configuration
 // admits only the AWS ALLOW_* flows the app client enables.
 func clientAllowsAuthFlow(client *CognitoClient, flow string) bool {
 	if client.ExplicitAuthFlows == nil {
-		return true
+		return flow != authFlowChoice
 	}
 	var permission string
 	switch flow {
@@ -211,6 +215,8 @@ func clientAllowsAuthFlow(client *CognitoClient, flow string) bool {
 		permission = "ALLOW_USER_SRP_AUTH"
 	case authFlowCustom:
 		permission = "ALLOW_CUSTOM_AUTH"
+	case authFlowChoice:
+		permission = "ALLOW_USER_AUTH"
 	default:
 		return false
 	}
@@ -234,7 +240,7 @@ func (s *Handler) handlePasswordAuth(w http.ResponseWriter, r *http.Request, cli
 		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Incorrect username or password.")
 		return
 	}
-	user, next, failure, err := s.verifyPasswordSignIn(r.Context(), client.PoolID, login, password)
+	user, next, failure, err := s.verifyPasswordSignIn(r.Context(), client, login, password)
 	if err != nil {
 		authInternalError(w, err, action)
 		return
@@ -249,7 +255,7 @@ func (s *Handler) handlePasswordAuth(w http.ResponseWriter, r *http.Request, cli
 	case passwordSignInMFA:
 		s.issueMFAChallenge(w, r, client.PoolID, client.ID, user)
 	default:
-		s.writeAuthenticated(w, r, client.PoolID, client.ID, user, action)
+		s.writeAuthenticated(w, r, client.PoolID, client.ID, user, completedFactors(factorPassword), action)
 	}
 }
 
@@ -265,16 +271,17 @@ const (
 // verifyPasswordSignIn is the one plaintext-password and account-state check
 // shared by the password API flows and managed login. Refusals carry Cognito's
 // API error code and message; the returned error is an internal failure.
-func (s *Handler) verifyPasswordSignIn(ctx context.Context, poolID, login, password string) (*CognitoUser, passwordSignInStep, *authFlowError, error) {
-	user, err := s.cognito.ResolveSignInUser(ctx, poolID, login)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, 0, &authFlowError{"UserNotFoundException", fmt.Sprintf("User %q does not exist", login)}, nil
-		}
-		return nil, 0, nil, err
-	}
-	if !user.Enabled {
+func (s *Handler) verifyPasswordSignIn(ctx context.Context, client *CognitoClient, login, password string) (*CognitoUser, passwordSignInStep, *authFlowError, error) {
+	user, err := s.workflowUser(ctx, client, login)
+	switch {
+	case errors.Is(err, errUserHidden):
+		return nil, 0, &authFlowError{"NotAuthorizedException", "Incorrect username or password."}, nil
+	case errors.Is(err, sql.ErrNoRows):
+		return nil, 0, &authFlowError{"UserNotFoundException", fmt.Sprintf("User %q does not exist", login)}, nil
+	case errors.Is(err, errUserDisabled):
 		return nil, 0, &authFlowError{"NotAuthorizedException", "User is disabled."}, nil
+	case err != nil:
+		return nil, 0, nil, err
 	}
 	if err := compareUserPasswordHash(user.PasswordHash, password); err != nil {
 		return nil, 0, &authFlowError{"NotAuthorizedException", "Incorrect username or password."}, nil
@@ -320,12 +327,12 @@ func (s *Handler) temporaryPasswordExpired(ctx context.Context, user *CognitoUse
 // Every completed password/challenge authentication binds its account version
 // before minting. A reset or disable during proof verification cannot mint a
 // fresh grant from an older account snapshot.
-func (s *Handler) writeAuthenticated(w http.ResponseWriter, r *http.Request, poolID, clientID string, user *CognitoUser, action string) {
+func (s *Handler) writeAuthenticated(w http.ResponseWriter, r *http.Request, poolID, clientID string, user *CognitoUser, amr []string, action string) {
 	current, ok := s.currentAuthenticationUser(w, r, poolID, user, action)
 	if !ok {
 		return
 	}
-	grant := tokenGrant{AuthTime: s.cognito.now(), OriginJTI: newJTI()}
+	grant := tokenGrant{AuthTime: s.cognito.now(), OriginJTI: newJTI(), AMR: amr}
 	grant.AuthVersion = current.AuthVersion
 	s.writeTokenResult(w, r, clientID, current, grant, true, action)
 }

@@ -31,6 +31,7 @@ type createUserPoolRequest struct {
 type createPoolPoliciesEnv struct {
 	raw            json.RawMessage
 	PasswordPolicy json.RawMessage `json:"PasswordPolicy"`
+	SignInPolicy   *signInPolicy   `json:"SignInPolicy"`
 }
 
 type createPoolUsernameConfiguration struct {
@@ -85,11 +86,19 @@ func (s *Handler) handleCreateUserPool(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var factors []string
+	if req.Policies != nil && req.Policies.SignInPolicy != nil {
+		factors = req.Policies.SignInPolicy.AllowedFirstAuthFactors
+		if err = validateFirstAuthFactors(factors); err != nil {
+			cognitoJSONError(w, 400, "InvalidParameterException", err.Error())
+			return
+		}
+	}
 	poolID := req.PoolID
 	if poolID == "" {
 		poolID = s.region + "_" + randomHex(12)
 	}
-	p := &CognitoPool{ID: poolID, Name: req.PoolName, Region: s.region, AccountID: s.accountID, Native: req.PoolID == "", SignIn: signIn, PasswordPolicy: policy, SchemaAttributes: schema, AutoVerifiedAttributes: req.AutoVerifiedAttributes, AccountRecoverySetting: req.AccountRecoverySetting, AdminCreateUserConfig: req.AdminCreateUserConfig}
+	p := &CognitoPool{ID: poolID, Name: req.PoolName, Region: s.region, AccountID: s.accountID, Native: req.PoolID == "", SignIn: signIn, PasswordPolicy: policy, SchemaAttributes: schema, AutoVerifiedAttributes: req.AutoVerifiedAttributes, AccountRecoverySetting: req.AccountRecoverySetting, AdminCreateUserConfig: req.AdminCreateUserConfig, FirstAuthFactors: factors}
 	previous, err := s.cognito.LookupPool(r.Context(), poolID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		authInternalError(w, err, "CreateUserPool")
@@ -114,6 +123,9 @@ func (s *Handler) handleCreateUserPool(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.AccountRecoverySetting == nil {
 			p.AccountRecoverySetting = previous.AccountRecoverySetting
+		}
+		if factors == nil {
+			p.FirstAuthFactors = previous.FirstAuthFactors
 		}
 		if req.AdminCreateUserConfig == nil {
 			p.AdminCreateUserConfig = previous.AdminCreateUserConfig
@@ -229,14 +241,15 @@ type createUserPoolClientRequest struct {
 	devCreateUserPoolClientFields
 	clientValidityRequest
 	clientOAuthRequest
-	ClientSecret        *string  `json:"ClientSecret"`
-	ReadAttributes      []string `json:"ReadAttributes"`
-	WriteAttributes     []string `json:"WriteAttributes"`
-	UserPoolID          string   `json:"UserPoolId"`
-	ClientName          string   `json:"ClientName"`
-	GenerateSecret      bool     `json:"GenerateSecret"`
-	ExplicitAuthFlows   []string `json:"ExplicitAuthFlows"`
-	AuthSessionValidity *int     `json:"AuthSessionValidity"`
+	ClientSecret               *string  `json:"ClientSecret"`
+	ReadAttributes             []string `json:"ReadAttributes"`
+	WriteAttributes            []string `json:"WriteAttributes"`
+	UserPoolID                 string   `json:"UserPoolId"`
+	ClientName                 string   `json:"ClientName"`
+	GenerateSecret             bool     `json:"GenerateSecret"`
+	ExplicitAuthFlows          []string `json:"ExplicitAuthFlows"`
+	AuthSessionValidity        *int     `json:"AuthSessionValidity"`
+	PreventUserExistenceErrors string   `json:"PreventUserExistenceErrors"`
 }
 
 func (s *Handler) handleCreateUserPoolClient(w http.ResponseWriter, r *http.Request) {
@@ -252,8 +265,12 @@ func (s *Handler) handleCreateUserPoolClient(w http.ResponseWriter, r *http.Requ
 		cognitoJSONError(w, 400, "InvalidParameterException", "ClientId requires the legacy-fixtures development profile")
 		return
 	}
-	flows, minutes, err := createClientAuthConfig(req)
+	flows, minutes, err := createClientAuthConfig(req.ExplicitAuthFlows, req.AuthSessionValidity)
 	if err != nil {
+		cognitoJSONError(w, 400, "InvalidParameterException", err.Error())
+		return
+	}
+	if err = validateUserExistence(req.PreventUserExistenceErrors); err != nil {
 		cognitoJSONError(w, 400, "InvalidParameterException", err.Error())
 		return
 	}
@@ -311,7 +328,7 @@ func (s *Handler) handleCreateUserPoolClient(w http.ResponseWriter, r *http.Requ
 		}
 		secret = *req.ClientSecret
 	}
-	c := &CognitoClient{ID: id, PoolID: req.UserPoolID, Name: req.ClientName, Secret: secret, ExplicitAuthFlows: flows, AuthSessionValidity: minutes, Native: req.ClientID == "", TokenValidity: validity, ReadAttributes: reads, WriteAttributes: writes, OAuth: oauth}
+	c := &CognitoClient{ID: id, PoolID: req.UserPoolID, Name: req.ClientName, Secret: secret, ExplicitAuthFlows: flows, AuthSessionValidity: minutes, Native: req.ClientID == "", TokenValidity: validity, ReadAttributes: reads, WriteAttributes: writes, OAuth: oauth, PreventUserExistenceErrors: req.PreventUserExistenceErrors}
 	if req.ClientID != "" && req.AccessTokenValidity == nil && req.IdTokenValidity == nil && req.RefreshTokenValidity == nil && req.TokenValidityUnits == nil {
 		c.TokenValidity = nil
 	}
@@ -326,8 +343,7 @@ func (s *Handler) handleCreateUserPoolClient(w http.ResponseWriter, r *http.Requ
 	cognitoJSONResponse(w, 200, map[string]any{"UserPoolClient": clientResponse(c)})
 }
 
-func createClientAuthConfig(req createUserPoolClientRequest) ([]string, int, error) {
-	flows := req.ExplicitAuthFlows
+func createClientAuthConfig(flows []string, validity *int) ([]string, int, error) {
 	if flows == nil {
 		flows = []string{"ALLOW_REFRESH_TOKEN_AUTH", "ALLOW_USER_SRP_AUTH", "ALLOW_CUSTOM_AUTH"}
 	}
@@ -337,7 +353,7 @@ func createClientAuthConfig(req createUserPoolClientRequest) ([]string, int, err
 		case "ADMIN_NO_SRP_AUTH", "CUSTOM_AUTH_FLOW_ONLY", "USER_PASSWORD_AUTH":
 			legacy = true
 		case "ALLOW_ADMIN_USER_PASSWORD_AUTH", "ALLOW_CUSTOM_AUTH", "ALLOW_USER_PASSWORD_AUTH",
-			"ALLOW_USER_SRP_AUTH", "ALLOW_REFRESH_TOKEN_AUTH":
+			"ALLOW_USER_SRP_AUTH", "ALLOW_REFRESH_TOKEN_AUTH", "ALLOW_USER_AUTH":
 			modern = true
 		default:
 			return nil, 0, fmt.Errorf("invalid ExplicitAuthFlows value %q", flow)
@@ -347,8 +363,8 @@ func createClientAuthConfig(req createUserPoolClientRequest) ([]string, int, err
 		return nil, 0, errors.New("legacy ExplicitAuthFlows values cannot be combined with ALLOW_ values")
 	}
 	sessionMinutes := 3
-	if req.AuthSessionValidity != nil {
-		sessionMinutes = *req.AuthSessionValidity
+	if validity != nil {
+		sessionMinutes = *validity
 	}
 	if sessionMinutes < 3 || sessionMinutes > 15 {
 		return nil, 0, errors.New("AuthSessionValidity must be between 3 and 15 minutes")

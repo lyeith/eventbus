@@ -22,12 +22,16 @@ type CognitoSeedFile struct {
 }
 
 type CognitoSeedPool struct {
-	ID             string              `yaml:"id"`
-	Region         string              `yaml:"region"`
-	SignIn         *CognitoSeedSignIn  `yaml:"sign_in"`
-	PasswordPolicy *PasswordPolicy     `yaml:"password_policy"`
-	Clients        []CognitoSeedClient `yaml:"clients"`
-	Users          []CognitoSeedUser   `yaml:"users"`
+	ID             string             `yaml:"id"`
+	Region         string             `yaml:"region"`
+	SignIn         *CognitoSeedSignIn `yaml:"sign_in"`
+	PasswordPolicy *PasswordPolicy    `yaml:"password_policy"`
+	// Native pool settings, validated as CreateUserPool validates them. An
+	// omitted one keeps what is stored.
+	AllowedFirstAuthFactors []string            `yaml:"allowed_first_auth_factors"`
+	AutoVerifiedAttributes  []string            `yaml:"auto_verified_attributes"`
+	Clients                 []CognitoSeedClient `yaml:"clients"`
+	Users                   []CognitoSeedUser   `yaml:"users"`
 }
 
 // CognitoSeedSignIn makes fixture sign-in rules explicit; omitted case sensitivity
@@ -46,6 +50,11 @@ type CognitoSeedClient struct {
 	RefreshTokenValidity *int                `yaml:"refresh_token_validity"`
 	TokenValidityUnits   *TokenValidityUnits `yaml:"token_validity_units"`
 	OAuth                *CognitoSeedOAuth   `yaml:"oauth"`
+	// Native client settings, validated as CreateUserPoolClient validates
+	// them. An omitted one keeps what is stored.
+	ExplicitAuthFlows          []string `yaml:"explicit_auth_flows"`
+	AuthSessionValidity        *int     `yaml:"auth_session_validity"`
+	PreventUserExistenceErrors string   `yaml:"prevent_user_existence_errors"`
 }
 
 // CognitoSeedOAuth supplies the native client OAuth settings for managed
@@ -160,6 +169,9 @@ func ApplyCognitoSeed(ctx context.Context, store *CognitoStore, seed *CognitoSee
 				return fmt.Errorf("set password_policy for pool %q: %w", pool.ID, err)
 			}
 		}
+		if err := applySeedPoolSettings(ctx, store, pool); err != nil {
+			return fmt.Errorf("pool %q: %w", pool.ID, err)
+		}
 		// Eagerly create the signing key so the JWKS endpoint is ready
 		// without waiting for the first sign call.
 		if _, err := store.EnsureSigningKey(ctx, pool.ID); err != nil {
@@ -198,6 +210,24 @@ func ApplyCognitoSeed(ctx context.Context, store *CognitoStore, seed *CognitoSee
 					return fmt.Errorf("client %q oauth: %w", c.ID, err)
 				}
 				client.OAuth = oauth
+			}
+			if len(c.ExplicitAuthFlows) != 0 || c.AuthSessionValidity != nil {
+				flows, minutes, err := createClientAuthConfig(c.ExplicitAuthFlows, c.AuthSessionValidity)
+				if err != nil {
+					return fmt.Errorf("client %q: %w", c.ID, err)
+				}
+				if len(c.ExplicitAuthFlows) != 0 {
+					client.ExplicitAuthFlows = flows
+				}
+				if c.AuthSessionValidity != nil {
+					client.AuthSessionValidity = minutes
+				}
+			}
+			if c.PreventUserExistenceErrors != "" {
+				if err := validateUserExistence(c.PreventUserExistenceErrors); err != nil {
+					return fmt.Errorf("client %q: %w", c.ID, err)
+				}
+				client.PreventUserExistenceErrors = c.PreventUserExistenceErrors
 			}
 			if err := store.SaveClient(ctx, client); err != nil {
 				return fmt.Errorf("upsert client %q: %w", c.ID, err)
@@ -242,4 +272,27 @@ func ApplyCognitoSeed(ctx context.Context, store *CognitoStore, seed *CognitoSee
 		}
 	}
 	return nil
+}
+
+func applySeedPoolSettings(ctx context.Context, store *CognitoStore, seed CognitoSeedPool) error {
+	if len(seed.AllowedFirstAuthFactors) == 0 && len(seed.AutoVerifiedAttributes) == 0 {
+		return nil
+	}
+	pool, err := store.LookupPool(ctx, seed.ID)
+	if err != nil {
+		return err
+	}
+	if len(seed.AllowedFirstAuthFactors) != 0 {
+		if err = validateFirstAuthFactors(seed.AllowedFirstAuthFactors); err != nil {
+			return err
+		}
+		pool.FirstAuthFactors = seed.AllowedFirstAuthFactors
+	}
+	if len(seed.AutoVerifiedAttributes) != 0 {
+		if err = NormalizePoolWorkflowConfig(seed.AutoVerifiedAttributes, nil, nil); err != nil {
+			return err
+		}
+		pool.AutoVerifiedAttributes = seed.AutoVerifiedAttributes
+	}
+	return store.SavePool(ctx, pool)
 }

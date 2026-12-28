@@ -18,6 +18,7 @@ import (
 	"github.com/lyeith/eventbus/internal/events"
 	"github.com/lyeith/eventbus/internal/eventsource"
 	"github.com/lyeith/eventbus/internal/firehose"
+	"github.com/lyeith/eventbus/internal/kms"
 	lambdaservice "github.com/lyeith/eventbus/internal/lambda"
 	"github.com/lyeith/eventbus/internal/listen"
 	"github.com/lyeith/eventbus/internal/messaging"
@@ -265,9 +266,11 @@ func run(ctx context.Context, cfg config) (resultErr error) {
 	if triggers != nil {
 		owned.triggers = triggers
 	}
+	keys := kms.New()
 	cognitoOptions := cognito.Options{Region: cfg.region, AccountID: cfg.accountID, DevProfile: cfg.cognitoProfile, Notifications: notifications, IssuerBase: cfg.issuerBase, AccessTokenTTL: cfg.accessTokenTTL, RefreshTokenTTL: cfg.refreshTokenTTL}
 	if triggers != nil {
 		cognitoOptions.Triggers = triggers
+		cognitoOptions.EmailSender = NewCognitoEmailSender(triggers, keys)
 	}
 	jwksURL := cfg.jwksBase
 	if jwksURL == "" {
@@ -322,6 +325,7 @@ func run(ctx context.Context, cfg config) (resultErr error) {
 		Secrets:        secrets.NewHandler(secretsStore, rotation),
 		Cognito:        cognito.NewHandler(cognitoStore, cognitoOptions),
 		SES:            sesHandler,
+		KMS:            keys,
 		CognitoURLs:    &server.CognitoURLs{Issuer: strings.TrimRight(cfg.issuerBase, "/"), JWKS: strings.TrimRight(jwksURL, "/")},
 		QueryBodyLimit: ses.QueryBodyLimit,
 	}

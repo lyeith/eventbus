@@ -42,13 +42,13 @@ func (s *Handler) beginSRP(w http.ResponseWriter, r *http.Request, client *Cogni
 		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Incorrect username or password.")
 		return
 	}
-	user, err := s.cognito.ResolveSignInUser(r.Context(), client.PoolID, username)
-	if err != nil {
-		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Incorrect username or password.")
+	user, err := s.workflowUser(r.Context(), client, username)
+	if errors.Is(err, errUserDisabled) {
+		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "User is disabled.")
 		return
 	}
-	if !user.Enabled {
-		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "User is disabled.")
+	if err != nil {
+		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Incorrect username or password.")
 		return
 	}
 	if user.Status != "CONFIRMED" && user.Status != "FORCE_CHANGE_PASSWORD" {
@@ -108,7 +108,7 @@ type challengeDecision struct {
 	issue, fail bool
 }
 
-func (s *Handler) triggerEvent(ctx context.Context, client *CognitoClient, user *CognitoUser, trigger string, request map[string]any) (map[string]any, error) {
+func (s *Handler) triggerEvent(ctx context.Context, clientID string, user *CognitoUser, trigger string, request map[string]any) (map[string]any, error) {
 	attributes, err := s.cognito.LoadUserAttributes(ctx, user.Sub)
 	if err != nil {
 		return nil, err
@@ -128,7 +128,7 @@ func (s *Handler) triggerEvent(ctx context.Context, client *CognitoClient, user 
 	return map[string]any{
 		"version": "1", "region": region, "userPoolId": user.PoolID,
 		"userName": user.Username, "triggerSource": trigger,
-		"callerContext": map[string]any{"awsSdkVersion": "eventbus", "clientId": client.ID},
+		"callerContext": map[string]any{"awsSdkVersion": "eventbus", "clientId": clientID},
 		"request":       request, "response": map[string]any{},
 	}, nil
 }
@@ -149,7 +149,7 @@ func (s *Handler) invokeAuthTrigger(ctx context.Context, client *CognitoClient, 
 	if s.triggers == nil || !s.triggers.Supports(client.PoolID) {
 		return nil, &authFlowError{"InvalidParameterException", "Custom authentication triggers are not configured for this user pool"}
 	}
-	event, err := s.triggerEvent(ctx, client, user, source, request)
+	event, err := s.triggerEvent(ctx, client.ID, user, source, request)
 	if err != nil {
 		return nil, &authFlowError{"UnexpectedLambdaException", "Unable to construct custom authentication trigger event"}
 	}
@@ -212,7 +212,8 @@ func (s *Handler) advanceCustomAuth(w http.ResponseWriter, r *http.Request, clie
 		return
 	}
 	if decision.issue {
-		s.writeAuthenticated(w, r, user.PoolID, client.ID, user, "RespondToAuthChallenge")
+		// AWS documents no amr value for custom authentication.
+		s.writeAuthenticated(w, r, user.PoolID, client.ID, user, nil, "RespondToAuthChallenge")
 		return
 	}
 	if decision.name != "CUSTOM_CHALLENGE" {
@@ -329,7 +330,7 @@ func (s *Handler) respondStateChallenge(w http.ResponseWriter, r *http.Request, 
 		} else if state.Mode == "custom" {
 			s.advanceCustomAuth(w, r, client, user, state, req.ClientMetadata)
 		} else {
-			s.writeAuthenticated(w, r, user.PoolID, client.ID, user, "RespondToAuthChallenge")
+			s.writeAuthenticated(w, r, user.PoolID, client.ID, user, completedFactors(factorPassword), "RespondToAuthChallenge")
 		}
 	case "CUSTOM_CHALLENGE":
 		if state.Mode != "custom" || !state.PasswordVerified {

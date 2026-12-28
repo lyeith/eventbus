@@ -36,6 +36,7 @@ type Options struct {
 	AccessTokenTTL  time.Duration
 	RefreshTokenTTL time.Duration
 	Triggers        TriggerInvoker
+	EmailSender     EmailSender
 }
 
 // Handler serves Cognito operations using an externally owned SQLite store.
@@ -50,6 +51,7 @@ type Handler struct {
 	accessTokenTTL  time.Duration
 	refreshTokenTTL time.Duration
 	triggers        TriggerInvoker
+	emailSender     EmailSender
 }
 
 // NewHandler wires the store and immutable token configuration. It does not
@@ -79,6 +81,7 @@ func NewHandler(store *CognitoStore, options Options) *Handler {
 		accessTokenTTL:  options.AccessTokenTTL,
 		refreshTokenTTL: options.RefreshTokenTTL,
 		triggers:        options.Triggers,
+		emailSender:     options.EmailSender,
 	}
 }
 

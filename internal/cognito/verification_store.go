@@ -48,7 +48,10 @@ func verificationDigest(salt, code string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *CognitoStore) putVerification(ctx context.Context, user *CognitoUser, spec verificationSpec) error {
+// putVerification replaces the code for one user and purpose, and commits it
+// only if send succeeds. send runs inside the transaction, so it must not use
+// this store.
+func (s *CognitoStore) putVerification(ctx context.Context, user *CognitoUser, spec verificationSpec, send func() error) error {
 	var saltBytes [16]byte
 	if _, err := rand.Read(saltBytes[:]); err != nil {
 		return err
@@ -56,7 +59,12 @@ func (s *CognitoStore) putVerification(ctx context.Context, user *CognitoUser, s
 	salt := hex.EncodeToString(saltBytes[:])
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	result, err := s.db.ExecContext(ctx, `INSERT INTO verification_codes(sub,purpose,attribute_name,destination,code_salt,code_hash,expires_at,auth_version,attempts)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `INSERT INTO verification_codes(sub,purpose,attribute_name,destination,code_salt,code_hash,expires_at,auth_version,attempts)
   SELECT sub,?,?,?,?,?,?,auth_version,0 FROM users WHERE sub=? AND pool_id=? AND enabled=1 AND auth_version=? AND status=?
 		AND EXISTS(SELECT 1 FROM user_attributes a WHERE a.sub=users.sub AND a.name=? AND a.value=?)
   ON CONFLICT(sub,purpose) DO UPDATE SET attribute_name=excluded.attribute_name,destination=excluded.destination,
@@ -72,8 +80,15 @@ func (s *CognitoStore) putVerification(ctx context.Context, user *CognitoUser, s
 	if count == 0 {
 		return errTokenRevoked
 	}
-	return nil
+	if err = send(); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
+
+// maxCodeAttempts is how many wrong answers any delivered code survives. AWS
+// documents no number for these operations, so this is a local choice.
+const maxCodeAttempts = 5
 
 type verificationRecord struct {
 	Attribute, Destination, Salt, Hash string
@@ -93,7 +108,7 @@ func (s *CognitoStore) admitVerification(ctx context.Context, tx *sql.Tx, user *
 	if record.AuthVersion != user.AuthVersion || record.ExpiresAt <= s.now().Unix() {
 		return record, workflowCodeError("ExpiredCodeException", "Verification code has expired; request a new code")
 	}
-	if record.Attempts >= 5 {
+	if record.Attempts >= maxCodeAttempts {
 		return record, workflowCodeError("LimitExceededException", "Too many incorrect verification attempts; request a new code")
 	}
 	if subtle.ConstantTimeCompare([]byte(record.Hash), []byte(verificationDigest(record.Salt, code))) != 1 {
@@ -192,28 +207,35 @@ func (s *CognitoStore) confirmVerification(ctx context.Context, expected *Cognit
 	if err != nil {
 		return err
 	}
-	attributes, err := transactionAttributes(ctx, tx, user.Sub)
-	if err != nil {
-		return err
-	}
-	attributes[record.Attribute+"_verified"] = "true"
-	if err = checkWorkflowAlias(ctx, tx, user, config, attributes); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO user_attributes(sub,name,value) VALUES(?,?,'true') ON CONFLICT(sub,name) DO UPDATE SET value='true'`, user.Sub, record.Attribute+"_verified"); err != nil {
-		return err
-	}
-	status := user.Status
-	if signup {
-		status = "CONFIRMED"
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE users SET status=?,updated_at=MAX(updated_at,?) WHERE sub=?`, status, s.now().Unix(), user.Sub); err != nil {
+	if err = s.proveAttribute(ctx, tx, user, config, record.Attribute, signup); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM verification_codes WHERE sub=? AND purpose=?`, user.Sub, purpose); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// proveAttribute records what a correct code shows: the person receives
+// messages at this address. With confirm it also completes their sign-up.
+func (s *CognitoStore) proveAttribute(ctx context.Context, tx *sql.Tx, user *CognitoUser, config PoolSignInConfig, attribute string, confirm bool) error {
+	attributes, err := transactionAttributes(ctx, tx, user.Sub)
+	if err != nil {
+		return err
+	}
+	attributes[attribute+"_verified"] = "true"
+	if err = checkWorkflowAlias(ctx, tx, user, config, attributes); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO user_attributes(sub,name,value) VALUES(?,?,'true') ON CONFLICT(sub,name) DO UPDATE SET value='true'`, user.Sub, attribute+"_verified"); err != nil {
+		return err
+	}
+	status := user.Status
+	if confirm {
+		status = "CONFIRMED"
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE users SET status=?,updated_at=MAX(updated_at,?) WHERE sub=?`, status, s.now().Unix(), user.Sub)
+	return err
 }
 
 func (s *CognitoStore) confirmPasswordRecovery(ctx context.Context, expected *CognitoUser, code, password string) error {

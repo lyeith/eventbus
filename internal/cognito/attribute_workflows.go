@@ -34,7 +34,7 @@ func (s *Handler) handleGetUserAttributeVerificationCode(w http.ResponseWriter, 
 		writeWorkflowError(w, workflowCodeError("InvalidParameterException", "User has no "+req.AttributeName+" attribute"))
 		return
 	}
-	details, err := s.issueVerification(r.Context(), "GetUserAttributeVerificationCode", client.ID, user, "attribute:"+req.AttributeName, req.AttributeName, attrs[req.AttributeName], 24*time.Hour)
+	details, err := s.issueVerification(r.Context(), verifyAttributeMessage, client.ID, user, req.AttributeName, attrs[req.AttributeName], nil, 24*time.Hour)
 	if err != nil {
 		writeWorkflowError(w, err)
 		return
@@ -83,12 +83,12 @@ func (s *Handler) handleAttributeUpdate(w http.ResponseWriter, r *http.Request, 
 	var user *CognitoUser
 	var client *CognitoClient
 	var ok bool
-	operation := "UpdateUserAttributes"
+	kind := updateAttributeMessage
 	if administrator {
-		operation = "AdminUpdateUserAttributes"
-		user, ok = s.lookupAdminUser(w, r, req.UserPoolID, req.Username, operation)
+		kind = adminUpdateAttributeMessage
+		user, ok = s.lookupAdminUser(w, r, req.UserPoolID, req.Username, kind.operation)
 	} else {
-		user, client, ok = s.authorizeClientAccessToken(w, r, req.AccessToken, operation)
+		user, client, ok = s.authorizeClientAccessToken(w, r, req.AccessToken, kind.operation)
 	}
 	if !ok {
 		return
@@ -140,7 +140,7 @@ func (s *Handler) handleAttributeUpdate(w http.ResponseWriter, r *http.Request, 
 		if client != nil {
 			clientID = client.ID
 		}
-		delivery, err := s.issueVerification(r.Context(), operation, clientID, user, "attribute:"+attribute, attribute, attrs[attribute], 24*time.Hour)
+		delivery, err := s.issueVerification(r.Context(), kind, clientID, user, attribute, attrs[attribute], nil, 24*time.Hour)
 		if err != nil {
 			writeWorkflowError(w, err)
 			return
