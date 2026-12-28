@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/stretchr/testify/require"
 )
 
@@ -16,6 +17,7 @@ type mappingDevGate struct {
 	open                             bool
 	fence, wake                      chan struct{}
 	active, sourceStarts, activities int
+	onRelease                        func(error)
 }
 
 func newMappingDevGate(open bool) *mappingDevGate {
@@ -26,16 +28,19 @@ func newMappingDevGate(open bool) *mappingDevGate {
 	return gate
 }
 func (gate *mappingDevGate) notifyLocked() { close(gate.wake); gate.wake = make(chan struct{}) }
-func (gate *mappingDevGate) leaseLocked() func(error) {
+func (gate *mappingDevGate) leaseLocked() *devactivity.Lease {
 	gate.active++
-	return func(error) {
+	return devactivity.NewLease(func(err error) {
 		gate.mu.Lock()
-		defer gate.mu.Unlock()
 		gate.active--
 		gate.notifyLocked()
-	}
+		gate.mu.Unlock()
+		if gate.onRelease != nil {
+			gate.onRelease(err)
+		}
+	})
 }
-func (gate *mappingDevGate) BeginSource(string, string) (func(error), <-chan struct{}, error) {
+func (gate *mappingDevGate) BeginSource(string, string) (*devactivity.Lease, <-chan struct{}, error) {
 	gate.mu.Lock()
 	defer gate.mu.Unlock()
 	if !gate.open {
@@ -44,7 +49,7 @@ func (gate *mappingDevGate) BeginSource(string, string) (func(error), <-chan str
 	gate.sourceStarts++
 	return gate.leaseLocked(), gate.fence, nil
 }
-func (gate *mappingDevGate) BeginActivity(string, string) (func(error), error) {
+func (gate *mappingDevGate) BeginActivity(string, string) (*devactivity.Lease, error) {
 	gate.mu.Lock()
 	defer gate.mu.Unlock()
 	gate.activities++

@@ -66,6 +66,32 @@ var identifier = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 var accountIdentifier = regexp.MustCompile(`^[0-9]{12}$`)
 
 func (cfg *Config) Validate() error {
+	_, err := cfg.compile()
+	return err
+}
+
+type compiledConfig struct {
+	routePlan
+	credentials map[string]iamCredential
+}
+
+// Validate and construct through the same compiler, before acquiring resources.
+func (cfg *Config) compile() (compiledConfig, error) {
+	if err := cfg.validateSettings(); err != nil {
+		return compiledConfig{}, err
+	}
+	credentials, err := compileDevIAMCredentials(cfg.IAMCredentials)
+	if err != nil {
+		return compiledConfig{}, err
+	}
+	plan := compiledConfig{credentials: credentials}
+	if err := cfg.compileRoutes(&plan.routePlan); err != nil {
+		return compiledConfig{}, err
+	}
+	return plan, nil
+}
+
+func (cfg *Config) validateSettings() error {
 	if cfg == nil {
 		return fmt.Errorf("gateway configuration is required")
 	}
@@ -99,8 +125,8 @@ func (cfg *Config) Validate() error {
 				return fmt.Errorf("invalid base_path character")
 			}
 		}
-		if _, err := parseTemplate(cfg.BasePath); err != nil {
-			return fmt.Errorf("invalid base_path: %w", err)
+		if !strings.HasPrefix(cfg.BasePath, "/") || !canonicalSegments(cfg.BasePath) {
+			return fmt.Errorf("invalid base_path: expected canonical absolute path")
 		}
 	}
 	if len(cfg.Routes) == 0 {
@@ -149,9 +175,12 @@ func (cfg *Config) Validate() error {
 		}
 		cfg.Authorizers[name] = authorizer
 	}
-	if err := cfg.validateDevIAM(); err != nil {
-		return err
-	}
+	return cfg.validateRetainedGateway()
+}
+
+func (cfg *Config) compileRoutes(plan *routePlan) error {
+	plan.base = splitRequestPath(cfg.BasePath)
+	plan.routes = make([]compiledRoute, 0, len(cfg.Routes))
 	seen := make(map[string]bool)
 	for i, route := range cfg.Routes {
 		template, err := parseTemplate(route.Path)
@@ -177,6 +206,8 @@ func (cfg *Config) Validate() error {
 				return fmt.Errorf("route %d: $default requires ANY /{proxy+}", i+1)
 			}
 			key = "$default"
+			// The catch-all syntax declares no native path parameters.
+			template = pathTemplate{}
 		}
 		if seen[key] {
 			return fmt.Errorf("duplicate route %q", key)
@@ -203,32 +234,15 @@ func (cfg *Config) Validate() error {
 		default:
 			return fmt.Errorf("route %d: authorization_type must be NONE, CUSTOM or AWS_IAM", i+1)
 		}
+		var integration *compiledIntegration
 		switch route.Integration.Type {
 		case "HTTP_PROXY":
 			if route.Integration.InvokeURL != "" || route.Integration.PayloadFormatVersion != "" || route.Integration.Timeout != 0 {
 				return fmt.Errorf("route %d: Lambda fields require AWS_PROXY", i+1)
 			}
-			target, err := validHTTPURL(route.Integration.URI)
+			integration, err = compileIntegration(route.Integration, template)
 			if err != nil {
-				return fmt.Errorf("route %d: invalid integration URI", i+1)
-			}
-			if strings.ContainsAny(target.Host, "{}") || strings.ContainsAny(target.RawQuery, "{}") {
-				return fmt.Errorf("route %d: URI placeholders are allowed only in the path", i+1)
-			}
-			if _, err := parseIntegrationPath(target.Path); err != nil {
 				return fmt.Errorf("route %d: %w", i+1, err)
-			}
-			for destination, source := range route.Integration.RequestParameters {
-				kind, name, ok := mappingDestination(destination)
-				if !ok || !validMappingSource(source) {
-					return fmt.Errorf("route %d: unsupported request parameter mapping", i+1)
-				}
-				if kind == "header" && (strings.EqualFold(name, "Host") || !validHeaderName(name)) {
-					return fmt.Errorf("route %d: invalid mapped header", i+1)
-				}
-				if strings.HasPrefix(source, "method.request.path.") && !template.hasParameter(strings.TrimPrefix(source, "method.request.path.")) {
-					return fmt.Errorf("route %d: unknown source path parameter", i+1)
-				}
 			}
 		case "AWS_PROXY":
 			if route.Integration.InvokeURL == "" {
@@ -261,21 +275,22 @@ func (cfg *Config) Validate() error {
 			}
 		}
 		cfg.Routes[i] = route
+		plan.routes = append(plan.routes, compiledRoute{config: route, template: template, integration: integration})
 	}
+	slices.SortStableFunc(plan.routes, compareRoutes)
 	for _, name := range cfg.RemoveHeaders {
 		if !validHeaderName(name) || strings.EqualFold(name, "Host") {
 			return fmt.Errorf("invalid remove_headers entry")
 		}
 	}
 	for _, path := range cfg.LogRedactions {
-		if _, err := parseTemplate(path); err != nil {
+		template, err := parseTemplate(path)
+		if err != nil {
 			return fmt.Errorf("invalid log_redactions path: %w", err)
 		}
+		plan.redactions = append(plan.redactions, template)
 	}
-	if err := cfg.validateRetainedGateway(); err != nil {
-		return err
-	}
-	return cfg.validateDevHealth()
+	return cfg.validateDevHealth(plan)
 }
 
 func endpointPath(endpoint *url.URL) string {
@@ -320,27 +335,6 @@ func validIdentitySource(source string) bool {
 		return true
 	}
 	return false
-}
-func mappingDestination(expression string) (kind, name string, ok bool) {
-	for _, kind = range []string{"path", "header", "querystring"} {
-		prefix := "integration.request." + kind + "."
-		if strings.HasPrefix(expression, prefix) {
-			name = strings.TrimPrefix(expression, prefix)
-			return kind, name, name != "" && !strings.ContainsAny(name, ".{}\r\n")
-		}
-	}
-	return "", "", false
-}
-func validMappingSource(source string) bool {
-	if len(source) >= 2 && source[0] == '\'' && source[len(source)-1] == '\'' {
-		return !strings.Contains(source[1:len(source)-1], "'")
-	}
-	for _, prefix := range []string{"method.request.path.", "method.request.header.", "method.request.querystring.", "context.authorizer.", "stageVariables."} {
-		if strings.HasPrefix(source, prefix) {
-			return identifier.MatchString(strings.TrimPrefix(source, prefix))
-		}
-	}
-	return source == "context.requestId"
 }
 
 // clone gives the gateway ownership of the resolved configuration before

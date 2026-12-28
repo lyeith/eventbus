@@ -67,6 +67,7 @@ func TestFirehoseManagerUnit(t *testing.T) {
 
 		require.NoError(t, fm.DeleteStream(context.Background(), "del-test"))
 		assert.Nil(t, fm.GetStream("del-test"))
+		require.ErrorIs(t, fm.DeleteStream(t.Context(), "del-test"), errStreamNotFound)
 
 		_ = fm.Shutdown()
 	})

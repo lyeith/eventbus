@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/lyeith/eventbus/internal/devquiescence"
 	"github.com/stretchr/testify/require"
 )
@@ -46,11 +47,11 @@ func retainedContinuationRequest(fixture *retainedGatewayFixture, body io.Reader
 	return response
 }
 
-func beginContinuationParent(t *testing.T, fixture *retainedGatewayFixture) func(error) {
+func beginContinuationParent(t *testing.T, fixture *retainedGatewayFixture) *devactivity.Lease {
 	t.Helper()
 	release, _, err := fixture.owner.Load().BeginSource("lambda_invoke", "accepted-parent")
 	require.NoError(t, err)
-	t.Cleanup(func() { release(nil) })
+	t.Cleanup(func() { require.NoError(t, release.Join(nil)) })
 	return release
 }
 
@@ -129,7 +130,7 @@ func TestRetainedContinuationOwnsBodyAuthorizationAndIntegration(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("continuation did not reach native integration")
 	}
-	releaseParent(nil)
+	require.NoError(t, releaseParent.Join(nil))
 	require.Equal(t, 1, fixture.owner.Load().Snapshot().WorkCount, "continuation owns its whole integration lifetime")
 	drainContinuationParent(t, fixture)
 	close(integrationRelease)
@@ -159,7 +160,7 @@ func TestRetainedContinuationRequiresLiveWorkAndNativeIdentity(t *testing.T) {
 	require.Zero(t, fixture.authorizations.Load())
 	require.Zero(t, fixture.invocations.Load())
 	require.Equal(t, 1, fixture.owner.Load().Snapshot().WorkCount)
-	releaseParent(nil)
+	require.NoError(t, releaseParent.Join(nil))
 	snapshot, err := fixture.owner.Load().Quiesce(context.Background())
 	require.NoError(t, err)
 	require.True(t, snapshot.FixtureSafe)
@@ -181,7 +182,7 @@ func TestRetainedContinuationAcquisitionIsAuthoritativeAfterPrecheck(t *testing.
 	transport := owner.client.Transport
 	owner.client.Transport = retainedRoundTrip(func(request *http.Request) (*http.Response, error) {
 		if strings.HasSuffix(request.URL.Path, "/acquire") {
-			releaseParent(nil)
+			require.NoError(t, releaseParent.Join(nil))
 		}
 		return transport.RoundTrip(request)
 	})
@@ -320,7 +321,7 @@ func TestRetainedContinuationShutdownKeepsAcceptedCallbacksAlive(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("shutdown continuation did not reach native handler")
 	}
-	releaseParent(nil)
+	require.NoError(t, releaseParent.Join(nil))
 	require.Equal(t, 1, fixture.owner.Load().Snapshot().WorkCount)
 	select {
 	case <-fixture.gateway.RetainedShutdownSignal():
@@ -366,7 +367,7 @@ func TestRetainedContinuationShutdownJoinDeadlineFailsStrict(t *testing.T) {
 	require.Zero(t, unread.reads.Load())
 	fixture.expectCloseFailure = true
 	require.ErrorIs(t, fixture.gateway.Close(), errRetainedOwnership)
-	releaseParent(nil)
+	require.NoError(t, releaseParent.Join(nil))
 	require.ErrorIs(t, fixture.gateway.Close(), errRetainedOwnership, "later join must not erase failed ownership evidence")
 }
 

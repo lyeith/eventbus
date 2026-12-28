@@ -315,19 +315,6 @@ func (q retainedDeliveryQueue) InspectReceipt(ctx context.Context, receipt strin
 	return q.inspect(ctx, receipt)
 }
 
-type deliveryCompletionGate struct {
-	*mappingDevGate
-	finished chan error
-}
-
-func (g deliveryCompletionGate) BeginSource(kind, id string) (func(error), <-chan struct{}, error) {
-	complete, changed, err := g.mappingDevGate.BeginSource(kind, id)
-	if err != nil {
-		return nil, changed, err
-	}
-	return func(err error) { complete(err); g.finished <- err }, changed, nil
-}
-
 func TestDeliveryCaptureFailureStopsFreshLeasesAfterReceiptJoin(t *testing.T) {
 	captureFailure := errors.New("capture unavailable")
 	writer := &failingDeliveryWriter{failAt: 1, err: captureFailure}
@@ -357,7 +344,9 @@ func TestDeliveryCaptureFailureStopsFreshLeasesAfterReceiptJoin(t *testing.T) {
 	}}
 	q.batches <- leasedBatch("refused", 1, 1)
 	q.batches <- leasedBatch("fresh-backlog", 1, 1)
-	gate := deliveryCompletionGate{mappingDevGate: newMappingDevGate(true), finished: make(chan error, 2)}
+	gate := newMappingDevGate(true)
+	finished := make(chan error, 2)
+	gate.onRelease = func(err error) { finished <- err }
 	s, err := New(Options{Region: "us-east-1", AccountID: "000000000000", Dev: DevOptions{Source: gate, Activity: gate, DeliveryCapture: &DevDeliveryCaptureConfig{LogWriter: writer}}}, fakeSource{queue: q}, invoker)
 	require.NoError(t, err)
 	t.Cleanup(func() { releaseInspection(); _ = s.Close(context.Background()) })
@@ -367,14 +356,14 @@ func TestDeliveryCaptureFailureStopsFreshLeasesAfterReceiptJoin(t *testing.T) {
 	active, _, _ := gate.counts()
 	require.Equal(t, 1, active, "source custody must span actual receipt work")
 	select {
-	case <-gate.finished:
+	case <-finished:
 		t.Fatal("source completion escaped before receipt work joined")
 	default:
 	}
 	require.Zero(t, launched.Load(), "admission capture failure must prevent child launch")
 	releaseInspection()
 	select {
-	case err := <-gate.finished:
+	case err := <-finished:
 		require.ErrorIs(t, err, captureFailure, "uncertainty must reach the retained owner")
 	case <-time.After(time.Second):
 		t.Fatal("source evidence lifetime did not complete")

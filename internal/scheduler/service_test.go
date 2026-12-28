@@ -144,6 +144,80 @@ func TestSchedulerReadbackOwnsNestedSnapshotsAndInstances(t *testing.T) {
 	requireAPIError(t, err, "ResourceNotFoundException", 404)
 }
 
+func TestSchedulerCreateOwnsValidatedInputBeforeTargetCheck(t *testing.T) {
+	input := testCreate("owned-input")
+	attempts := 2
+	input.Target.RetryPolicy = &RetryPolicy{MaximumRetryAttempts: &attempts}
+	service := testService(t, testInvoker{validate: func(_ context.Context, arn string) error {
+		assert.Equal(t, testTargetARN, arn)
+		input.Target.Arn = "changed"
+		*input.Target.Input, attempts = "invalid JSON", -1
+		input.FlexibleTimeWindow.Mode = "FLEXIBLE"
+		return nil
+	}}, DevOptions{})
+	arn, err := service.Create(t.Context(), input)
+	require.NoError(t, err)
+	retry := testCreate(input.Name)
+	retryAttempts := 2
+	retry.Target.RetryPolicy = &RetryPolicy{MaximumRetryAttempts: &retryAttempts}
+	replayed, err := service.Create(t.Context(), retry)
+	require.NoError(t, err)
+	require.Equal(t, arn, replayed)
+	stored, err := service.Get("", input.Name)
+	require.NoError(t, err)
+	assert.Equal(t, retry.Target, stored.Target)
+	assert.Equal(t, retry.FlexibleTimeWindow, stored.FlexibleTimeWindow)
+}
+
+func TestSchedulerCreateRechecksTokenAfterFailedTargetCheck(t *testing.T) {
+	for _, conflict := range []bool{false, true} {
+		t.Run(fmt.Sprintf("conflict-%t", conflict), func(t *testing.T) {
+			input := testCreate("same-token")
+			var service *Service
+			var accepted string
+			checks := 0
+			service = testService(t, testInvoker{validate: func(ctx context.Context, _ string) error {
+				checks++
+				if checks > 1 {
+					return nil
+				}
+				// A second request commits while the first validator is away.
+				peer := input
+				if conflict {
+					peer.Description = "different"
+				}
+				var err error
+				accepted, err = service.Create(ctx, peer)
+				require.NoError(t, err)
+				return errors.New("target no longer registered")
+			}}, DevOptions{})
+			got, err := service.Create(t.Context(), input)
+			if conflict {
+				requireAPIError(t, err, "ConflictException", 409)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, accepted, got)
+			}
+		})
+	}
+}
+
+func TestSchedulerCreateRechecksTimeAtPublication(t *testing.T) {
+	now := testNow
+	service := testService(t, testInvoker{validate: func(context.Context, string) error {
+		now = testNow.Truncate(time.Minute).Add(time.Minute)
+		return nil
+	}}, DevOptions{Clock: func() time.Time { return now }})
+	input := testCreate("expired")
+	input.ScheduleExpression = "at(" + testNow.Format("2006-01-02T15:04:05") + ")"
+	_, err := service.Create(t.Context(), input)
+	requireAPIError(t, err, "ValidationException", 400)
+	_, err = service.Get("", input.Name)
+	requireAPIError(t, err, "ResourceNotFoundException", 404)
+	_, err = service.Create(t.Context(), testCreate(input.Name))
+	require.NoError(t, err, "refusal must leave the name and token free")
+}
+
 func TestSchedulerNativeAtTimeAndHarnessPrecision(t *testing.T) {
 	for _, fixture := range []struct {
 		name, zone, expression string
@@ -672,6 +746,16 @@ func TestSchedulerCachedDeleteAlsoJoinsCanceledAdmission(t *testing.T) {
 	}
 }
 
+func TestScheduleDeletionReportsItsOwnBudgetAfterCallbackJoin(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	done := make(chan struct{})
+	close(done)
+	for range 32 {
+		require.ErrorIs(t, joinDeletion(ctx, done), context.Canceled)
+	}
+}
+
 func TestSchedulerCompletedCloseIgnoresLateCallerCancellation(t *testing.T) {
 	service := testService(t, testInvoker{}, DevOptions{})
 	require.NoError(t, service.Close(t.Context()))
@@ -688,6 +772,50 @@ func TestSchedulerCompletedCloseIgnoresLateCallerCancellation(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("completed Close did not return")
 		}
+	}
+}
+
+func TestSchedulerOnlyFirstCloserOwnsBudget(t *testing.T) {
+	for _, expiredFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("expiredFirst=%t", expiredFirst), func(t *testing.T) {
+			var want error
+			expired, cancel := context.WithCancel(t.Context())
+			cancel()
+			first, later := t.Context(), expired
+			if expiredFirst {
+				first, later, want = expired, t.Context(), context.Canceled
+			}
+			started, release := make(chan struct{}), make(chan struct{})
+			service := testServiceWithCloseError(t, testInvoker{admit: func(ctx context.Context, _ string, _ []byte) error {
+				close(started)
+				<-release
+				return ctx.Err()
+			}}, DevOptions{ExactSeconds: true}, want)
+			unblock := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(unblock)
+			_, err := service.Create(t.Context(), dueSchedulerInput("first-close"))
+			require.NoError(t, err)
+			awaitSchedulerValue(t, started)
+			const peers = 16
+			results := make(chan error, peers+1)
+			go func() { results <- service.Close(first) }()
+			awaitSchedulerValue(t, service.ctx.Done())
+			entered := make(chan struct{})
+			for range peers {
+				go func() {
+					entered <- struct{}{}
+					results <- service.Close(later)
+				}()
+			}
+			for range peers {
+				awaitSchedulerValue(t, entered)
+			}
+			require.Empty(t, results, "the target callback still owns work")
+			unblock()
+			for range peers + 1 {
+				require.ErrorIs(t, awaitSchedulerValue(t, results), want)
+			}
+		})
 	}
 }
 

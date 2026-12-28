@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/lyeith/eventbus/internal/devactivity"
 )
 
 func TestWarmConfigurationSeparatesIdleRetentionAndExecution(t *testing.T) {
@@ -58,7 +60,7 @@ func TestWarmRetiringExecutionRetainsCapacityThroughJoin(t *testing.T) {
 	reached, proceed := make(chan struct{}), make(chan struct{})
 	var unblock sync.Once
 	defer unblock.Do(func() { close(proceed) })
-	worker.release = func(error) { close(reached); <-proceed }
+	worker.lease = devactivity.NewLease(func(error) { close(reached); <-proceed })
 	joined := make(chan error, 1)
 	go func() {
 		_, err := pool.release(worker, false)
@@ -109,7 +111,7 @@ func TestWarmIdleRetirementRetainsSeparateBoundThroughDrain(t *testing.T) {
 	reached, proceed := make(chan struct{}), make(chan struct{})
 	var unblock sync.Once
 	defer unblock.Do(func() { close(proceed) })
-	idle.release = func(error) { close(reached); <-proceed }
+	idle.lease = devactivity.NewLease(func(error) { close(reached); <-proceed })
 	pool.beginDrain()
 	select {
 	case <-reached:
@@ -208,7 +210,7 @@ func TestWarmLRURetentionReplacesOldIdleOnlyAfterItsJoin(t *testing.T) {
 	reached, proceed := make(chan struct{}), make(chan struct{})
 	var unblock sync.Once
 	defer unblock.Do(func() { close(proceed) })
-	old.release = func(error) { close(reached); <-proceed }
+	old.lease = devactivity.NewLease(func(error) { close(reached); <-proceed })
 	type result struct {
 		scope CompletionScope
 		err   error

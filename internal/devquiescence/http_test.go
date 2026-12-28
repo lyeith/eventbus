@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -50,6 +51,40 @@ func TestHealthBypassesHeldFenceAndCleanupHandlerCannotStartWork(t *testing.T) {
 	require.True(t, c.Snapshot().FixtureSafe)
 }
 
+func TestHTTPInterruptionReleasesDirtyWorkAndCleanup(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		for _, panics := range []bool{false, true} {
+			c := New()
+			if held {
+				_, err := c.Quiesce(t.Context())
+				require.NoError(t, err)
+			}
+			stop := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				if panics {
+					panic("private callback failure")
+				}
+				runtime.Goexit()
+			})
+			handler := c.Wrap(Callback, stop, stop)
+			exited := make(chan bool, 1)
+			go func() {
+				defer func() { exited <- recover() != nil }()
+				handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/work", nil))
+				t.Error("handler interruption was swallowed")
+			}()
+			require.Equal(t, panics, <-exited)
+			snapshot := c.Snapshot()
+			require.Zero(t, snapshot.WorkCount)
+			require.Zero(t, snapshot.CleanupEnvelopes)
+			require.False(t, snapshot.FixtureSafe)
+			require.NotEmpty(t, snapshot.EvidenceFailure)
+			require.NotContains(t, snapshot.EvidenceFailure, "private")
+			_, err := c.Quiesce(t.Context())
+			require.ErrorIs(t, err, ErrEvidence)
+		}
+	}
+}
+
 func TestCallbackCleanupRequiresCompletedEvidenceBarrier(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -81,7 +116,7 @@ func TestCallbackCleanupRequiresExplicitRetryAfterTimeout(t *testing.T) {
 	cancel()
 	_, err = c.Quiesce(ctx)
 	require.ErrorIs(t, err, context.Canceled)
-	complete(nil)
+	require.NoError(t, complete.Join(nil))
 	cleanupCalls := 0
 	wrapper := c.Wrap(Callback, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("timed-out envelope became work") }), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { cleanupCalls++ }))
 	rejected := httptest.NewRecorder()

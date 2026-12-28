@@ -8,6 +8,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -92,98 +93,115 @@ func requestBody(body []byte, contentType string) (string, bool) {
 	return base64.StdEncoding.EncodeToString(body), true
 }
 
+// Only an exact statusCode selects an explicit format 2.0 envelope. An
+// inferred response may itself be an application object with a body or
+// headers field, so interpret those fields only after selecting the format.
 func parseProxyResponse(data []byte, version string) (proxyResponse, error) {
-	if !json.Valid(data) {
-		return proxyResponse{}, fmt.Errorf("invalid JSON response")
-	}
+	trimmed := bytes.TrimSpace(data)
 	var fields map[string]json.RawMessage
-	_ = json.Unmarshal(data, &fields)
-	if _, explicit := fields["statusCode"]; !explicit && version == "2.0" {
-		body := bytes.TrimSpace(data)
-		var text string
-		if json.Unmarshal(data, &text) == nil && !bytes.Equal(body, []byte("null")) {
-			body = []byte(text)
+	if len(trimmed) != 0 && trimmed[0] == '{' {
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return proxyResponse{}, err
 		}
-		return proxyResponse{status: http.StatusOK, headers: http.Header{"Content-Type": {"application/json"}}, body: body}, nil
 	}
-	if err := validateProxyStrings(fields); err != nil {
-		return proxyResponse{}, err
+	if _, explicit := fields["statusCode"]; !explicit {
+		if version != "2.0" {
+			return proxyResponse{}, fmt.Errorf("missing statusCode")
+		}
+		if len(trimmed) != 0 && trimmed[0] == '"' {
+			var text string
+			if err := json.Unmarshal(data, &text); err != nil {
+				return proxyResponse{}, err
+			}
+			trimmed = []byte(text)
+		} else if fields == nil && !json.Valid(data) {
+			return proxyResponse{}, fmt.Errorf("invalid JSON response")
+		}
+		return proxyResponse{status: http.StatusOK, headers: http.Header{"Content-Type": {"application/json"}}, body: trimmed}, nil
 	}
-	var raw struct {
-		StatusCode        *int                `json:"statusCode"`
-		Headers           map[string]string   `json:"headers"`
-		MultiValueHeaders map[string][]string `json:"multiValueHeaders"`
-		Cookies           []string            `json:"cookies"`
-		Body              *string             `json:"body"`
-		IsBase64Encoded   bool                `json:"isBase64Encoded"`
+
+	// Bind each member once, by exact name. Decoding the object again as a
+	// Go struct would also accept case variants of a validated field. Pointers
+	// here distinguish null header/cookie values from legal empty strings.
+	var status int
+	var single map[string]*string
+	var multi map[string][]*string
+	var cookies []*string
+	var body string
+	var encoded bool
+	members := map[string]any{
+		"statusCode": &status, "headers": &single, "multiValueHeaders": &multi,
+		"cookies": &cookies, "body": &body, "isBase64Encoded": &encoded,
 	}
-	if err := json.Unmarshal(data, &raw); err != nil || raw.StatusCode == nil || *raw.StatusCode < 200 || *raw.StatusCode > 599 {
-		return proxyResponse{}, fmt.Errorf("invalid proxy response")
+	for name, value := range fields {
+		dst, known := members[name]
+		if !known {
+			for reserved := range members {
+				if strings.EqualFold(name, reserved) {
+					return proxyResponse{}, fmt.Errorf("invalid case for proxy field %s", reserved)
+				}
+			}
+			continue
+		}
+		if err := json.Unmarshal(value, dst); err != nil {
+			return proxyResponse{}, err
+		}
 	}
-	if version == "2.0" && raw.MultiValueHeaders != nil {
+	if status < 200 || status > 599 {
+		return proxyResponse{}, fmt.Errorf("invalid statusCode")
+	}
+	if version == "2.0" && multi != nil {
 		return proxyResponse{}, fmt.Errorf("multiValueHeaders require format 1.0")
 	}
-	if version == "1.0" && raw.Cookies != nil {
+	if version == "1.0" && cookies != nil {
 		return proxyResponse{}, fmt.Errorf("cookies require format 2.0")
 	}
 	headers := make(http.Header)
-	for name, values := range raw.MultiValueHeaders {
-		if !validHeaderName(name) {
+	for name, values := range multi {
+		if !validHeaderName(name) || values == nil {
 			return proxyResponse{}, fmt.Errorf("invalid response header")
 		}
 		for _, value := range values {
 			if !validHeaderValue(value) {
 				return proxyResponse{}, fmt.Errorf("invalid response header")
 			}
-			headers.Add(name, value)
+			headers.Add(name, *value)
 		}
 	}
-	for name, value := range raw.Headers {
+	for name, value := range single {
 		if !validHeaderName(name) || !validHeaderValue(value) {
 			return proxyResponse{}, fmt.Errorf("invalid response header")
 		}
-		duplicate := false
-		for _, existing := range headers.Values(name) {
-			if existing == value {
-				duplicate = true
-				break
-			}
-		}
-		if !duplicate {
-			headers.Add(name, value)
+		if !slices.Contains(headers.Values(name), *value) {
+			headers.Add(name, *value)
 		}
 	}
-	for _, cookie := range raw.Cookies {
+	for _, cookie := range cookies {
 		if !validHeaderValue(cookie) {
 			return proxyResponse{}, fmt.Errorf("invalid response cookie")
 		}
-		headers.Add("Set-Cookie", cookie)
+		headers.Add("Set-Cookie", *cookie)
 	}
-	// Never let a function dictate framing or connection ownership.
-	for _, value := range headers.Values("Connection") {
-		for _, name := range strings.Split(value, ",") {
-			headers.Del(strings.TrimSpace(name))
-		}
-	}
-	for _, name := range []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade", "Content-Length"} {
-		headers.Del(name)
-	}
-	var body []byte
-	if raw.Body != nil {
-		body = []byte(*raw.Body)
-	}
-	if raw.IsBase64Encoded {
-		var err error
-		body, err = base64.StdEncoding.Strict().DecodeString(string(body))
+	removeHopHeaders(headers)
+	headers.Del("Content-Length")
+	result := proxyResponse{status: status, headers: headers}
+	if encoded {
+		decoded, err := base64.StdEncoding.Strict().DecodeString(body)
 		if err != nil {
 			return proxyResponse{}, fmt.Errorf("invalid base64 response")
 		}
+		result.body = decoded
+	} else {
+		result.body = []byte(body)
 	}
-	return proxyResponse{status: *raw.StatusCode, headers: headers, body: body}, nil
+	return result, nil
 }
 
-func validHeaderValue(value string) bool {
-	for _, character := range value {
+func validHeaderValue(value *string) bool {
+	if value == nil {
+		return false
+	}
+	for _, character := range *value {
 		if character == 127 || character < 32 && character != '\t' {
 			return false
 		}
@@ -197,49 +215,4 @@ func writeLambdaError(w http.ResponseWriter, status int) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"message": "Internal server error"})
-}
-
-// encoding/json accepts null into a Go string. Native header/cookie elements
-// must actually be JSON strings, so validate these elements before decoding.
-func validateProxyStrings(fields map[string]json.RawMessage) error {
-	isString := func(value json.RawMessage) bool {
-		value = bytes.TrimSpace(value)
-		return len(value) > 0 && value[0] == '"'
-	}
-	var headers map[string]json.RawMessage
-	if value, present := fields["headers"]; present {
-		if err := json.Unmarshal(value, &headers); err != nil {
-			return err
-		}
-		for _, item := range headers {
-			if !isString(item) {
-				return fmt.Errorf("response headers must be strings")
-			}
-		}
-	}
-	var multi map[string][]json.RawMessage
-	if value, present := fields["multiValueHeaders"]; present {
-		if err := json.Unmarshal(value, &multi); err != nil {
-			return err
-		}
-		for _, values := range multi {
-			for _, item := range values {
-				if !isString(item) {
-					return fmt.Errorf("response multiValueHeaders must contain strings")
-				}
-			}
-		}
-	}
-	var cookies []json.RawMessage
-	if value, present := fields["cookies"]; present {
-		if err := json.Unmarshal(value, &cookies); err != nil {
-			return err
-		}
-		for _, item := range cookies {
-			if !isString(item) {
-				return fmt.Errorf("response cookies must be strings")
-			}
-		}
-	}
-	return nil
 }

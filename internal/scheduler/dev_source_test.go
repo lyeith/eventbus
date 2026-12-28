@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,25 +26,79 @@ type schedulerSourceProbe struct {
 	attempts  chan schedulerSourceAttempt
 	completed chan error
 	refused   func()
+	release   func()
 }
 
 func newSchedulerSourceProbe(source devactivity.Source) *schedulerSourceProbe {
 	return &schedulerSourceProbe{source: source, attempts: make(chan schedulerSourceAttempt, 32), completed: make(chan error, 8)}
 }
 
-func (p *schedulerSourceProbe) BeginSource(kind, id string) (func(error), <-chan struct{}, error) {
-	complete, changed, err := p.source.BeginSource(kind, id)
+func (p *schedulerSourceProbe) BeginSource(kind, id string) (*devactivity.Lease, <-chan struct{}, error) {
+	lease, changed, err := p.source.BeginSource(kind, id)
 	p.attempts <- schedulerSourceAttempt{id: id, err: err}
 	if err != nil && p.refused != nil {
 		p.refused()
 	}
-	if complete == nil {
+	if lease == nil {
 		return nil, changed, err
 	}
-	return func(evidenceErr error) {
-		complete(evidenceErr)
+	return devactivity.NewLease(func(evidenceErr error) {
+		lease.Release(evidenceErr, &evidenceErr)
 		p.completed <- evidenceErr
-	}, changed, err
+		if p.release != nil {
+			p.release()
+		}
+	}), changed, err
+}
+
+type missingSchedulerCompletion struct{}
+
+func (missingSchedulerCompletion) BeginSource(_, _ string) (*devactivity.Lease, <-chan struct{}, error) {
+	return nil, nil, nil
+}
+
+func TestSchedulerRequiresSuccessfulSourceToSupplyCompletion(t *testing.T) {
+	service := &Service{dev: DevOptions{Source: missingSchedulerCompletion{}}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	lease, admitted := service.beginSource(ctx, "no-release")
+	require.NoError(t, ctx.Err())
+	require.False(t, admitted)
+	require.Nil(t, lease)
+	require.ErrorContains(t, service.DevEvidence(), "no completion")
+}
+
+func TestSchedulerInterruptedSourceDoesNotReportCleanShutdown(t *testing.T) {
+	for _, phase := range []string{"admit", "observe", "release"} {
+		t.Run(phase, func(t *testing.T) {
+			source := newSchedulerSourceProbe(devquiescence.New())
+			dev := DevOptions{Source: source, ExactSeconds: true, Clock: func() time.Time { return testNow }}
+			invoker := testInvoker{}
+			switch phase {
+			case "release":
+				source.release = runtime.Goexit
+			case "observe":
+				dev.Observe = func(Outcome) { runtime.Goexit() }
+			case "admit":
+				invoker.admit = func(context.Context, string, []byte) error { runtime.Goexit(); return nil }
+			}
+			service, err := New(Options{Region: "us-east-1", AccountID: "000000000000", Dev: dev}, invoker)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = service.Close(context.Background()) })
+			_, err = service.Create(t.Context(), dueSchedulerInput("interrupted"))
+			require.NoError(t, err)
+			cause := awaitSchedulerValue(t, source.completed)
+			if phase == "release" {
+				require.NoError(t, cause)
+			} else {
+				assert.ErrorContains(t, cause, "interrupted")
+			}
+			for range 2 {
+				assert.ErrorContains(t, service.Close(t.Context()), "interrupted")
+				assert.ErrorContains(t, service.DevEvidence(), "interrupted")
+			}
+		})
+	}
 }
 
 func awaitSchedulerValue[T any](t *testing.T, values <-chan T) T {
@@ -184,18 +239,18 @@ func TestSchedulerAcceptedRetryKeepsLeaseAndTransfersTargetOwnershipWhileFenced(
 	source := newSchedulerSourceProbe(owner)
 	var calls atomic.Int32
 	firstRejected := make(chan struct{})
-	descendant := make(chan func(error), 1)
+	descendant := make(chan *devactivity.Lease, 1)
 	outcomes := make(chan Outcome, 1)
 	service := testService(t, testInvoker{admit: func(ctx context.Context, arn string, payload []byte) error {
 		if calls.Add(1) == 1 {
 			close(firstRejected)
 			return testAdmissionError{retry: true}
 		}
-		complete, err := owner.BeginActivity("lambda.accepted", "retry-target")
+		lease, err := owner.BeginActivity("lambda.accepted", "retry-target")
 		if err != nil {
 			return err
 		}
-		descendant <- complete
+		descendant <- lease
 		return nil
 	}}, DevOptions{Source: source, ExactSeconds: true, RetryDelay: 200 * time.Millisecond, Observe: func(outcome Outcome) { outcomes <- outcome }})
 	input := dueSchedulerInput("retained-retry")
@@ -211,7 +266,7 @@ func TestSchedulerAcceptedRetryKeepsLeaseAndTransfersTargetOwnershipWhileFenced(
 	assert.Equal(t, 1, snapshot.WorkCount)
 	assert.Equal(t, int32(1), calls.Load(), "the barrier timed out in the accepted retry interval")
 
-	childComplete := awaitSchedulerValue(t, descendant)
+	child := awaitSchedulerValue(t, descendant)
 	outcome := awaitOutcome(t, outcomes)
 	assert.Equal(t, "accepted", outcome.Status)
 	assert.Equal(t, 2, outcome.Attempts, "fencing does not cancel or re-admit accepted retries")
@@ -225,7 +280,7 @@ func TestSchedulerAcceptedRetryKeepsLeaseAndTransfersTargetOwnershipWhileFenced(
 	default:
 	}
 
-	childComplete(nil)
+	require.NoError(t, child.Join(nil))
 	held := holdSchedulerSources(t, owner)
 	assert.Equal(t, 0, held.WorkCount)
 	readback, err := service.Get("", input.Name)
@@ -331,7 +386,7 @@ func TestSchedulerFutureDoesNotHoldSourceAndNativeCloseCancelsHeldWaiters(t *tes
 
 type permanentlyRefusedSchedulerSource struct{ attempted chan struct{} }
 
-func (source permanentlyRefusedSchedulerSource) BeginSource(string, string) (func(error), <-chan struct{}, error) {
+func (source permanentlyRefusedSchedulerSource) BeginSource(string, string) (*devactivity.Lease, <-chan struct{}, error) {
 	close(source.attempted)
 	return nil, nil, errors.New("fixture permanent refusal")
 }

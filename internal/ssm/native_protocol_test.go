@@ -182,3 +182,30 @@ func TestSSMNativeDescriptionOmissionPreservesMetadata(t *testing.T) {
 	require.Equal(t, "retained", parameter.Description)
 	require.Equal(t, int64(2), parameter.Version)
 }
+
+func TestSSMNativeRejectsEmptyHierarchyLevels(t *testing.T) {
+	store := NewSSMStore()
+	handler := NewHandler(store)
+	require.NoError(t, store.PutParameter("/app/item", "kept", "String", false))
+	for _, name := range []string{"//app/item", "/app//item", "/app/item/"} {
+		for _, action := range []string{"PutParameter", "GetParameter", "DeleteParameter"} {
+			t.Run(action+"_"+name, func(t *testing.T) {
+				payload := map[string]string{"Name": name}
+				if action == "PutParameter" {
+					payload["Value"] = "unexpected"
+				}
+				data, err := json.Marshal(payload)
+				require.NoError(t, err)
+				response := ssmNativeRequest(t, handler, "AmazonSSM."+action, string(data))
+				require.Equal(t, "ValidationException", response.Header().Get("X-Amzn-ErrorType"))
+			})
+		}
+	}
+	for _, path := range []string{"//", "//app", "/app//", "/app//item"} {
+		response := ssmNativeRequest(t, handler, "AmazonSSM.GetParametersByPath", fmt.Sprintf(`{"Path":%q}`, path))
+		require.Equal(t, "ValidationException", response.Header().Get("X-Amzn-ErrorType"))
+	}
+	all := store.GetParametersByPath("/")
+	require.Len(t, all, 1)
+	require.Equal(t, "kept", all[0].Value)
+}

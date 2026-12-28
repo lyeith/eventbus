@@ -341,8 +341,12 @@ The full native invocation record goes to a local standard SQS queue, standard
 SNS topic, registered Lambda, or to a selected compatible loopback EventBridge
 peer via `--lambda-eventbridge-endpoint`. S3 buckets work for OnFailure through
 the existing `--s3-endpoint` and static fixture credentials. EventBridge uses
-native `PutEvents`. Its event-bus routing belongs to the selected peer. Lambda
-uses the configured target ARN and refuses direct self-destinations. AWS IAM,
+native `PutEvents`. The peer owns routing. A successful delivery requires a
+complete JSON reply of at most 64 KiB with `FailedEntryCount` equal to zero
+and exactly one entry with an `EventId` and no reported error. Each delivery
+resolves its destination afresh. Replacing an SQS queue cannot redirect an
+already resolved send to the new queue. Lambda uses the configured target ARN
+and refuses direct self-destinations. AWS IAM,
 KMS, cross-account delivery and managed recursion tracing are outside this
 local contract.
 
@@ -866,8 +870,19 @@ available. Accepted handlers can make SDK calls during this drain. Afterward,
 drain/stop HTTP and call `Close`. A drain deadline cancels and joins accepted
 async work, records cancellation and returns a retained error; it leaves unrelated
 synchronous calls available. A final close deadline also cancels and joins all
-remaining runtime work. Repeated drain/close calls preserve abort and evidence
-errors rather than claiming a healthy shutdown.
+remaining runtime work.
+
+The first call to each phase owns its budget. A second call joins the same
+result even if its own context has expired. Final `Close` can interrupt a
+drain still in progress. A `DrainAsync` started during close joins async
+completion without introducing another deadline. A completed drain keeps
+its original result. Final close joins invocation release callbacks before
+retiring the worker pool and closing capture.
+
+For reloads and warm budget updates the context bounds the caller's wait.
+Retirement continues after a timeout. The pool still accounts for each
+completed worker and retains cleanup failures, even if another worker is
+pending. A caller timeout by itself says nothing about a worker's health.
 
 The queue and history are in-memory: restart recovery, durable payload storage,
 exactly-once execution and cloud system/throttle retry infrastructure are not

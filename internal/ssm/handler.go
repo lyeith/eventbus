@@ -146,17 +146,10 @@ func (h *Handler) getParametersByPath(w http.ResponseWriter, r *http.Request) {
 	if !readRequest(w, r, &request) {
 		return
 	}
-	path := strings.TrimSpace(request.Path)
-	if !strings.HasPrefix(path, "/") || strings.Contains(path, "//") {
-		writeError(w, newParameterError("ValidationException", "Path must begin with /"))
+	path, err := validateParameterPath(request.Path)
+	if err != nil {
+		writeError(w, err)
 		return
-	}
-	path = canonicalPath(path)
-	if path != "/" {
-		if _, err := validateParameterName(path); err != nil {
-			writeError(w, err)
-			return
-		}
 	}
 	if len(request.ParameterFilters) > 0 {
 		writeError(w, newParameterError("ValidationException", "ParameterFilters are not supported"))
@@ -166,7 +159,7 @@ func (h *Handler) getParametersByPath(w http.ResponseWriter, r *http.Request) {
 	if request.MaxResults != nil {
 		maxResults = *request.MaxResults
 	}
-	parameters, token, err := h.ssm.ListParametersByPath(path, request.Recursive, request.WithDecryption, maxResults, request.NextToken)
+	parameters, token, err := h.ssm.listParametersByPath(path, request.Recursive, request.WithDecryption, maxResults, request.NextToken)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -197,13 +190,8 @@ func (h *Handler) deleteParameter(w http.ResponseWriter, r *http.Request) {
 	if !readRequest(w, r, &request) {
 		return
 	}
-	name, err := validateParameterName(request.Name)
-	if err != nil {
+	if err := h.ssm.deleteParameter(request.Name); err != nil {
 		writeError(w, err)
-		return
-	}
-	if !h.ssm.DeleteParameterIfExists(name) {
-		writeError(w, errParameterNotFound)
 		return
 	}
 	awsprotocol.JSON11.Response(w, http.StatusOK, map[string]interface{}{})

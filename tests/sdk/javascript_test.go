@@ -66,6 +66,12 @@ func runJavascriptSDKProcess(ctx context.Context, node, script string, arguments
 	return output, nil
 }
 
+// The SDK consults a home directory even with explicit credentials and
+// disabled AWS files. Lambda workers do not inherit the host's HOME.
+func sdkSESTriggerEnvironment(home, endpoint string) map[string]string {
+	return map[string]string{"HOME": home, "SES_ENDPOINT_URL": endpoint}
+}
+
 type javascriptFixture struct {
 	node, directory, address, endpoint, pool, runID string
 	serving                                         *httptest.Server
@@ -111,7 +117,7 @@ func (fixture *javascriptFixture) start(t *testing.T, defineModule string) {
 	}
 	create := entry("create.mjs")
 	create.TimeoutSeconds = 5
-	create.Env = map[string]string{"SES_ENDPOINT_URL": fixture.endpoint}
+	create.Env = sdkSESTriggerEnvironment(fixture.directory, fixture.endpoint)
 	triggerConfig := &cognitotrigger.Config{
 		Node: fixture.node,
 		Pools: map[string]cognitotrigger.Pool{fixture.pool: {

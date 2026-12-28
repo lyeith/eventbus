@@ -119,3 +119,21 @@ func sesRound2VerifyAttachment(t *testing.T, encoded string, expectedBytes int, 
 	_, err = reader.NextRawPart()
 	require.ErrorIs(t, err, io.EOF)
 }
+
+// Ten recipients share a default template with 8 KiB of unused input.
+func BenchmarkSESV1BulkDefaultTemplate(b *testing.B) {
+	m := sesV1TestManager()
+	dest := sesV1TestDestination("to@example.test")
+	data := `{"name":"A","extra":"` + strings.Repeat("x", 8192) + `"}`
+	entries := make([]any, 10)
+	for i := range entries {
+		entries[i] = map[string]any{"Destination": dest}
+	}
+	input := map[string]any{"Source": "sender@example.test", "Destinations": entries, "Template": "welcome", "DefaultTemplateData": data}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, e := m.sendV1("SendBulkTemplatedEmail", input); e != nil {
+			b.Fatal(e)
+		}
+	}
+}

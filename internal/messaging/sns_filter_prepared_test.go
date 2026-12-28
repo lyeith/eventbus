@@ -33,7 +33,7 @@ func TestSNSPreparedFiltersKeepPublicationAndPolicyIsolation(t *testing.T) {
 		if publication == 1 {
 			tag, number = "west", "2e0"
 		}
-		_, err := broker.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Message: body, Attributes: map[string]MessageAttribute{
+		_, err := broker.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Message: body, Attributes: map[string]MessageAttribute{
 			"tags":   {DataType: "String.Array", StringValue: `["` + tag + `",true]`},
 			"amount": {DataType: "Number.custom", StringValue: number},
 		}})
@@ -70,11 +70,11 @@ func TestSNSPreparedFiltersKeepSelectedProtocolBodyAndAttributeStripping(t *test
 	stripped, _ := snsPerformanceRegressionSubscription(t, broker, topic, "prepared-protocol-attributes", map[string]string{
 		"FilterPolicy": `{"kind":["supplied"]}`,
 	})
-	_, err := broker.subscribeSNS(topic.ARN, "lambda", snsTestLambdaARN, map[string]string{
+	_, err := broker.subscribeSNS(topic.arn, "lambda", snsTestLambdaARN, map[string]string{
 		"FilterPolicyScope": "MessageBody", "FilterPolicy": `{"Records":{"kind":["lambda"],"amount":[{"numeric":["=",1.5]}]}}`,
 	}, "")
 	require.NoError(t, err)
-	_, err = broker.subscribeSNS(topic.ARN, "firehose", "arn:aws:firehose:us-east-1:000000000000:deliverystream/prepared", map[string]string{
+	_, err = broker.subscribeSNS(topic.arn, "firehose", "arn:aws:firehose:us-east-1:000000000000:deliverystream/prepared", map[string]string{
 		"SubscriptionRoleArn": "arn:aws:iam::000000000000:role/sns-firehose",
 		"FilterPolicyScope":   "MessageBody", "FilterPolicy": `{"Records":{"kind":["firehose"],"amount":[1.5]}}`,
 	}, "")
@@ -85,7 +85,7 @@ func TestSNSPreparedFiltersKeepSelectedProtocolBodyAndAttributeStripping(t *test
 	protocols, err := json.Marshal(map[string]string{"default": bodyLambda, "sqs": bodyQueue, "firehose": bodyFirehose})
 	require.NoError(t, err)
 	attrs := map[string]MessageAttribute{"kind": {DataType: "String", StringValue: "supplied"}}
-	result, err := broker.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Message: string(protocols), MessageStructure: "json", Attributes: attrs})
+	result, err := broker.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Message: string(protocols), MessageStructure: "json", Attributes: attrs})
 	require.NoError(t, err)
 	envelope := snsPerformanceRegressionEnvelope(t, snsPerformanceRegressionReceive(t, broker, queue).Body)
 	require.Equal(t, bodyQueue, envelope.Message)
@@ -116,7 +116,7 @@ func TestSNSPreparedFiltersKeepSelectedProtocolBodyAndAttributeStripping(t *test
 		"FilterPolicyScope": "MessageBody", "FilterPolicy": "{}", "RawMessageDelivery": "true",
 	})
 	for _, invalid := range []string{"not JSON", "null", "[]"} {
-		_, err = broker.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Message: invalid})
+		_, err = broker.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Message: invalid})
 		require.NoError(t, err)
 		require.Equal(t, invalid, snsPerformanceRegressionReceive(t, broker, empty).Body)
 		require.Empty(t, broker.ReceiveMessages(queue, 10, 0))

@@ -205,7 +205,7 @@ func (service *Service) changeWorkerCrash(ctx context.Context, function, request
 	if err := ctx.Err(); err != nil {
 		return DevWorkerCrash{}, err
 	}
-	if service.closed || service.aborted {
+	if service.closed {
 		return DevWorkerCrash{}, workerCrashError(503, "worker_crash_unavailable")
 	}
 	result := DevWorkerCrash{RequestID: requestID, FunctionName: name, Attempt: attempt}

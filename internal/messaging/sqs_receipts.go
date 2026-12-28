@@ -36,20 +36,12 @@ const (
 // still permits the AWS stale-delete no-op; expiry, redrive and purge never
 // produce settlement proof or extend this history's lifetime.
 type sqsReceipt struct {
-	Expires    time.Time
-	Settlement sqsReceiptSettlement
+	Settlement        sqsReceiptSettlement
+	VisibilityChanged bool
 }
 
-func issueSQSReceiptLocked(q *Queue, message *Message) {
-	q.receipts[message.ReceiptHandle] = sqsReceipt{Expires: message.SentTimestamp.Add(q.RetentionPeriod + 12*time.Hour)}
-}
-
-func pruneSQSReceiptsLocked(q *Queue, now time.Time) {
-	for handle, receipt := range q.receipts {
-		if !now.Before(receipt.Expires) {
-			delete(q.receipts, handle)
-		}
-	}
+func issueSQSReceiptLocked(q *queueState, message *Message) {
+	q.receipts.put(message.ReceiptHandle, sqsReceipt{}, message.SentTimestamp.Add(q.retentionPeriod+12*time.Hour))
 }
 
 // DeleteMessage settles only a current, unexpired receipt. Native HTTP and local
@@ -65,71 +57,87 @@ func (b *Broker) DeleteMessage(q *Queue, receipt string) bool {
 // receipts retain the existing redrive/expiry transitions before deciding the
 // AWS issued-stale no-op. The adapter chooses whether that no-op is success.
 func (b *Broker) deleteSQSReceipt(q *Queue, receipt string) (bool, *sqsError) {
-	if q == nil {
+	state := b.lockQueue(q)
+	if state == nil {
 		return false, newSQSError("QueueDoesNotExist", "The specified queue does not exist")
 	}
-	q.mu.Lock()
+	cutoff := time.Now()
+	if settleCurrentSQSReceiptLocked(state, receipt, sqsReceiptNativeSettlement, cutoff) {
+		state.unlock()
+		return true, nil
+	}
+	state, _ = b.maintainQueue(state, cutoff)
+	if state == nil {
+		return false, newSQSError("QueueDoesNotExist", "The specified queue does not exist")
+	}
+	defer state.unlock()
 	now := time.Now()
-	if q.deleted {
-		q.mu.Unlock()
-		return false, newSQSError("QueueDoesNotExist", "The specified queue does not exist")
-	}
-	if settleCurrentSQSReceiptLocked(q, receipt, sqsReceiptNativeSettlement, now) {
-		q.mu.Unlock()
+	if settleCurrentSQSReceiptLocked(state, receipt, sqsReceiptNativeSettlement, now) {
 		return true, nil
 	}
-	q.mu.Unlock()
-
-	b.redriveExpiredSQS(q, now)
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	now = time.Now()
-	pruneQueueLocked(q, now)
-	if q.deleted {
-		return false, newSQSError("QueueDoesNotExist", "The specified queue does not exist")
-	}
-	if settleCurrentSQSReceiptLocked(q, receipt, sqsReceiptNativeSettlement, now) {
-		return true, nil
-	}
-	if issued, known := q.receipts[receipt]; known && now.Before(issued.Expires) {
+	if _, known := state.receipts.get(receipt, now); known {
 		return false, nil
 	}
 	return false, newSQSError("ReceiptHandleIsInvalid", "The receipt handle is invalid")
 }
 
-func currentSQSReceiptLocked(q *Queue, receipt string, now time.Time) (*Message, bool) {
+func currentSQSReceiptLocked(q *queueState, receipt string, now time.Time) (*Message, bool) {
 	message := q.inFlight[receipt]
-	return message, message != nil && now.Before(message.VisibleAt) && (q.RetentionPeriod <= 0 || now.Before(message.SentTimestamp.Add(q.RetentionPeriod)))
+	return message, message != nil && now.Before(message.VisibleAt) && q.retainedLocked(message, now)
 }
 
-func settleCurrentSQSReceiptLocked(q *Queue, receipt string, origin sqsReceiptSettlement, now time.Time) bool {
-	if q.deleted {
-		return false
+func (b *Broker) ExtendMessageVisibility(q *Queue, receipt string, timeout time.Duration) bool {
+	return b.changeVisibility(q, receipt, timeout) == nil
+}
+
+func (b *Broker) changeVisibility(q *Queue, handle string, timeout time.Duration) *sqsError {
+	state := b.lockQueue(q)
+	if state == nil {
+		return newSQSError("QueueDoesNotExist", "The specified queue does not exist")
 	}
+	defer state.unlock()
+	now := time.Now()
+	message, current := currentSQSReceiptLocked(state, handle, now)
+	if !current {
+		return newSQSError("ReceiptHandleIsInvalid", "The receipt handle is invalid or expired")
+	}
+	deadline := now.Add(timeout)
+	if deadline.After(message.ReceivedAt.Add(12 * time.Hour)) {
+		return newSQSError("InvalidParameterValue", "VisibilityTimeout exceeds the maximum time left")
+	}
+	state.receipts.update(handle, func(issued *sqsReceipt) { issued.VisibilityChanged = true })
+	state.rescheduleLeaseLocked(message, deadline)
+	return nil
+}
+
+// Both explicit visibility changes and FIFO replays can shorten a lease
+// behind an existing long poll. Publish the new deadline under the same lock.
+func (q *queueState) rescheduleLeaseLocked(message *Message, deadline time.Time) {
+	message.VisibleAt = deadline
+	notifyQueueLocked(q)
+}
+
+func settleCurrentSQSReceiptLocked(q *queueState, receipt string, origin sqsReceiptSettlement, now time.Time) bool {
 	message, current := currentSQSReceiptLocked(q, receipt, now)
 	if !current {
 		return false
 	}
-	delete(q.inFlight, receipt)
-	if issued, known := q.receipts[receipt]; known {
-		issued.Settlement = origin
-		q.receipts[receipt] = issued
-	}
+	endSQSLeaseLocked(q, receipt, message, now)
+	q.receipts.update(receipt, func(issued *sqsReceipt) { issued.Settlement = origin })
 	releaseDevSQSMessageLocked(q, message.ID)
-	invalidateReceiveAttemptsLocked(q, receipt)
 	notifyQueueLocked(q)
 	return true
 }
 
-func inspectSQSLambdaReceiptLocked(q *Queue, receipt string, now time.Time) SQSLambdaReceiptOutcome {
+func inspectSQSLambdaReceiptLocked(q *queueState, receipt string, now time.Time) SQSLambdaReceiptOutcome {
 	if message, current := currentSQSReceiptLocked(q, receipt, now); message != nil {
 		if current {
 			return SQSLambdaReceiptUnacknowledged
 		}
 		return SQSLambdaReceiptStaleOrExpired
 	}
-	issued, known := q.receipts[receipt]
-	if !known || !now.Before(issued.Expires) {
+	issued, known := q.receipts.get(receipt, now)
+	if !known {
 		return SQSLambdaReceiptUnknown
 	}
 	switch issued.Settlement {
@@ -154,21 +162,18 @@ func (b *Broker) EvaluateSQSLambdaReceiptContext(ctx context.Context, q *Queue, 
 	if err := ctx.Err(); err != nil {
 		return SQSLambdaReceiptUnknown, err
 	}
-	if _, err := b.QueueInfo(q); err != nil {
-		return SQSLambdaReceiptQueueUnavailable, err
+	state := b.lockQueue(q)
+	if state == nil {
+		return SQSLambdaReceiptQueueUnavailable, ErrQueueUnavailable
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
+	defer state.unlock()
 	if err := ctx.Err(); err != nil {
 		return SQSLambdaReceiptUnknown, err
 	}
-	if q.deleted {
-		return SQSLambdaReceiptQueueUnavailable, ErrQueueUnavailable
-	}
 	now := time.Now()
-	outcome := inspectSQSLambdaReceiptLocked(q, receipt, now)
+	outcome := inspectSQSLambdaReceiptLocked(state, receipt, now)
 	if acknowledge && outcome == SQSLambdaReceiptUnacknowledged {
-		if settleCurrentSQSReceiptLocked(q, receipt, sqsReceiptMappingSettlement, now) {
+		if settleCurrentSQSReceiptLocked(state, receipt, sqsReceiptMappingSettlement, now) {
 			return SQSLambdaReceiptMappingSettled, nil
 		}
 	}

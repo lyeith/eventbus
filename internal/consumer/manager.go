@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/lifecycle"
 	"github.com/lyeith/eventbus/internal/localexec"
 	"github.com/lyeith/eventbus/internal/messaging"
 	"github.com/lyeith/eventbus/internal/sqsevent"
@@ -24,7 +25,7 @@ const (
 // The application injects the same broker used by the SNS and SQS adapters.
 type QueueBroker interface {
 	GetQueue(name string) *messaging.Queue
-	ReceiveMessagesContext(context.Context, *messaging.Queue, int, time.Duration) ([]*messaging.Message, error)
+	ReceiveConsumerBatchContext(context.Context, *messaging.Queue, int, time.Duration, time.Duration) ([]*messaging.Message, error)
 	ExtendMessageVisibility(queue *messaging.Queue, receipt string, timeout time.Duration) bool
 	DeleteMessage(queue *messaging.Queue, receipt string) bool
 	MoveMessage(source, destination *messaging.Queue, receipt string) bool
@@ -94,22 +95,10 @@ func (cm *ConsumerManager) Wait(ctx context.Context) error {
 	cm.mu.Lock()
 	done := cm.idle
 	cm.mu.Unlock()
-	select {
-	case <-done:
-		return cm.ownershipFailure()
-	default:
+	if err := lifecycle.Wait(ctx, done); err != nil {
+		return err
 	}
-	select {
-	case <-done:
-		return cm.ownershipFailure()
-	case <-ctx.Done():
-		select {
-		case <-done:
-			return cm.ownershipFailure()
-		default:
-			return ctx.Err()
-		}
-	}
+	return cm.ownershipFailure()
 }
 
 type processOwnershipError struct{ cause error }
@@ -170,7 +159,8 @@ func (cm *ConsumerManager) pollLoop(ctx context.Context, entry ConsumerEntry) {
 		// Preserve the legacy broker's recipe batch clamping while using its
 		// stricter contextual native port.
 		batchSize := max(1, min(entry.BatchSize, 10))
-		messages, receiveErr := cm.broker.ReceiveMessagesContext(ctx, queue, batchSize, 5*time.Second)
+		visibility := time.Duration(entry.TimeoutSeconds)*time.Second + 30*time.Second
+		messages, receiveErr := cm.broker.ReceiveConsumerBatchContext(ctx, queue, batchSize, 5*time.Second, visibility)
 
 		if receiveErr != nil {
 			if ctx.Err() != nil {
@@ -189,11 +179,6 @@ func (cm *ConsumerManager) pollLoop(ctx context.Context, entry ConsumerEntry) {
 		}
 
 		logger.Debug().Int("count", len(messages)).Msg("Received messages")
-		visibility := time.Duration(entry.TimeoutSeconds)*time.Second + 30*time.Second
-		for _, msg := range messages {
-			cm.broker.ExtendMessageVisibility(queue, msg.ReceiptHandle, visibility)
-		}
-
 		event := buildLambdaEvent(messages, queue)
 		result, err := cm.invokeHandlerResult(ctx, entry, event)
 
@@ -254,7 +239,10 @@ func (cm *ConsumerManager) settleBatch(
 	failedIDs map[string]struct{},
 	failAll bool,
 ) {
-	dlq := cm.broker.GetQueue(entry.DeadLetterQueue)
+	var dlq *messaging.Queue
+	if entry.DeadLetterQueue != "" {
+		dlq = cm.broker.GetQueue(entry.DeadLetterQueue)
+	}
 	deleted, retried, deadLettered := 0, 0, 0
 	for _, msg := range messages {
 		_, failed := failedIDs[msg.ID]
@@ -302,7 +290,7 @@ func retryVisibility(receiveCount int) time.Duration {
 func buildLambdaEvent(messages []*messaging.Message, queues ...*messaging.Queue) sqsevent.Event {
 	var arn string
 	if len(queues) > 0 && queues[0] != nil {
-		arn = queues[0].ARN
+		arn = queues[0].ARN()
 	}
 	return messaging.BuildSQSLambdaEvent(messages, arn)
 }

@@ -2,16 +2,17 @@ package messaging
 
 import (
 	"context"
+	"net"
+	"net/http/httptest"
+	"testing"
+
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	"github.com/lyeith/eventbus/internal/server"
 	"github.com/stretchr/testify/require"
-	"net"
-	"net/http"
-	"net/http/httptest"
-	"testing"
 )
 
 func setupTestServer(t *testing.T) (*Broker, *httptest.Server, *sns.Client, *sqs.Client) {
@@ -20,15 +21,7 @@ func setupTestServer(t *testing.T) (*Broker, *httptest.Server, *sns.Client, *sqs
 	ts := httptest.NewUnstartedServer(nil)
 	port := ts.Listener.Addr().(*net.TCPAddr).Port
 	broker := NewBroker("us-east-1", "000000000000", port)
-	handler := NewHandler(broker)
-	ts.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if target := r.Header.Get("X-Amz-Target"); target != "" {
-			handler.ServeAction(w, r, extractSQSJSONAction(target))
-		} else {
-			_ = r.ParseForm()
-			handler.ServeQuery(w, r, r.FormValue("Action"))
-		}
-	})
+	ts.Config.Handler = server.New(server.Services{Messaging: NewHandler(broker)})
 	ts.Start()
 	t.Cleanup(ts.Close)
 

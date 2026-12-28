@@ -65,11 +65,11 @@ func TestSettleBatchDeletesSuccessRetriesFailureThenDeadLetters(t *testing.T) {
 	source := broker.CreateQueue("source", 0, 0)
 	dlq := broker.CreateQueue("source-dlq", 0, 0)
 	topic := broker.CreateTopic("consumer-records")
-	_, err := broker.Subscribe(topic.ARN, "sqs", source.ARN, nil)
+	_, err := broker.Subscribe(topic.ARN(), "sqs", source.ARN(), nil)
 	require.NoError(t, err)
-	_, err = broker.Publish(topic.ARN, `{"record":1}`, nil)
+	_, err = broker.Publish(topic.ARN(), `{"record":1}`, nil)
 	require.NoError(t, err)
-	_, err = broker.Publish(topic.ARN, `{"record":2}`, nil)
+	_, err = broker.Publish(topic.ARN(), `{"record":2}`, nil)
 	require.NoError(t, err)
 
 	firstBatch := broker.ReceiveMessages(source, 2, 0)
@@ -164,7 +164,7 @@ func TestBuildLambdaEventPreservesDirectSendMetadata(t *testing.T) {
 	event := buildLambdaEvent(messages, queue)
 	record := event.Records[0]
 	assert.Equal(t, "aws:sqs", record.EventSource)
-	assert.Equal(t, queue.ARN, record.EventSourceARN)
+	assert.Equal(t, queue.ARN(), record.EventSourceARN)
 	assert.Equal(t, "eu-west-1", record.AWSRegion)
 	assert.Equal(t, "5d41402abc4b2a76b9719d911017c592", record.MD5OfBody)
 	attributes := record.Attributes

@@ -363,9 +363,9 @@ func TestRetainedListenerShutdownPreservesLateAcceptedCallbacks(t *testing.T) {
 			return
 		}
 		close(childStarted)
-		root(nil)
+		require.NoError(t, root.Join(nil))
 		<-childRelease
-		child(nil)
+		require.NoError(t, child.Join(nil))
 		w.WriteHeader(200)
 	})
 	source := httptest.NewServer(owner.Wrap(devquiescence.Source, work, nil))
@@ -375,7 +375,7 @@ func TestRetainedListenerShutdownPreservesLateAcceptedCallbacks(t *testing.T) {
 		if !released {
 			close(childRelease)
 		}
-		root(nil)
+		require.NoError(t, root.Join(nil))
 		source.Close()
 		peer.Close()
 	})
@@ -504,10 +504,10 @@ func TestHeldNativeUnsubscribeCaptureFailurePreventsResume(t *testing.T) {
 	broker := messaging.NewBroker("us-east-1", "000000000000", 4100)
 	broker.SetSNSCapture(capture)
 	topic := broker.CreateTopic("retained-unsubscribe")
-	subscription, err := broker.Subscribe(topic.ARN, "email", "owned@example.test", nil)
+	subscription, err := broker.Subscribe(topic.ARN(), "email", "owned@example.test", nil)
 	require.NoError(t, err)
 	router := server.New(server.Services{Messaging: messaging.NewHandler(broker)})
-	request := httptest.NewRequest("POST", "/", strings.NewReader(url.Values{"Action": {"ConfirmSubscription"}, "Version": {"2010-03-31"}, "TopicArn": {topic.ARN}, "Token": {subscription.Token}}.Encode()))
+	request := httptest.NewRequest("POST", "/", strings.NewReader(url.Values{"Action": {"ConfirmSubscription"}, "Version": {"2010-03-31"}, "TopicArn": {topic.ARN()}, "Token": {subscription.Token}}.Encode()))
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, request)

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/lyeith/eventbus/internal/devquiescence"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -76,16 +77,16 @@ func TestDevDiscardPendingAdmissionsPreservesAcceptedScheduleTransferAndJoinsCal
 	owner := devquiescence.New()
 	source := newSchedulerSourceProbe(owner)
 	entered := make(chan context.Context, 1)
-	child := make(chan func(error), 1)
+	child := make(chan *devactivity.Lease, 1)
 	releaseCallback := make(chan struct{})
 	observed := make(chan Outcome, 1)
 	var releaseOnce sync.Once
 	service := testService(t, testInvoker{admit: func(ctx context.Context, _ string, _ []byte) error {
-		complete, err := owner.BeginActivity("lambda_async", "accepted-schedule")
+		lease, err := owner.BeginActivity("lambda_async", "accepted-schedule")
 		if err != nil {
 			return err
 		}
-		child <- complete
+		child <- lease
 		entered <- ctx
 		<-releaseCallback
 		return nil
@@ -97,8 +98,8 @@ func TestDevDiscardPendingAdmissionsPreservesAcceptedScheduleTransferAndJoinsCal
 	require.NoError(t, err)
 	require.NoError(t, awaitSchedulerValue(t, source.attempts).err)
 	invocationCtx := awaitSchedulerValue(t, entered)
-	completeChild := awaitSchedulerValue(t, child)
-	t.Cleanup(func() { completeChild(nil) })
+	childLease := awaitSchedulerValue(t, child)
+	t.Cleanup(func() { assert.NoError(t, childLease.Join(nil)) })
 	assert.Equal(t, 2, owner.Snapshot().WorkCount)
 	owner.Shutdown()
 	service.DevDiscardPendingAdmissions()
@@ -123,7 +124,7 @@ func TestDevDiscardPendingAdmissionsPreservesAcceptedScheduleTransferAndJoinsCal
 	require.NoError(t, awaitSchedulerValue(t, source.completed))
 	require.NoError(t, awaitSchedulerValue(t, closed))
 	assert.Equal(t, 1, owner.Snapshot().WorkCount, "Lambda retains accepted event ownership")
-	completeChild(nil)
+	require.NoError(t, childLease.Join(nil))
 	snapshot, err := owner.Quiesce(t.Context())
 	require.NoError(t, err)
 	assert.Zero(t, snapshot.WorkCount)

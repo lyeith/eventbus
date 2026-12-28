@@ -114,19 +114,35 @@ func (d *snsWebhookDelivery) earliestAttempt(now time.Time) time.Time {
 	return now
 }
 
-func (b *Broker) planSNSWebhook(input SNSPublishInput, result SNSPublishResult, subscription *Subscription, body string, topicAttributes map[string]string) *snsWebhookDelivery {
-	raw := subscription.Attributes["RawMessageDelivery"] == "true"
-	return b.newSNSWebhook("Notification", input.TopicARN, result.MessageID, subscription, body, topicAttributes["DeliveryPolicy"], raw)
+// Select the transport and callback origin together, before taking the topic
+// lock. An embedded transport may read its subscription during Allows.
+type snsHTTPRoute struct {
+	transport SNSHTTPTransport
+	origin    string
 }
 
-func (b *Broker) newSNSWebhook(kind, topicARN, messageID string, subscription *Subscription, body, topicPolicy string, raw bool) *snsWebhookDelivery {
-	if !isSNSHTTP(subscription.Protocol) {
-		return nil
-	}
+func (b *Broker) snsHTTPRoute(protocol, endpoint string) snsHTTPRoute {
+	webhook := isSNSHTTP(protocol)
 	b.mu.RLock()
-	transport := b.snsHTTPTransport
+	listener, origin, transport := b.origin, b.snsHTTPCallbackOrigin, b.snsHTTPTransport
 	b.mu.RUnlock()
-	if transport == nil || !transport.Allows(subscription.Endpoint) {
+	if !webhook || transport == nil || !transport.Allows(endpoint) {
+		return snsHTTPRoute{origin: listener}
+	}
+	if origin == "" {
+		origin = listener
+	}
+	return snsHTTPRoute{transport: transport, origin: origin}
+}
+
+func (b *Broker) planSNSWebhook(input SNSPublishInput, result SNSPublishResult, subscription *Subscription, body, topicPolicy string) *snsWebhookDelivery {
+	route := b.snsHTTPRoute(subscription.Protocol, subscription.Endpoint)
+	raw := subscription.Attributes["RawMessageDelivery"] == "true"
+	return route.newSNSWebhook("Notification", input.TopicARN, result.MessageID, subscription, body, topicPolicy, raw)
+}
+
+func (route snsHTTPRoute) newSNSWebhook(kind, topicARN, messageID string, subscription *Subscription, body, topicPolicy string, raw bool) *snsWebhookDelivery {
+	if route.transport == nil {
 		return nil
 	}
 	policy, _, err := effectiveSNSHTTPPolicy(topicPolicy, subscription.Attributes["DeliveryPolicy"], subscription.Attributes["RawMessageDelivery"] == "true")
@@ -154,29 +170,23 @@ func (b *Broker) newSNSWebhook(kind, topicARN, messageID string, subscription *S
 		if decodeErr := json.Unmarshal([]byte(body), &envelope); decodeErr != nil || envelope == nil {
 			err = snsInternal("SNS HTTP/S notification could not be encoded")
 		} else {
-			envelope["UnsubscribeURL"], _ = json.Marshal(b.snsControlURL(subscription.Endpoint, "Unsubscribe", url.Values{"SubscriptionArn": {subscription.ARN}}))
+			envelope["UnsubscribeURL"], _ = json.Marshal(route.controlURL("Unsubscribe", url.Values{"SubscriptionArn": {subscription.ARN}}))
 			encoded, _ := json.Marshal(envelope)
 			body = string(encoded)
 		}
 	}
-	return &snsWebhookDelivery{transport: transport, endpoint: subscription.Endpoint, headers: headers, body: body, policy: policy, throttle: subscription.httpThrottle, failure: err}
+	return &snsWebhookDelivery{transport: route.transport, endpoint: subscription.Endpoint, headers: headers, body: body, policy: policy, throttle: subscription.httpThrottle, failure: err}
 }
 
-func (b *Broker) snsControlURL(endpoint, action string, params url.Values) string {
+func (route snsHTTPRoute) controlURL(action string, params url.Values) string {
 	params.Set("Action", action)
 	params.Set("Version", "2010-03-31")
-	b.mu.RLock()
-	listener, origin, transport := b.origin, b.snsHTTPCallbackOrigin, b.snsHTTPTransport
-	b.mu.RUnlock()
-	if origin == "" || transport == nil || !transport.Allows(endpoint) {
-		origin = listener
-	}
-	return strings.TrimRight(origin, "/") + "/?" + params.Encode()
+	return strings.TrimRight(route.origin, "/") + "/?" + params.Encode()
 }
 
 // Control IDs and the timestamp are assigned before delivery so retries carry
 // the same envelope. Only the application-owned transport can send them.
-func (b *Broker) snsConfirmation(kind string, subscription *Subscription, token, topicPolicy string) (SNSPublishResult, string, *snsWebhookDelivery) {
+func (route snsHTTPRoute) snsConfirmation(kind string, subscription *Subscription, token, topicPolicy string) (SNSPublishResult, string, *snsWebhookDelivery) {
 	result := SNSPublishResult{MessageID: uuid.NewString()}
 	message := fmt.Sprintf("Confirm this subscription to %s using the SubscribeURL or Token.", subscription.TopicARN)
 	if kind == "UnsubscribeConfirmation" {
@@ -185,18 +195,16 @@ func (b *Broker) snsConfirmation(kind string, subscription *Subscription, token,
 	body, _ := json.Marshal(map[string]string{
 		"Type": kind, "MessageId": result.MessageID, "TopicArn": subscription.TopicARN,
 		"Message": message, "Token": token, "Timestamp": time.Now().UTC().Format(time.RFC3339Nano),
-		"SubscribeURL": b.snsControlURL(subscription.Endpoint, "ConfirmSubscription", url.Values{"TopicArn": {subscription.TopicARN}, "Token": {token}}),
+		"SubscribeURL": route.controlURL("ConfirmSubscription", url.Values{"TopicArn": {subscription.TopicARN}, "Token": {token}}),
 	})
 	wire := string(body)
-	return result, wire, b.newSNSWebhook(kind, subscription.TopicARN, result.MessageID, subscription, wire, topicPolicy, false)
+	return result, wire, route.newSNSWebhook(kind, subscription.TopicARN, result.MessageID, subscription, wire, topicPolicy, false)
 }
 
 // Prepare reserves bounded scheduling capacity and records the existing control
 // intent. The caller commits the task only after publishing subscription state.
-func (b *Broker) prepareSNSConfirmation(operation, requestID, kind string, subscription *Subscription, token, topicPolicy string) (commit, cancel func(), err error) {
-	// The callback may confirm or update subscription state during delivery.
-	subscription = cloneSNSSubscription(subscription)
-	result, body, webhook := b.snsConfirmation(kind, subscription, token, topicPolicy)
+func (b *Broker) prepareSNSConfirmation(operation, requestID, kind string, subscription *Subscription, token, topicPolicy string, route snsHTTPRoute) (commit, cancel func(), err error) {
+	result, body, webhook := route.snsConfirmation(kind, subscription, token, topicPolicy)
 	input := SNSPublishInput{Operation: operation, RequestID: requestID, TopicARN: subscription.TopicARN}
 	commit, cancel, err = b.prepareSNSWebhook(input, result, subscription, body, webhook)
 	if err != nil {

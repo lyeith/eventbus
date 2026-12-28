@@ -90,8 +90,8 @@ func TestSQSGetQueueAttributesCountsWaitingAndInFlightMessages(t *testing.T) {
 	require.NoError(t, err)
 	q := broker.GetQueue("depth-queue")
 	require.NotNil(t, q)
-	broker.enqueueMessage(q, `{"n":1}`)
-	broker.enqueueMessage(q, `{"n":2}`)
+	queuePerformanceRegressionSend(t, broker, q, `{"n":1}`, "", 0)
+	queuePerformanceRegressionSend(t, broker, q, `{"n":2}`, "", 0)
 
 	depth := func() (string, string) {
 		t.Helper()
@@ -140,7 +140,7 @@ func TestSQSGetQueueAttributesQueryProtocolCountsMessages(t *testing.T) {
 		QueueName: aws.String("depth-xml-queue"),
 	})
 	require.NoError(t, err)
-	broker.enqueueMessage(broker.GetQueue("depth-xml-queue"), `{"n":1}`)
+	queuePerformanceRegressionSend(t, broker, broker.GetQueue("depth-xml-queue"), `{"n":1}`, "", 0)
 
 	resp, err := http.PostForm(ts.URL, url.Values{
 		"Action":          {"GetQueueAttributes"},
@@ -212,7 +212,7 @@ func TestSQSReceiveMessageImmediate(t *testing.T) {
 
 	q := broker.GetQueue("recv-immediate-queue")
 	require.NotNil(t, q)
-	broker.enqueueMessage(q, `{"test":"immediate"}`)
+	queuePerformanceRegressionSend(t, broker, q, `{"test":"immediate"}`, "", 0)
 
 	// Receive without long-polling
 	result, err := sqsClient.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
@@ -265,7 +265,7 @@ func TestSQSReceiveMessageMaxMessages(t *testing.T) {
 	q := broker.GetQueue("maxmsg-queue")
 	require.NotNil(t, q)
 	for i := 0; i < 5; i++ {
-		broker.enqueueMessage(q, fmt.Sprintf(`{"msg":%d}`, i))
+		queuePerformanceRegressionSend(t, broker, q, fmt.Sprintf(`{"msg":%d}`, i), "", 0)
 	}
 
 	result, err := sqsClient.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
@@ -297,7 +297,7 @@ func TestSQSDeleteMessage(t *testing.T) {
 
 	q := broker.GetQueue("delete-msg-queue")
 	require.NotNil(t, q)
-	broker.enqueueMessage(q, `{"delete":"me"}`)
+	queuePerformanceRegressionSend(t, broker, q, `{"delete":"me"}`, "", 0)
 
 	// Receive the message
 	recvResult, err := sqsClient.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
@@ -338,7 +338,7 @@ func TestSQSPurgeQueue(t *testing.T) {
 	q := broker.GetQueue("purge-queue")
 	require.NotNil(t, q)
 	for i := 0; i < 5; i++ {
-		broker.enqueueMessage(q, fmt.Sprintf(`{"msg":%d}`, i))
+		queuePerformanceRegressionSend(t, broker, q, fmt.Sprintf(`{"msg":%d}`, i), "", 0)
 	}
 
 	_, err = sqsClient.PurgeQueue(ctx, &sqs.PurgeQueueInput{

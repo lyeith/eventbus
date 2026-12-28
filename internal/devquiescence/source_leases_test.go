@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/stretchr/testify/require"
 )
 
@@ -156,7 +157,7 @@ func TestRemoteAbandonmentRequiresShutdownAndStillJoinsLocalDescendants(t *testi
 	cancel()
 	_, err = c.Quiesce(ctx)
 	require.ErrorIs(t, err, context.Canceled, "sticky failure must not skip joining native children")
-	child(nil)
+	require.NoError(t, child.Join(nil))
 	snapshot, err := c.Quiesce(t.Context())
 	require.ErrorIs(t, err, ErrEvidence)
 	require.Equal(t, Shutdown, snapshot.State)
@@ -231,13 +232,13 @@ func TestRemoteContinuationLeaseCountsAcceptedChainThroughDrainAndRetirement(t *
 
 	child, err := c.BeginActivity("lambda_invoke", "nested-native-integration")
 	require.NoError(t, err)
-	parent(nil)
+	require.NoError(t, parent.Join(nil))
 	completed := leaseControl(t, c, "/source-leases/release", leaseRelease(input, true))
 	require.Equal(t, SourceLeaseCompleted, completed.Status)
 	require.Equal(t, 1, c.Snapshot().WorkCount, "gateway completion cannot settle its still-running native descendant")
 	_, err = c.Quiesce(canceled)
 	require.ErrorIs(t, err, context.Canceled)
-	child(nil)
+	require.NoError(t, child.Join(nil))
 
 	held, err := c.Quiesce(t.Context())
 	require.NoError(t, err)
@@ -257,7 +258,7 @@ func TestRemoteContinuationLeaseCountsAcceptedChainThroughDrainAndRetirement(t *
 	require.NoError(t, err)
 	_, err = c.AcquireSourceLease(current)
 	require.NoError(t, err, "trusted continuation requires an accepted open-generation ancestor")
-	currentParent(nil)
+	require.NoError(t, currentParent.Join(nil))
 	require.Equal(t, completed, leaseControl(t, c, "/source-leases/release", leaseRelease(input, true)))
 	require.Equal(t, 1, c.Snapshot().WorkCount, "retired continuation ACK cannot decrement current work")
 	_, err = c.AcquireSourceLease(input)
@@ -284,7 +285,7 @@ func TestRemoteContinuationRejectsIdleDrainAndTransitionOnlyWork(t *testing.T) {
 		require.NoError(t, err, "native activity admission remains unchanged")
 		input := continuationLeaseInput(c, "parent-finished-continuation")
 		require.Equal(t, 1, c.Snapshot().WorkCount, "gateway precheck sees accepted work")
-		parent(nil)
+		require.NoError(t, parent.Join(nil))
 		_, err = c.AcquireSourceLease(input)
 		require.ErrorIs(t, err, ErrFenced, "authoritative acquisition rejects when the prechecked parent has joined")
 		require.Zero(t, c.Snapshot().WorkCount)
@@ -362,7 +363,7 @@ func TestRemoteContinuationShutdownJoinsAcceptedDescendantsAndFencesRoots(t *tes
 	require.Equal(t, SourceLeaseActive, active.Status)
 	require.Equal(t, active, leaseControl(t, c, "/source-leases/acquire", input))
 	require.Equal(t, 2, c.Snapshot().WorkCount)
-	parent(nil)
+	require.NoError(t, parent.Join(nil))
 	require.Equal(t, 1, c.Snapshot().WorkCount)
 	completed := leaseControl(t, c, "/source-leases/release", leaseRelease(input, true))
 	require.Equal(t, SourceLeaseCompleted, completed.Status)
@@ -393,7 +394,7 @@ func TestRemoteContinuationDirtyEvidenceRejectsNewWorkButKeepsReceipts(t *testin
 	require.Equal(t, 1, c.Snapshot().WorkCount)
 	require.Equal(t, completed, leaseControl(t, c, "/source-leases/acquire", input))
 	require.Equal(t, completed, leaseControl(t, c, "/source-leases/release", leaseRelease(input, false)))
-	parent(nil)
+	require.NoError(t, parent.Join(nil))
 	snapshot, err := c.Quiesce(t.Context())
 	require.ErrorIs(t, err, ErrEvidence)
 	require.False(t, snapshot.FixtureSafe)
@@ -430,7 +431,7 @@ func TestRemoteContinuationSharesBoundedLedgerAndCompletedHistory(t *testing.T) 
 	require.NoError(t, err)
 	_, err = c.AcquireSourceLease(current)
 	require.NoError(t, err, "only safe resume clears the shared completed ledger")
-	parent(nil)
+	require.NoError(t, parent.Join(nil))
 	_, err = c.ReleaseSourceLease(leaseRelease(current, true))
 	require.NoError(t, err)
 	require.Zero(t, c.Snapshot().WorkCount)
@@ -441,7 +442,7 @@ func TestRemoteSourceLeaseRejectsKindSwapOnActiveOrCompletedIdentity(t *testing.
 		for _, completed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/completed=%t", kind, completed), func(t *testing.T) {
 				c := New()
-				var parent func(error)
+				var parent *devactivity.Lease
 				if kind == sourceLeaseContinuation {
 					var err error
 					parent, err = c.BeginActivity("lambda_invoke", "kind-conflict-parent")
@@ -471,7 +472,7 @@ func TestRemoteSourceLeaseRejectsKindSwapOnActiveOrCompletedIdentity(t *testing.
 				_, err = c.ReleaseSourceLease(leaseRelease(input, true))
 				require.NoError(t, err)
 				if parent != nil {
-					parent(nil)
+					require.NoError(t, parent.Join(nil))
 				}
 				snapshot, err := c.Quiesce(t.Context())
 				require.ErrorIs(t, err, ErrEvidence)

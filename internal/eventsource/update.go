@@ -74,18 +74,18 @@ func (s *Service) Update(ctx context.Context, id string, input UpdateInput) (Map
 	// transition. Shutdown can cancel executions using the service context.
 	<-item.done
 	s.mu.Lock()
+	if s.closing {
+		item.mapping.State = "Disabled"
+		s.mu.Unlock()
+		// This update owns the unpublished registration until release joins.
+		s.joinRelease(replacement.registration, nil)
+		return Mapping{}, unavailable()
+	}
 	defer s.mu.Unlock()
 	replacement.tags = item.tags // Tag changes during the drain belong to the mapping.
 	replacement.mapping.LastProcessingResult = item.mapping.LastProcessingResult
 	replacement.mapping.LastModified = float64(s.dev.Clock().UnixMilli()) / 1000
 	replacement.mapping.StateTransitionReason = "USER_INITIATED"
-	if s.closing {
-		if replacement.releaseRegistration != nil {
-			replacement.releaseRegistration()
-		}
-		item.mapping.State = "Disabled"
-		return Mapping{}, unavailable()
-	}
 	s.entries[item.mapping.UUID] = replacement
 	s.startEntry(replacement)
 	return cloneMapping(replacement.mapping), ctx.Err()

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/stretchr/testify/require"
 )
 
@@ -22,7 +23,7 @@ type triggerActivityRecorder struct {
 	reject, missingRelease bool
 }
 
-func (observer *triggerActivityRecorder) BeginActivity(kind, id string) (func(error), error) {
+func (observer *triggerActivityRecorder) BeginActivity(kind, id string) (*devactivity.Lease, error) {
 	observer.mu.Lock()
 	defer observer.mu.Unlock()
 	if observer.reject {
@@ -34,12 +35,12 @@ func (observer *triggerActivityRecorder) BeginActivity(kind, id string) (func(er
 	observer.active++
 	observer.begun++
 	observer.kind, observer.id = kind, id
-	return func(err error) {
+	return devactivity.NewLease(func(err error) {
 		observer.mu.Lock()
 		defer observer.mu.Unlock()
 		observer.active--
 		observer.completed = append(observer.completed, err)
-	}, nil
+	}), nil
 }
 func (observer *triggerActivityRecorder) snapshot() (int, int, []error, string, string) {
 	observer.mu.Lock()
@@ -197,12 +198,15 @@ func TestCloseWaitsForExecutionAndRuntimeJoins(t *testing.T) {
 	require.ErrorIs(t, failure, context.Canceled)
 	<-retiring
 	select {
-	case <-runner.done:
+	case <-runner.shutdown.Done():
 		t.Fatal("runtime cleanup was not joined")
 	default:
 	}
 	close(closeGate)
 	require.NoError(t, runner.Close(t.Context()))
+	for range 32 {
+		require.NoError(t, runner.Close(ctx), "a cancelled waiter must see completed cleanup")
+	}
 	requireTriggerActivityReleased(t, observer, nil)
 }
 func TestInvocationRejectsInvalidInputBeforeExecution(t *testing.T) {
@@ -273,4 +277,126 @@ func TestExecutionGoexitLeavesDirtyJoinedOwnership(t *testing.T) {
 	require.Len(t, completed, 1)
 	require.ErrorContains(t, completed[0], "ownership did not complete")
 	require.ErrorContains(t, runner.Close(t.Context()), "ownership did not complete")
+}
+
+func TestInterruptedRuntimeClosePublishesFailure(t *testing.T) {
+	for _, mode := range []string{"panic", "goexit"} {
+		t.Run(mode, func(t *testing.T) {
+			runner, err := New(fixtureConfig(), fixtureExecution{close: func(context.Context) error {
+				if mode == "panic" {
+					panic("private runtime detail")
+				}
+				runtime.Goexit()
+				return nil
+			}})
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			err = runner.Close(ctx)
+			require.Error(t, err)
+			require.NotErrorIs(t, err, context.DeadlineExceeded, "runtime cleanup never published a result")
+			require.NotContains(t, err.Error(), "private runtime detail")
+			cancel()
+			require.ErrorIs(t, runner.Close(ctx), err)
+			require.ErrorIs(t, runner.DevEvidence(), err)
+		})
+	}
+}
+
+type interruptedRelease func()
+
+func (stop interruptedRelease) BeginActivity(string, string) (*devactivity.Lease, error) {
+	return devactivity.NewLease(func(error) { stop() }), nil
+}
+
+func TestInterruptedRuntimeCloseKeepsEarlierEvidence(t *testing.T) {
+	earlier := errors.New("earlier ownership failure")
+	runner, err := New(fixtureConfig(), fixtureExecution{
+		execute: func(context.Context, string, string, []byte) (ExecutionResult, error) {
+			return ExecutionResult{OwnershipErr: earlier}, nil
+		},
+		close: func(context.Context) error { runtime.Goexit(); return nil },
+	})
+	require.NoError(t, err)
+	_, err = runner.Invoke(t.Context(), "owned-pool", DefineAuthChallenge, nil)
+	require.ErrorIs(t, err, earlier)
+	require.ErrorIs(t, runner.DevEvidence(), earlier)
+	err = runner.Close(t.Context())
+	require.ErrorIs(t, err, earlier)
+	require.ErrorIs(t, runner.DevEvidence(), earlier)
+	require.ErrorIs(t, runner.Close(t.Context()), err)
+}
+
+func TestInterruptedReleaseJoinsAndRetainsEvidence(t *testing.T) {
+	for _, operation := range []string{"invoke", "reload"} {
+		for _, mode := range []string{"panic", "goexit"} {
+			t.Run(operation+"/"+mode, func(t *testing.T) {
+				config := fixtureConfig()
+				config.DevActivity = interruptedRelease(func() {
+					if mode == "panic" {
+						panic("private callback detail")
+					}
+					runtime.Goexit()
+				})
+				runner, err := New(config, reloadTestExecution{})
+				require.NoError(t, err)
+				exited := make(chan struct{})
+				var recovered any
+				go func() {
+					defer close(exited)
+					defer func() { recovered = recover() }()
+					if operation == "reload" {
+						_ = runner.DevReloadTrigger(t.Context(), "owned-pool", DefineAuthChallenge)
+					} else {
+						_, _ = runner.Invoke(t.Context(), "owned-pool", DefineAuthChallenge, map[string]any{"response": map[string]any{}})
+					}
+					t.Error("interrupted release returned")
+				}()
+				<-exited
+				if mode == "panic" {
+					require.Equal(t, "private callback detail", recovered)
+				} else {
+					require.Nil(t, recovered)
+				}
+				require.True(t, runner.mu.TryLock(), "release stranded the admission lock")
+				runner.mu.Unlock()
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				err = runner.Close(ctx)
+				require.Error(t, err)
+				require.NotErrorIs(t, err, context.DeadlineExceeded)
+				require.NotContains(t, err.Error(), "private callback detail")
+				require.Error(t, runner.DevEvidence())
+			})
+		}
+	}
+}
+
+func TestDetachedTriggerCallbacksCannotLoseInterruption(t *testing.T) {
+	for _, stage := range []string{"report", "release"} {
+		t.Run(stage, func(t *testing.T) {
+			config := fixtureConfig()
+			if stage == "release" {
+				config.DevActivity = interruptedRelease(func() { panic("private release") })
+			}
+			runner, err := New(config, fixtureExecution{})
+			require.NoError(t, err)
+			// A channel cannot be marshaled and exercises failure reporting
+			// without starting a runtime.
+			event := map[string]any{"invalid": make(chan bool)}
+			err = runner.InvokeAsync("owned-pool", DefineAuthChallenge, event, func(error) {
+				if stage == "report" {
+					panic("private report")
+				}
+			})
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			err = runner.Close(ctx)
+			require.Error(t, err)
+			require.NotErrorIs(t, err, context.DeadlineExceeded)
+			require.NotContains(t, err.Error(), "private")
+			require.ErrorIs(t, runner.DevEvidence(), err)
+		})
+	}
 }

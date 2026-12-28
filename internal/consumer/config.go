@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/lyeith/eventbus/internal/messaging"
 	"gopkg.in/yaml.v3"
 )
 
@@ -99,10 +100,21 @@ func LoadConsumerConfig(path string) (*ConsumerConfig, error) {
 		if cfg.Consumers[i].TimeoutSeconds <= 0 {
 			cfg.Consumers[i].TimeoutSeconds = 60
 		}
-		if cfg.Consumers[i].DeadLetterQueue == "" {
-			cfg.Consumers[i].DeadLetterQueue = c.Queue + "-dlq"
+		base, suffix, valid := messaging.SplitQueueName(c.Queue)
+		if !valid {
+			return nil, fmt.Errorf("consumer %q: invalid source queue name %q", c.Name, c.Queue)
 		}
-		if cfg.Consumers[i].DeadLetterQueue == c.Queue {
+		if c.DeadLetterQueue == "" {
+			// A long valid source may have no provisionable default. In that
+			// case keep retrying unless the recipe selects a shorter DLQ.
+			name := base + "-dlq" + suffix
+			if _, _, ok := messaging.SplitQueueName(name); ok {
+				cfg.Consumers[i].DeadLetterQueue = name
+			}
+		} else if _, targetSuffix, ok := messaging.SplitQueueName(c.DeadLetterQueue); !ok || targetSuffix != suffix {
+			return nil, fmt.Errorf("consumer %q: dead-letter queue %q must be a valid queue of the same type as %q", c.Name, c.DeadLetterQueue, c.Queue)
+		}
+		if c.DeadLetterQueue == c.Queue {
 			return nil, fmt.Errorf("consumer %q: dead-letter queue must differ from source queue", c.Name)
 		}
 		if cfg.Consumers[i].MaxReceiveCount <= 0 {

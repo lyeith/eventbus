@@ -2,9 +2,10 @@ package messaging
 
 import (
 	"fmt"
-	"github.com/lyeith/eventbus/internal/awsprotocol"
 	"net/http"
 	"strings"
+
+	"github.com/lyeith/eventbus/internal/awsprotocol"
 )
 
 // Handler adapts the shared messaging broker to the SNS and SQS AWS protocols.
@@ -20,15 +21,25 @@ func NewHandler(broker *Broker) *Handler {
 // ServeQuery serves SNS and legacy SQS operations from parsed Query parameters.
 func (s *Handler) ServeQuery(w http.ResponseWriter, r *http.Request, action string) {
 	version := r.FormValue("Version")
-	sqs := version == "2012-11-05" || strings.HasPrefix(r.URL.Path, "/queue/") || r.FormValue("QueueUrl") != ""
+	queueURL := r.FormValue("QueueUrl")
+	queuePath := strings.HasPrefix(r.URL.Path, "/queue/")
+	accountPath := strings.HasPrefix(r.URL.Path, "/"+s.broker.accountID+"/")
+	sqs := version == "2012-11-05" || queuePath || queueURL != ""
 	if version == "" && !sqs {
 		switch action {
+		case "AddPermission", "RemovePermission":
+			// Both services own these names. A queue address disambiguates
+			// them; a versionless request at the root still defaults to SNS.
+			sqs = accountPath
 		case "CancelMessageMoveTask", "ChangeMessageVisibility", "ChangeMessageVisibilityBatch", "CreateQueue", "DeleteMessage", "DeleteMessageBatch", "DeleteQueue", "GetQueueAttributes", "GetQueueUrl", "ListDeadLetterSourceQueues", "ListMessageMoveTasks", "ListQueues", "ListQueueTags", "PurgeQueue", "ReceiveMessage", "SendMessage", "SendMessageBatch", "SetQueueAttributes", "StartMessageMoveTask", "TagQueue", "UntagQueue":
 			sqs = true
 		}
 	}
 	if version != "2010-03-31" && sqs {
-		s.serveSQSQuery(w, r, action)
+		if queueURL == "" && (queuePath || accountPath) {
+			queueURL = "http://" + r.Host + r.URL.Path
+		}
+		s.serveSQSQuery(w, r, action, queueURL)
 		return
 	}
 	if !s.serveSNSQuery(w, r, action) {

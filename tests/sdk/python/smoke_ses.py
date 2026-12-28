@@ -294,18 +294,45 @@ def full_suite(v1, v2):
     invoke(v2, "sesv2", "SendEmail", {**envelope, "Content": {"Template": stored}})
     invoke(v2, "sesv2", "SendEmail", {**envelope, "Content": {"Template": {**stored, "TemplateData": "{}"}}})
     bulk2 = {key: item for key, item in envelope.items() if key not in {"Destination", "EmailTags", "ListManagementOptions"}}
+    # An override at the 15-header limit is legal. A new name exceeds it.
+    defaults = inline["Headers"] + [{"Name": f"X-Default-{n}", "Value": "shared"} for n in range(14)]
+    override = {"Name": "x-sdk-template", "Value": "replacement"}
     bulk2.update(
         DefaultEmailTags=[{"Name": "suite", "Value": "sdk-bulk-v2"}],
-        DefaultContent={"Template": inline},
+        DefaultContent={"Template": {**inline, "Headers": defaults}},
         BulkEmailEntries=[
-            {"Destination": DESTINATION, "ReplacementTags": [{"Name": "entry", "Value": "first"}], "ReplacementEmailContent": {"ReplacementTemplate": {"ReplacementTemplateData": '{"name":"First"}'}}, "ReplacementHeaders": [{"Name": "X-SDK-Entry", "Value": "first"}]},
-            {"Destination": {"ToAddresses": ["not-an-email"]}, "ReplacementEmailContent": {"ReplacementTemplate": {"ReplacementTemplateData": '{"name":"Bad"}'}}},
+            {"Destination": DESTINATION},
+            {
+                "Destination": {"ToAddresses": ["number@example.test"]},
+                "ReplacementTags": [{"Name": "entry", "Value": "number"}],
+                "ReplacementEmailContent": {"ReplacementTemplate": {"ReplacementTemplateData": '{"name":9007199254740993}'}},
+                "ReplacementHeaders": [override],
+            },
+            {"Destination": {"ToAddresses": ["not-an-email"]}},
+            {"Destination": {"ToAddresses": ["extra@example.test"]}, "ReplacementHeaders": [{"Name": "X-Extra", "Value": "sixteen"}]},
+            {"Destination": {"ToAddresses": ["header@example.test"]}, "ReplacementHeaders": [override]},
             {"Destination": {"ToAddresses": ["last@example.test"]}},
         ],
     )
-    result, _ = invoke(v2, "sesv2", "SendBulkEmail", bulk2)
-    assert [item["Status"] for item in result["BulkEmailEntryResults"]] == ["SUCCESS", "INVALID_PARAMETER", "SUCCESS"], result
-    assert result["BulkEmailEntryResults"][1].get("Error") and not result["BulkEmailEntryResults"][1].get("MessageId"), result
+    result, record = invoke(v2, "sesv2", "SendBulkEmail", bulk2)
+    statuses = result["BulkEmailEntryResults"]
+    assert [item["Status"] for item in statuses] == [
+        "SUCCESS", "SUCCESS", "INVALID_PARAMETER", "INVALID_PARAMETER", "SUCCESS", "SUCCESS",
+    ], result
+    for failed in (2, 3):
+        assert statuses[failed].get("Error") and "MessageId" not in statuses[failed], result
+    assert [email["entry_index"] for email in record["emails"]] == [0, 1, 4, 5], record
+    for email in record["emails"]:
+        index = email["entry_index"]
+        name = "9007199254740993" if index == 1 else "Inline"
+        expected_headers = defaults[1:] + [override] if index in (1, 4) else defaults
+        assert email["message_id"] == statuses[index]["MessageId"], email
+        assert email["destination"] == bulk2["BulkEmailEntries"][index]["Destination"], email
+        assert email["headers"] == expected_headers, email
+        assert email["rendered"] == {"subject": f"Inline {name}", "text": f"Hi {name}", "html": f"<p>{name}</p>"}, email
+        attachment, = email["attachments"]
+        assert attachment["raw_content_path"] == "DefaultContent.Template.Attachments[0].RawContent", attachment
+        assert attachment["content_bytes"] == len(ATTACHMENT["RawContent"]) and "RawContent" not in attachment, attachment
     invoke(v2, "sesv2", "SendCustomVerificationEmail", verification)
 
     invoke(v1, "ses", "SendEmail", {**simple, "ConfigurationSetName": "absent"}, error="ConfigurationSetDoesNotExist")

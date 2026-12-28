@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lyeith/eventbus/internal/devactivity"
+	"github.com/lyeith/eventbus/internal/lifecycle"
 	"github.com/lyeith/eventbus/internal/localexec"
 )
 
@@ -34,18 +36,17 @@ type warmWorker struct {
 	current                *runtimeInvocation
 	closing                bool
 	handlers               sync.WaitGroup
-	retireOnce             sync.Once
+	retireOnce             lifecycle.Once
 	retired                chan struct{}
-	closeErr               error
 	cleanup                func(*exec.Cmd) error
-	release                func(error)
+	lease                  *devactivity.Lease
 	token                  string
 }
 
 func (worker *warmWorker) start(service *Service, input invocation, invocationContext context.Context) error {
 	service.mu.Lock()
 	var err error
-	worker.release, err = service.beginActivityLocked("lambda_warm_worker", uuid.NewString())
+	worker.lease, err = service.beginActivityLocked("lambda_warm_worker", uuid.NewString())
 	service.mu.Unlock()
 	if err != nil {
 		return err
@@ -238,7 +239,10 @@ func (service *Service) runWarm(ctx context.Context, worker *warmWorker, input i
 }
 
 func (worker *warmWorker) close() error {
-	worker.retireOnce.Do(func() {
+	return worker.retireOnce.Do(func() error {
+		// Waiters rejoin this same result, including interrupted cleanup.
+		defer close(worker.retired)
+		var closeErr error
 		worker.mu.Lock()
 		worker.closing = true
 		worker.mu.Unlock()
@@ -246,11 +250,11 @@ func (worker *warmWorker) close() error {
 			worker.cancel()
 		}
 		if worker.command != nil && worker.processDone != nil {
-			worker.closeErr = worker.cleanup(worker.command)
+			closeErr = worker.cleanup(worker.command)
 			<-worker.processDone
-			worker.closeErr = errors.Join(worker.closeErr, worker.stdoutCopy.Err(), worker.stderrCopy.Err())
+			closeErr = errors.Join(closeErr, worker.stdoutCopy.Err(), worker.stderrCopy.Err())
 			if errors.Is(worker.waitErr, exec.ErrWaitDelay) {
-				worker.closeErr = errors.Join(worker.closeErr, exec.ErrWaitDelay)
+				closeErr = errors.Join(closeErr, exec.ErrWaitDelay)
 			}
 		}
 		if worker.server != nil {
@@ -260,16 +264,13 @@ func (worker *warmWorker) close() error {
 			if err != nil {
 				err = errors.Join(err, worker.server.Close())
 			}
-			worker.closeErr = errors.Join(worker.closeErr, err)
+			closeErr = errors.Join(closeErr, err)
 			<-worker.serveDone
 			worker.handlers.Wait()
 		}
-		if worker.release != nil {
-			worker.release(worker.closeErr)
-		}
-		close(worker.retired)
+		worker.lease.Release(closeErr, &closeErr)
+		return closeErr
 	})
-	return worker.closeErr
 }
 
 // warmLogStream is a streaming delimiter parser with at most one marker's

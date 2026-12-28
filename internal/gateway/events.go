@@ -207,36 +207,6 @@ func integrationRequestEvent(event requestEvent, removeHeaders []string) request
 	return event
 }
 
-// A single configured API mapping selects this gateway. The 1.0 event retains
-// the incoming mapping in path; native 2.0 rawPath and route matching omit it.
-func apiPath(basePath, path string) (string, bool) {
-	if basePath == "" {
-		return path, true
-	}
-	if path == basePath {
-		return "/", true
-	}
-	if !strings.HasPrefix(path, basePath+"/") {
-		return "", false
-	}
-	return strings.TrimPrefix(path, basePath), true
-}
-
-// Mapping names are validated literal components. Removing the same number of
-// wire components preserves every remaining escape spelling and separator;
-// an encoded slash inside one component never increases the removal count.
-func rawAPIPath(basePath, path string) string {
-	if basePath == "" {
-		return path
-	}
-	segments := strings.Split(path, "/")
-	count := strings.Count(basePath, "/") + 1
-	if count >= len(segments) {
-		return "/"
-	}
-	return "/" + strings.Join(segments[count:], "/")
-}
-
 // Native IAM identity is projected only from a successful verifier result.
 // Header/body fields cannot populate this request-owned value.
 func httpV1Identity(event requestEvent) any {

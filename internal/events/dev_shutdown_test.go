@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/lyeith/eventbus/internal/devquiescence"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -89,15 +90,15 @@ func TestDevDiscardPendingAdmissionsPreservesAcceptedRuleTransferAndJoinsCallbac
 	source := newRealSource(owner)
 	clock := newClock()
 	entered := make(chan context.Context, 1)
-	child := make(chan func(error), 1)
+	child := make(chan *devactivity.Lease, 1)
 	releaseCallback := make(chan struct{})
 	observed := make(chan Outcome, 1)
 	s := serviceFor(t, clock, invoker{admit: func(ctx context.Context, _ string, _ []byte) error {
-		complete, err := owner.BeginActivity("lambda_async", "accepted-target")
+		lease, err := owner.BeginActivity("lambda_async", "accepted-target")
 		if err != nil {
 			return err
 		}
-		child <- complete
+		child <- lease
 		entered <- ctx
 		<-releaseCallback
 		// The native owner already accepted the event. A late context
@@ -112,8 +113,8 @@ func TestDevDiscardPendingAdmissionsPreservesAcceptedRuleTransferAndJoinsCallbac
 	clock.advance(time.Minute)
 	require.NoError(t, await(t, source.attempts).err)
 	invocationCtx := await(t, entered)
-	completeChild := await(t, child)
-	t.Cleanup(func() { completeChild(nil) })
+	childLease := await(t, child)
+	t.Cleanup(func() { assert.NoError(t, childLease.Join(nil)) })
 	assert.Equal(t, 2, owner.Snapshot().WorkCount)
 	owner.Shutdown()
 	s.DevDiscardPendingAdmissions()
@@ -138,7 +139,7 @@ func TestDevDiscardPendingAdmissionsPreservesAcceptedRuleTransferAndJoinsCallbac
 	require.NoError(t, await(t, source.completed))
 	require.NoError(t, await(t, closed))
 	assert.Equal(t, 1, owner.Snapshot().WorkCount, "Lambda retains accepted event ownership")
-	completeChild(nil)
+	require.NoError(t, childLease.Join(nil))
 	snapshot, err := owner.Quiesce(t.Context())
 	require.NoError(t, err)
 	assert.Zero(t, snapshot.WorkCount)

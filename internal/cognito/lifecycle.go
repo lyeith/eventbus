@@ -18,6 +18,10 @@ func (s *Handler) userProfile(r *http.Request, user *CognitoUser, attributeField
 	if err != nil {
 		return nil, err
 	}
+	return formatUserProfile(user, attributes, attributeField), nil
+}
+
+func formatUserProfile(user *CognitoUser, attributes map[string]string, attributeField string) map[string]interface{} {
 	body := map[string]interface{}{
 		"Username": user.Username, "Enabled": user.Enabled, "UserStatus": user.Status,
 		"UserCreateDate": float64(user.CreatedAt), "UserLastModifiedDate": float64(user.UpdatedAt),
@@ -27,7 +31,7 @@ func (s *Handler) userProfile(r *http.Request, user *CognitoUser, attributeField
 		body["UserMFASettingList"] = []string{"SOFTWARE_TOKEN_MFA"}
 		body["PreferredMfaSetting"] = "SOFTWARE_TOKEN_MFA"
 	}
-	return body, nil
+	return body
 }
 
 // lookupAdminUser resolves an admin action's pool and Username (sub or

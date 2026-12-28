@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lyeith/eventbus/internal/devactivity"
+	"github.com/lyeith/eventbus/internal/lifecycle"
 )
 
 const (
@@ -70,7 +71,7 @@ type Runner struct {
 	next         uint64
 	active       map[uint64]context.CancelFunc
 	inflight     sync.WaitGroup
-	done         chan struct{}
+	shutdown     *lifecycle.Completion
 	devActivity  devactivity.Activity
 	ownershipErr error
 }
@@ -82,7 +83,7 @@ func New(config *Config, execution Execution) (*Runner, error) {
 	if execution == nil {
 		return nil, errors.New("Cognito trigger execution must be configured")
 	}
-	runner := &Runner{pools: make(map[string]map[string]time.Duration), senderKeys: make(map[string]string), execution: execution, active: make(map[uint64]context.CancelFunc), done: make(chan struct{}), devActivity: config.DevActivity}
+	runner := &Runner{pools: make(map[string]map[string]time.Duration), senderKeys: make(map[string]string), execution: execution, active: make(map[uint64]context.CancelFunc), shutdown: lifecycle.NewCompletion(), devActivity: config.DevActivity}
 	for poolID, pool := range config.Pools {
 		entries := make(map[string]time.Duration)
 		for name, entry := range pool.Entries() {
@@ -169,88 +170,109 @@ func (r *Runner) InvokeAsync(poolID, name string, event map[string]any, failed f
 	if err != nil {
 		return err
 	}
-	go admitted.execute(event, failed)
+	go func() {
+		// The admission records any interruption before it leaves this
+		// goroutine. A detached callback has no waiting caller to recover it.
+		defer func() { _ = recover() }()
+		_, _ = admitted.execute(event, failed)
+	}()
 	return nil
 }
 
-// admission is one accepted invocation: its deadline and its release.
+// One invocation or reload keeps its cancellation and activity lease
+// through execution, failure reporting and final release.
 type admission struct {
 	runner       *Runner
 	poolID, name string
 	id           uint64
 	ctx          context.Context
 	cancel       context.CancelFunc
-	release      func(error)
+	lease        *devactivity.Lease
+	ownershipErr error
 }
 
 func (r *Runner) admit(ctx context.Context, poolID, name string) (*admission, error) {
 	if !r.SupportsTrigger(poolID, name) {
 		return nil, &InvocationError{Kind: NotConfigured, Trigger: name}
 	}
+	a := r.begin(ctx, poolID, name, false)
+	if a == nil {
+		return nil, &InvocationError{Kind: Closed, Trigger: name}
+	}
+	return a, nil
+}
+
+func (r *Runner) begin(ctx context.Context, poolID, name string, reload bool) *admission {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		return nil, &InvocationError{Kind: Closed, Trigger: name}
+		return nil
 	}
 	r.next++
-	id := r.next
-	var release func(error)
+	a := &admission{runner: r, poolID: poolID, name: name, id: r.next}
 	if r.devActivity != nil {
+		kind, prefix := "cognito_trigger", "trigger"
+		if reload {
+			kind, prefix = "cognito_trigger_reload", "trigger-reload"
+		}
 		var err error
-		release, err = r.devActivity.BeginActivity("cognito_trigger", fmt.Sprintf("trigger-%d", id))
-		if err != nil || release == nil {
-			return nil, &InvocationError{Kind: Closed, Trigger: name}
+		a.lease, err = r.devActivity.BeginActivity(kind, fmt.Sprintf("%s-%d", prefix, a.id))
+		if err != nil || a.lease == nil {
+			return nil
 		}
 	}
-	execution, cancel := context.WithTimeout(ctx, r.pools[poolID][name])
-	r.active[id] = cancel
+	if reload {
+		a.ctx, a.cancel = context.WithCancel(ctx)
+	} else {
+		a.ctx, a.cancel = context.WithTimeout(ctx, r.pools[poolID][name])
+	}
+	r.active[a.id] = a.cancel
 	r.inflight.Add(1)
-	return &admission{runner: r, poolID: poolID, name: name, id: id, ctx: execution, cancel: cancel, release: release}, nil
+	return a
 }
 
-func (a *admission) execute(event map[string]any, failed func(error)) (payload []byte, err error) {
-	r, name := a.runner, a.name
+func (a *admission) finish() {
+	r := a.runner
+	defer r.inflight.Done()
 	defer a.cancel()
-	var ownershipErr error
-	executionEntered, executionReturned := false, false
-	defer func() {
-		recovered := recover()
-		if executionEntered && !executionReturned {
-			ownershipErr = errors.Join(ownershipErr, errors.New("Cognito trigger ownership did not complete"))
-		}
-		r.mu.Lock()
-		delete(r.active, a.id)
-		r.ownershipErr = errors.Join(r.ownershipErr, ownershipErr)
-		if a.release != nil {
-			a.release(ownershipErr)
-		}
-		r.inflight.Done()
-		r.mu.Unlock()
-		if recovered != nil {
-			panic(recovered)
-		}
-	}()
-	// Report failures before releasing the invocation and waking Close.
-	if failed != nil {
-		defer func() {
-			if err != nil {
-				failed(err)
-			}
-		}()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.active, a.id)
+	if a.ownershipErr != nil {
+		r.ownershipErr = errors.Join(r.ownershipErr, a.ownershipErr)
 	}
+	a.lease.Release(a.ownershipErr, &r.ownershipErr)
+}
+
+func (a *admission) execute(event map[string]any, failed func(error)) ([]byte, error) {
+	returned := false
+	defer func() {
+		if !returned {
+			a.ownershipErr = errors.Join(a.ownershipErr, errors.New("Cognito trigger ownership did not complete"))
+		}
+		a.finish()
+	}()
+	payload, err := a.invoke(event)
+	if err != nil && failed != nil {
+		failed(err)
+	}
+	returned = true
+	return payload, err
+}
+
+func (a *admission) invoke(event map[string]any) ([]byte, error) {
+	name := a.name
 	input, err := json.Marshal(event)
 	if err != nil || len(input) > MaxEventBytes {
 		return nil, &InvocationError{Kind: InvalidResponse, Trigger: name, Cause: err}
 	}
-	executionEntered = true
-	output, err := r.execution.Execute(a.ctx, a.poolID, name, input)
-	executionReturned = true
-	ownershipErr = output.OwnershipErr
+	output, err := a.runner.execution.Execute(a.ctx, a.poolID, name, input)
+	a.ownershipErr = output.OwnershipErr
 	if a.ctx.Err() != nil {
 		return nil, &InvocationError{Kind: Timeout, Trigger: name, Cause: a.ctx.Err()}
 	}
-	if err != nil || ownershipErr != nil {
-		return nil, &InvocationError{Kind: HandlerFailure, Trigger: name, Cause: errors.Join(err, ownershipErr)}
+	if err != nil || output.OwnershipErr != nil {
+		return nil, &InvocationError{Kind: HandlerFailure, Trigger: name, Cause: errors.Join(err, output.OwnershipErr)}
 	}
 	if output.Failure != "" {
 		kind := output.Failure
@@ -278,24 +300,32 @@ func (r *Runner) Close(ctx context.Context) error {
 	}
 	r.mu.Unlock()
 	if first {
-		go func() {
+		r.shutdown.Start(func() error {
 			r.inflight.Wait()
-			err := r.execution.Close(context.Background())
-			r.mu.Lock()
-			r.ownershipErr = errors.Join(r.ownershipErr, err)
-			r.mu.Unlock()
-			close(r.done)
-		}()
+			return r.execution.Close(context.Background())
+		})
 	}
-	select {
-	case <-r.done:
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		return r.ownershipErr
-	case <-ctx.Done():
-		return ctx.Err()
+	if err := lifecycle.Wait(ctx, r.shutdown.Done()); err != nil {
+		return err
 	}
+	return r.evidence()
 }
+
+// Keep invocation evidence even if runtime cleanup exits without returning.
+// Merge a published result once. A waiter's timeout never enters evidence.
+func (r *Runner) evidence() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	select {
+	case <-r.shutdown.Done():
+		if err := r.shutdown.Wait(context.Background()); err != nil && !errors.Is(r.ownershipErr, err) {
+			r.ownershipErr = errors.Join(r.ownershipErr, err)
+		}
+	default:
+	}
+	return r.ownershipErr
+}
+
 func (r *Runner) DevBeginWarmDrain() error {
 	if r == nil {
 		return nil
@@ -318,9 +348,7 @@ func (r *Runner) DevEvidence() error {
 	if r == nil {
 		return nil
 	}
-	r.mu.Lock()
-	err := r.ownershipErr
-	r.mu.Unlock()
+	err := r.evidence()
 	if runtime, ok := r.execution.(retainedExecution); ok {
 		err = errors.Join(err, runtime.DevEvidence())
 	}

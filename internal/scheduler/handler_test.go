@@ -80,6 +80,29 @@ func TestSchedulerRESTCreateGetDeleteAndNativeErrorEnvelopes(t *testing.T) {
 	requireSchedulerWireError(t, missingDelete, 404, "ResourceNotFoundException")
 }
 
+func TestSchedulerRESTTokenlessRequestsConsumeNoReplayCapacity(t *testing.T) {
+	service := testService(t, testInvoker{}, DevOptions{MaxSchedules: 1})
+	handler := NewHandler(service)
+	input := testCreate("tokenless")
+	input.ClientToken = ""
+	data, err := json.Marshal(input)
+	require.NoError(t, err)
+	const path = "/schedules/tokenless"
+	for range 3 {
+		created := schedulerRequest(t, handler, http.MethodPost, path, string(data))
+		require.Equal(t, http.StatusOK, created.Code, created.Body.String())
+		duplicate := schedulerRequest(t, handler, http.MethodPost, path, string(data))
+		requireSchedulerWireError(t, duplicate, http.StatusConflict, "ConflictException")
+		deleted := schedulerRequest(t, handler, http.MethodDelete, path, "")
+		require.Equal(t, http.StatusOK, deleted.Code)
+	}
+	_, err = service.Create(t.Context(), testCreate("explicit"))
+	require.NoError(t, err)
+	require.NoError(t, service.Delete(t.Context(), "", "explicit", "delete-explicit"))
+	_, err = service.Create(t.Context(), input)
+	require.NoError(t, err, "no replay slot is needed with a full token cache")
+}
+
 func TestSchedulerRESTRejectsUnknownFieldsTrailingDataAndUnsupportedOperations(t *testing.T) {
 	service := testService(t, testInvoker{}, DevOptions{})
 	handler := NewHandler(service)

@@ -1,10 +1,10 @@
 package ses
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
 	"strings"
@@ -112,6 +112,13 @@ func (m *SESManager) sendV2Email(input map[string]any) (sesSendResult, *sesAPIEr
 	if apiErr != nil {
 		return sesSendResult{}, apiErr
 	}
+	var attachmentBytes sesSizeWriter
+	if kind != "Raw" {
+		attachmentBytes, apiErr = sesV2ContentExtras(sesObject(content[kind]), email, "Content."+kind)
+		if apiErr != nil {
+			return sesSendResult{}, apiErr
+		}
+	}
 	if apiErr = m.sesV2Envelope(input, email); apiErr != nil {
 		return sesSendResult{}, apiErr
 	}
@@ -119,7 +126,7 @@ func (m *SESManager) sendV2Email(input map[string]any) (sesSendResult, *sesAPIEr
 		return sesSendResult{}, apiErr
 	}
 	if kind != "Raw" {
-		if apiErr = sesCheckMessageSize("v2", email, sesObject(content[kind]), sesV2MaxMessageBytes); apiErr != nil {
+		if apiErr = sesCheckMessageSize(email, attachmentBytes, sesV2MaxMessageBytes); apiErr != nil {
 			return sesSendResult{}, apiErr
 		}
 	}
@@ -172,6 +179,10 @@ func (m *SESManager) sendV2Bulk(input map[string]any) (sesSendResult, *sesAPIErr
 	// Shape errors are request errors; a missing named resource is reflected in
 	// every entry, using the SES v2 result enum rather than the v1 enum names.
 	defaultEmail, templateErr := m.sesV2Template(defaultTemplate, "DefaultContent.Template")
+	var attachmentBytes sesSizeWriter
+	if templateErr == nil {
+		attachmentBytes, templateErr = sesV2ContentExtras(defaultTemplate, defaultEmail, "DefaultContent.Template")
+	}
 	if templateErr != nil && templateErr.Code != "NotFoundException" {
 		return sesSendResult{}, templateErr
 	}
@@ -196,32 +207,36 @@ func (m *SESManager) sendV2Bulk(input map[string]any) (sesSendResult, *sesAPIErr
 		if apiErr == nil {
 			apiErr = sesV2ValidateHeaders(entry["ReplacementHeaders"], "ReplacementHeaders")
 		}
-		template := make(map[string]any, len(defaultTemplate))
-		for key, value := range defaultTemplate {
-			template[key] = value
-		}
-		// Validate and inspect shared attachment data only once. The request is
-		// retained by the caller and every successful email references it.
-		delete(template, "Attachments")
-		if apiErr == nil {
-			if replacement, exists := entry["ReplacementEmailContent"]; exists && replacement != nil {
-				object := sesObject(replacement)
-				if object == nil || sesObject(object["ReplacementTemplate"]) == nil {
-					apiErr = sesInvalid("v2", "ReplacementEmailContent.ReplacementTemplate must be an object")
-				} else if data, exists := sesObject(object["ReplacementTemplate"])["ReplacementTemplateData"]; exists {
-					template["TemplateData"] = data
-				}
+		var replacementData any
+		var replaceData bool
+		if replacement := entry["ReplacementEmailContent"]; apiErr == nil && replacement != nil {
+			replacementTemplate := sesObject(sesObject(replacement)["ReplacementTemplate"])
+			if replacementTemplate == nil {
+				apiErr = sesInvalid("v2", "ReplacementEmailContent.ReplacementTemplate must be an object")
+			} else {
+				replacementData, replaceData = replacementTemplate["ReplacementTemplateData"]
 			}
-		}
-		if headers, exists := entry["ReplacementHeaders"]; exists && headers != nil {
-			template["Headers"] = sesV2MergeHeaders(defaultTemplate["Headers"], headers)
 		}
 		var email map[string]any
-		if apiErr == nil {
+		if apiErr == nil && replaceData {
+			template := maps.Clone(defaultTemplate)
+			template["TemplateData"] = replacementData
 			email, apiErr = m.sesV2Template(template, "DefaultContent.Template")
-			if email != nil && defaultEmail != nil && defaultEmail["attachments"] != nil {
-				email["attachments"] = defaultEmail["attachments"]
+			if apiErr == nil {
+				for _, key := range []string{"headers", "attachments"} {
+					if defaultEmail[key] != nil {
+						email[key] = defaultEmail[key]
+					}
+				}
 			}
+		} else if apiErr == nil {
+			// Only the envelope and optional headers differ between recipients.
+			email = maps.Clone(defaultEmail)
+		}
+		if headers := entry["ReplacementHeaders"]; apiErr == nil && templateErr == nil && headers != nil {
+			merged := sesV2MergeHeaders(defaultEmail["headers"], headers)
+			apiErr = sesV2ValidateHeaders(merged, "DefaultContent.Template.Headers")
+			email["headers"] = merged
 		}
 		status := "INVALID_PARAMETER"
 		if apiErr == nil && templateErr != nil {
@@ -239,15 +254,7 @@ func (m *SESManager) sendV2Bulk(input map[string]any) (sesSendResult, *sesAPIErr
 			email["reply_to"] = input["ReplyToAddresses"]
 			email["return_path"] = input["FeedbackForwardingEmailAddress"]
 			email["entry_index"] = index
-			// Attachments and template source live in DefaultContent; replacements
-			// are captured once in the corresponding BulkEmailEntries object.
-			email["request_content_path"] = "DefaultContent.Template"
-			sizeContent := make(map[string]any, len(template)+1)
-			for key, value := range template {
-				sizeContent[key] = value
-			}
-			sizeContent["Attachments"] = defaultTemplate["Attachments"]
-			apiErr = sesCheckMessageSize("v2", email, sizeContent, sesV2MaxMessageBytes)
+			apiErr = sesCheckMessageSize(email, attachmentBytes, sesV2MaxMessageBytes)
 			if apiErr != nil {
 				status = "MESSAGE_REJECTED"
 			}
@@ -295,7 +302,7 @@ func (m *SESManager) sendV2CustomVerification(input map[string]any) (sesSendResu
 		"success_redirection_url": template.SuccessRedirectionURL,
 		"failure_redirection_url": template.FailureRedirectionURL,
 	}
-	if apiErr := sesCheckMessageSize("v2", email, nil, sesV2MaxMessageBytes); apiErr != nil {
+	if apiErr := sesCheckMessageSize(email, 0, sesV2MaxMessageBytes); apiErr != nil {
 		return sesSendResult{}, apiErr
 	}
 	return sesSendResult{Output: map[string]any{"MessageId": id}, Emails: []map[string]any{email}}, nil
@@ -503,9 +510,6 @@ func sesV2Simple(message map[string]any, path string) (map[string]any, *sesAPIEr
 			email[field] = content["Data"]
 		}
 	}
-	if apiErr := sesV2ContentExtras(message, email, path); apiErr != nil {
-		return nil, apiErr
-	}
 	return email, nil
 }
 
@@ -555,15 +559,12 @@ func (m *SESManager) sesV2Template(template map[string]any, path string) (map[st
 			data = "{}"
 		}
 	}
-	if utf8.RuneCountInString(data) > 262144 || !json.Valid([]byte(data)) {
-		return nil, sesInvalid("v2", "TemplateData must be valid JSON of at most 262144 characters")
-	}
-	var values map[string]any
-	if err := json.Unmarshal([]byte(data), &values); err != nil || values == nil {
-		return nil, sesInvalid("v2", "TemplateData must be a JSON object")
+	values, invalid := sesTemplateData("v2", "TemplateData", data)
+	if invalid != nil {
+		return nil, invalid
 	}
 	email := map[string]any{"content_type": "template", "template": name, "template_data": data, "request_content_path": path}
-	if rendered, err := sesRenderTemplate(content, data); err != nil {
+	if rendered, err := sesRenderTemplate(content, values); err != nil {
 		email["capture_rendering_error"] = err.Error()
 		// Retain the fixture source as a useful view when the optional capture
 		// renderer does not support an expression accepted by real SES.
@@ -574,74 +575,79 @@ func (m *SESManager) sesV2Template(template map[string]any, path string) (map[st
 			email[key] = rendered[key]
 		}
 	}
-	if apiErr := sesV2ContentExtras(template, email, path); apiErr != nil {
-		return nil, apiErr
-	}
 	return email, nil
 }
 
 // The transport always uses base64 for blob fields. ContentTransferEncoding
 // controls the later MIME encoding and therefore the 40 MiB message limit.
-func sesV2ContentExtras(content, email map[string]any, path string) *sesAPIError {
+func sesV2ContentExtras(content, email map[string]any, path string) (sesSizeWriter, *sesAPIError) {
 	if apiErr := sesV2ValidateHeaders(content["Headers"], path+".Headers"); apiErr != nil {
-		return apiErr
+		return 0, apiErr
 	}
 	if content["Headers"] != nil {
 		email["headers"] = content["Headers"]
 	}
 	if content["Attachments"] == nil {
-		return nil
+		return 0, nil
 	}
 	attachments, ok := content["Attachments"].([]any)
 	if !ok {
-		return sesInvalid("v2", path+".Attachments must be an array")
+		return 0, sesInvalid("v2", path+".Attachments must be an array")
 	}
+	// Every attachment follows the body part. Start in that position so
+	// multipart counts its separators exactly. The body and closing boundary
+	// are charged per recipient by sesCheckMessageSize.
+	var attachmentBytes sesSizeWriter
+	mixed := attachmentBytes.mixed()
+	_, _ = mixed.CreatePart(nil)
+	attachmentBytes = 0
 	metadata := make([]any, 0, len(attachments))
 	for index, value := range attachments {
 		attachment := sesObject(value)
 		if attachment == nil {
-			return sesInvalid("v2", "Attachments must contain objects")
+			return 0, sesInvalid("v2", "Attachments must contain objects")
 		}
 		if apiErr := sesV2StringFields(attachment, "FileName", "RawContent", "ContentDescription", "ContentDisposition", "ContentId", "ContentTransferEncoding", "ContentType"); apiErr != nil {
-			return apiErr
+			return 0, apiErr
 		}
 		filename := sesString(attachment["FileName"])
 		if filename == "" || utf8.RuneCountInString(filename) > 255 || strings.ContainsAny(filename, "\r\n") {
-			return sesInvalid("v2", "Attachment.FileName is required and must be at most 255 characters")
+			return 0, sesInvalid("v2", "Attachment.FileName is required and must be at most 255 characters")
 		}
 		if sesUnsupportedAttachment(filename) {
-			return &sesAPIError{Code: "MessageRejected", Message: "Unsupported attachment file type: " + filename, Status: http.StatusBadRequest}
+			return 0, &sesAPIError{Code: "MessageRejected", Message: "Unsupported attachment file type: " + filename, Status: http.StatusBadRequest}
 		}
 		encoded, present := attachment["RawContent"].(string)
 		if !present {
-			return sesInvalid("v2", "Attachment.RawContent is required")
+			return 0, sesInvalid("v2", "Attachment.RawContent is required")
 		}
-		decodedSize, err := io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding, strings.NewReader(encoded)))
+		decodedSize, err := attachmentBytes.attachmentBody(encoded, sesString(attachment["ContentTransferEncoding"]))
 		if err != nil {
-			return sesInvalid("v2", "Attachment.RawContent must be valid base64")
+			return 0, sesInvalid("v2", "Attachment.RawContent must be valid base64")
 		}
 		for _, field := range []string{"ContentId", "ContentType"} {
 			if value, present := attachment[field]; present && value != nil {
 				text := sesString(value)
 				if text == "" || utf8.RuneCountInString(text) > 78 || strings.ContainsAny(text, "\r\n") {
-					return sesInvalid("v2", "Attachment."+field+" must contain between 1 and 78 characters without newlines")
+					return 0, sesInvalid("v2", "Attachment."+field+" must contain between 1 and 78 characters without newlines")
 				}
 			}
 		}
 		if contentType := sesString(attachment["ContentType"]); contentType != "" {
 			if mediaType, _, err := mime.ParseMediaType(contentType); err != nil || !strings.Contains(mediaType, "/") {
-				return sesInvalid("v2", "Attachment.ContentType must be a valid MIME media type")
+				return 0, sesInvalid("v2", "Attachment.ContentType must be a valid MIME media type")
 			}
 		}
 		if description := sesString(attachment["ContentDescription"]); utf8.RuneCountInString(description) > 1000 || strings.ContainsAny(description, "\r\n") {
-			return sesInvalid("v2", "Attachment.ContentDescription must be at most 1000 characters without newlines")
+			return 0, sesInvalid("v2", "Attachment.ContentDescription must be at most 1000 characters without newlines")
 		}
 		if disposition := sesString(attachment["ContentDisposition"]); disposition != "" && disposition != "ATTACHMENT" && disposition != "INLINE" {
-			return sesInvalid("v2", "Attachment.ContentDisposition must be ATTACHMENT or INLINE")
+			return 0, sesInvalid("v2", "Attachment.ContentDisposition must be ATTACHMENT or INLINE")
 		}
 		if encoding := sesString(attachment["ContentTransferEncoding"]); encoding != "" && encoding != "BASE64" && encoding != "QUOTED_PRINTABLE" && encoding != "SEVEN_BIT" {
-			return sesInvalid("v2", "Attachment.ContentTransferEncoding must be BASE64, QUOTED_PRINTABLE or SEVEN_BIT")
+			return 0, sesInvalid("v2", "Attachment.ContentTransferEncoding must be BASE64, QUOTED_PRINTABLE or SEVEN_BIT")
 		}
+		_, _ = mixed.CreatePart(sesAttachmentHeader(attachment))
 		view := make(map[string]any, len(attachment)+1)
 		for key, value := range attachment {
 			if key != "RawContent" {
@@ -653,5 +659,5 @@ func sesV2ContentExtras(content, email map[string]any, path string) *sesAPIError
 		metadata = append(metadata, view)
 	}
 	email["attachments"] = metadata
-	return nil
+	return attachmentBytes, nil
 }

@@ -46,6 +46,11 @@ metadata without a callback. `ActionAfterCompletion=DELETE` removes a schedule
 after its final target API attempt; accepted Lambda handler work remains owned
 by Lambda and may still be running.
 
+Create snapshots target input and retry policy before checking the function
+registration. After that check, a concurrent successful use of the same
+token takes precedence, even if this caller's target check failed. A new
+schedule must still be within its allowed time when it is stored.
+
 Scheduler retries target **admission**, including local queue pressure, not
 handler business failures. Native retry fields allow 0–185 retries and an event
 age of 60–86,400 seconds (defaults 185 and 86,400). Local backoff starts at one
@@ -53,9 +58,14 @@ second and caps at five minutes. Lambda separately owns execution retries.
 Redacted completion logs contain schedule ARN, attempts, status and error code.
 
 Schedules and idempotency state are memory-only. The local default capacity is
-10,000 schedules and 20,000 combined create/delete tokens; exhaustion fails
-explicitly. Teardown cancels future schedules and joins target callbacks before
-Lambda admission drains. Deadline aborts remain errors on later Close calls.
+10,000 schedules and 20,000 combined create/delete tokens. Requests without
+a token on the wire have no replay guarantee and use no token capacity.
+SDKs may supply tokens automatically. Live schedule capacity applies either way.
+Teardown cancels future schedules and joins target callbacks before Lambda
+admission drains. The first Close owns the budget. Later callers wait for
+the same result, including any deadline failure.
+An interrupted target callback, observation or retained source release
+leaves failed ownership evidence even after automatic schedule deletion.
 There is no restart recovery or exactly-once guarantee across ambiguous retries.
 
 Only `at(...)`, `FlexibleTimeWindow.Mode=OFF`, and local registered Lambda ARNs

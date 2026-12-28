@@ -13,13 +13,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lyeith/eventbus/internal/lifecycle"
 	"github.com/rs/zerolog"
 )
 
@@ -34,13 +34,21 @@ type compiledRoute struct {
 	config      RouteConfig
 	template    pathTemplate
 	integration *compiledIntegration
-	proxy       *httputil.ReverseProxy
 }
+
+type routePlan struct {
+	base       []string
+	health     []string
+	routes     []compiledRoute
+	redactions []pathTemplate
+}
+
 type Gateway struct {
+	routePlan
 	config       Config
 	options      Options
-	routes       []compiledRoute
-	redactions   []pathTemplate
+	proxy        *httputil.ReverseProxy
+	buffers      proxyBuffers
 	authorizers  map[string]*lambdaAuthorizer
 	iam          *iamVerifier
 	frontend     http.Handler
@@ -49,6 +57,7 @@ type Gateway struct {
 	connections  *connectionTracker
 	retained     *retainedGateway
 	closed       atomic.Bool
+	closeOnce    lifecycle.Once
 }
 type integrationRequest struct {
 	target  *url.URL
@@ -60,87 +69,30 @@ func New(cfg Config, options Options) (*Gateway, error) {
 	// Copy caller maps/slices so validation defaults and per-request state cannot
 	// mutate fixtures owned by the application.
 	cfg = cfg.clone()
-	if err := cfg.Validate(); err != nil {
-		return nil, err
-	}
-	credentials, err := compileDevIAMCredentials(cfg.IAMCredentials)
+	plan, err := cfg.compile()
 	if err != nil {
 		return nil, err
 	}
 	var retained *retainedGateway
 	if cfg.RetainedOwnerControlURL != "" {
-		var err error
 		retained, err = newRetainedGateway(cfg, options)
 		if err != nil {
 			return nil, err
 		}
 	}
 	connections := newConnectionTracker()
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = connections.DialContext
+	invokeClient, transport := newGatewayClient(connections.DialContext)
 	transport.ResponseHeaderTimeout = 30 * time.Second
 	transport.MaxIdleConns = 100
 	transport.MaxIdleConnsPerHost = 20
-	result := &Gateway{config: cfg, options: options, transport: transport, connections: connections, authorizers: make(map[string]*lambdaAuthorizer), retained: retained}
-	invokeClient := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	result := &Gateway{routePlan: plan.routePlan, config: cfg, options: options, transport: transport, connections: connections, authorizers: make(map[string]*lambdaAuthorizer), retained: retained}
 	result.invokeClient = invokeClient
-	result.iam = newIAMVerifier(cfg.Region, credentials)
-	for _, redaction := range cfg.LogRedactions {
-		template, _ := parseTemplate(redaction) // Validated before allocating owners.
-		result.redactions = append(result.redactions, template)
-	}
+	result.iam = newIAMVerifier(cfg.Region, plan.credentials)
 	for name, configuration := range cfg.Authorizers {
 		result.authorizers[name] = &lambdaAuthorizer{config: configuration, client: invokeClient, cache: make(map[string]cachedAuthorization), now: time.Now}
 	}
-	for _, configuration := range cfg.Routes {
-		template, _ := parseTemplate(configuration.Path)
-		if configuration.Integration.Type == "AWS_PROXY" {
-			result.routes = append(result.routes, compiledRoute{config: configuration, template: template})
-			continue
-		}
-		integration, err := compileIntegration(configuration.Integration)
-		if err != nil {
-			_ = result.Close()
-			return nil, err
-		}
-		proxy := &httputil.ReverseProxy{
-			Transport: transport,
-			Rewrite: func(request *httputil.ProxyRequest) {
-				mapped := request.In.Context().Value(integrationRequestKey{}).(integrationRequest)
-				upgrade, trailers := request.Out.Header.Get("Upgrade"), request.Out.Header.Get("Te")
-				request.Out.URL = mapped.target
-				request.Out.Host = mapped.target.Host
-				request.Out.Header = mapped.headers
-				if trailers != "" {
-					request.Out.Header.Set("Te", trailers)
-				}
-				if upgrade != "" {
-					request.Out.Header.Set("Connection", "Upgrade")
-					request.Out.Header.Set("Upgrade", upgrade)
-				}
-				request.SetXForwarded()
-			},
-			ErrorLog: log.New(io.Discard, "", 0),
-			ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
-				if !errors.Is(r.Context().Err(), context.Canceled) {
-					writeGatewayError(w, http.StatusBadGateway)
-				}
-			},
-			ModifyResponse: removeBackendRequestID,
-			FlushInterval:  -1,
-		}
-		result.routes = append(result.routes, compiledRoute{config: configuration, template: template, integration: integration, proxy: proxy})
-	}
-	sort.SliceStable(result.routes, func(i, j int) bool {
-		left, right := result.routes[i], result.routes[j]
-		if left.config.RouteKey == "$default" || right.config.RouteKey == "$default" {
-			return left.config.RouteKey != "$default" && right.config.RouteKey == "$default"
-		}
-		if left.template.original == right.template.original {
-			return left.config.Method != "ANY" && right.config.Method == "ANY"
-		}
-		return moreSpecific(left.template, right.template)
-	})
+	result.buffers = make(proxyBuffers, 1)
+	result.proxy = result.newProxy(rewriteIntegration)
 	frontend, err := result.newFrontend()
 	if err != nil {
 		_ = result.Close()
@@ -174,14 +126,18 @@ func (gateway *Gateway) serveRetainedHTTP(w http.ResponseWriter, r *http.Request
 		writeGatewayError(w, http.StatusServiceUnavailable)
 		return
 	}
-	if gateway.retained == nil || gateway.isDevHealthRequest(r) && canonicalRequestPath(r.URL) {
-		gateway.serveHTTP(w, r)
+	listenerPath, valid := parseRequestPath(r.URL)
+	readiness := valid && gateway.isDevHealthRequest(r.Method, listenerPath)
+	if gateway.retained == nil || readiness {
+		gateway.serveHTTP(w, r, listenerPath, readiness)
 		return
 	}
-	gateway.retained.serve(w, r, kind, http.HandlerFunc(gateway.serveHTTP))
+	gateway.retained.serve(w, r, kind, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gateway.serveHTTP(w, r, listenerPath, false)
+	}))
 }
 
-func (gateway *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
+func (gateway *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request, listenerPath requestPath, readiness bool) {
 	if gateway.closed.Load() {
 		writeGatewayError(w, http.StatusServiceUnavailable)
 		return
@@ -206,38 +162,26 @@ func (gateway *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		gateway.options.Logger.Info().Str("request_id", requestID).Str("method", r.Method).Str("route", routeLabel).Dur("duration", time.Since(started)).Msg("Gateway request")
 	}()
-	if !canonicalRequestPath(r.URL) {
+	if listenerPath.raw == "" {
 		writeGatewayError(w, http.StatusBadRequest)
 		return
 	}
-	if gateway.serveDevHealth(w, r) {
+	if readiness {
+		serveDevHealth(w)
 		routeLabel = "{readiness}"
 		return
 	}
-	routingPath, routingParts, mapped := requestRoutePath(gateway.config.BasePath, r.URL)
+	routed, mapped := listenerPath.under(gateway.base)
 	var route *compiledRoute
-	var parameters map[string]string
-	for i := range gateway.routes {
-		if !mapped {
-			break
-		}
-		candidate := &gateway.routes[i]
-		if candidate.config.Method != "ANY" && candidate.config.Method != r.Method {
-			continue
-		}
-		if candidate.config.RouteKey == "$default" {
-			route, parameters = candidate, map[string]string{}
-			break
-		}
-		if values, ok := candidate.template.matchSegments(routingPath, routingParts); ok {
-			route = candidate
-			parameters = values
-			break
-		}
+	if mapped {
+		route = gateway.matchRoute(r.Method, routed.parts)
 	}
 	if route == nil {
 		if gateway.frontend != nil {
 			routeLabel = "{frontend}"
+			// SetURL joins escaped paths. Keep the original wire boundaries
+			// on the detached request, including literal Unicode beside %2F.
+			r.URL.RawPath = listenerPath.raw
 			gateway.frontend.ServeHTTP(w, r)
 			return
 		}
@@ -245,16 +189,22 @@ func (gateway *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	routeLabel = route.config.Path
-	_, redactionParts, _ := requestRoutePath("", r.URL)
 	for _, template := range gateway.redactions {
-		if _, ok := template.matchSegments(r.URL.Path, redactionParts); ok {
+		if template.matches(listenerPath.parts) {
 			routeLabel = template.original
 			break
 		}
 	}
-	event := newRequestEvent(gateway.config, route.config, r, parameters, requestID)
+	parameters := route.template.captures(routed.parts)
+	invokeLambda := route.config.Integration.Type == "AWS_PROXY"
+	verifyIAM := routeAuthorizationType(route.config) == "AWS_IAM" && !gateway.options.NoAuth
+	runAuthorizer := route.config.Authorizer != "" && !gateway.options.NoAuth
+	var event requestEvent
+	if invokeLambda || verifyIAM || runAuthorizer {
+		event = newRequestEvent(gateway.config, route.config, r, routed, parameters, requestID)
+	}
 	response := authorizerResponse{Context: make(map[string]string)}
-	if routeAuthorizationType(route.config) == "AWS_IAM" && !gateway.options.NoAuth {
+	if verifyIAM {
 		authentication, status := gateway.iam.authenticate(originalRequest)
 		if status != 0 {
 			writeGatewayError(w, status)
@@ -268,14 +218,14 @@ func (gateway *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		event.iam, event.verifiedBody = &authentication.identity, authentication.body
-		if route.config.Integration.Type == "HTTP_PROXY" {
+		if !invokeLambda {
 			// The original reader remains owned by the incoming HTTP server. The
 			// proxy consumes these exact already-verified bytes through its clone.
 			r.Body = io.NopCloser(bytes.NewReader(authentication.body))
 			r.ContentLength = int64(len(authentication.body))
 		}
 	}
-	if route.config.Authorizer != "" && !gateway.options.NoAuth {
+	if runAuthorizer {
 		var status int
 		response, status = gateway.authorizers[route.config.Authorizer].authorize(r.Context(), event)
 		if status != 0 {
@@ -283,16 +233,23 @@ func (gateway *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if route.config.Integration.Type == "AWS_PROXY" {
+	if invokeLambda {
 		gateway.serveLambda(w, r, route.config, event, response)
 		return
 	}
-	target, headers, err := route.integration.mapRequest(mappingInput{request: r, parameters: parameters, escapedParameters: requestEscapedParameters(route.template, event.rawPath), authorizer: response, config: gateway.config, requestID: requestID})
+	escaped := parameters
+	if len(route.integration.bindings) != 0 && strings.Contains(routed.raw, "%") {
+		escaped = route.template.captures(routed.escaped)
+	}
+	target, headers, err := route.integration.mapRequest(mappingInput{
+		request: r, parameters: parameters, escapedParameters: escaped,
+		authorizer: response, config: gateway.config, requestID: requestID,
+	})
 	if err != nil {
 		writeGatewayError(w, http.StatusInternalServerError)
 		return
 	}
-	route.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), integrationRequestKey{}, integrationRequest{target: target, headers: headers})))
+	gateway.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), integrationRequestKey{}, integrationRequest{target: target, headers: headers})))
 }
 
 // RetainedShutdownSignal is nil in ordinary mode. The broker's irreversible
@@ -308,24 +265,78 @@ func (gateway *Gateway) Close() error {
 	if gateway == nil {
 		return nil
 	}
-	// Fence ingress before cancelling shared authorizer exchanges. Every
-	// Close joins them, including calls racing with another Close.
-	firstClose := gateway.closed.CompareAndSwap(false, true)
-	for _, authorizer := range gateway.authorizers {
-		authorizer.close()
-	}
-	var transportErr error
-	if firstClose {
+	// Fence ingress first. Every closer joins the same irreversible cleanup
+	// and sees its result. Outstanding retained receipts can still be retried.
+	err := gateway.closeOnce.Do(func() error {
+		gateway.closed.Store(true)
+		for _, authorizer := range gateway.authorizers {
+			authorizer.close()
+		}
+		err := gateway.connections.Close()
 		gateway.transport.CloseIdleConnections()
-		transportErr = gateway.connections.Close()
-	}
+		return err
+	})
 	if gateway.retained == nil {
-		return transportErr
+		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), gateway.retained.controlBudget())
 	defer cancel()
-	return errors.Join(transportErr, gateway.retained.close(ctx))
+	return errors.Join(err, gateway.retained.close(ctx))
 }
+
+// One idle copy buffer per gateway. Overlapping streams never wait on a
+// buffer or share active storage. Match httputil's default copy size.
+type proxyBuffers chan []byte
+
+func (buffers proxyBuffers) Get() []byte {
+	select {
+	case b := <-buffers:
+		return b
+	default:
+		return make([]byte, 32<<10)
+	}
+}
+
+func (buffers proxyBuffers) Put(b []byte) {
+	clear(b)
+	select {
+	case buffers <- b:
+	default:
+	}
+}
+
+func (gateway *Gateway) newProxy(rewrite func(*httputil.ProxyRequest)) *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{
+		Transport:  gateway.transport,
+		BufferPool: gateway.buffers,
+		Rewrite:    rewrite,
+		ErrorLog:   log.New(io.Discard, "", 0),
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
+			if !errors.Is(r.Context().Err(), context.Canceled) {
+				writeGatewayError(w, http.StatusBadGateway)
+			}
+		},
+		ModifyResponse: removeBackendRequestID,
+		FlushInterval:  -1,
+	}
+}
+
+func rewriteIntegration(request *httputil.ProxyRequest) {
+	mapped := request.In.Context().Value(integrationRequestKey{}).(integrationRequest)
+	upgrade, trailers := request.Out.Header.Get("Upgrade"), request.Out.Header.Get("Te")
+	request.Out.URL = mapped.target
+	request.Out.Host = mapped.target.Host
+	request.Out.Header = mapped.headers
+	if trailers != "" {
+		request.Out.Header.Set("Te", trailers)
+	}
+	if upgrade != "" {
+		request.Out.Header.Set("Connection", "Upgrade")
+		request.Out.Header.Set("Upgrade", upgrade)
+	}
+	request.SetXForwarded()
+}
+
 func removeBackendRequestID(response *http.Response) error {
 	response.Header.Del("X-Request-Id")
 	return nil
@@ -361,17 +372,11 @@ func (gateway *Gateway) newFrontend() (http.Handler, error) {
 		if err != nil {
 			return nil, errors.New("invalid frontend proxy URL")
 		}
-		proxy := &httputil.ReverseProxy{Rewrite: func(request *httputil.ProxyRequest) { request.SetURL(target); request.SetXForwarded() }}
-		proxy.Transport = gateway.transport
-		proxy.ErrorLog = log.New(io.Discard, "", 0)
-		proxy.ModifyResponse = removeBackendRequestID
-		proxy.FlushInterval = -1
-		proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, _ error) {
-			if !errors.Is(r.Context().Err(), context.Canceled) {
-				writeGatewayError(w, http.StatusBadGateway)
-			}
-		}
-		return proxy, nil
+		target.RawPath = escapedPath(target)
+		return gateway.newProxy(func(request *httputil.ProxyRequest) {
+			request.SetURL(target)
+			request.SetXForwarded()
+		}), nil
 	}
 	if gateway.options.FrontendDir == "" {
 		return nil, nil
@@ -398,55 +403,100 @@ func (gateway *Gateway) newFrontend() (http.Handler, error) {
 	}), nil
 }
 
+// Each gateway client owns its pool. An embedded host may have replaced
+// the process default with a RoundTripper that cannot be cloned or closed.
+func newGatewayClient(dial func(context.Context, string, string) (net.Conn, error)) (*http.Client, *http.Transport) {
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{
+			Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true,
+			IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
+			ExpectContinueTimeout: time.Second,
+		}
+	}
+	// A host TLS hook takes precedence over DialContext. Keep the cloned
+	// TLS configuration, but connect through the owner for both protocols.
+	transport.Dial, transport.DialContext = nil, dial
+	transport.DialTLS, transport.DialTLSContext = nil, nil
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return client, transport
+}
+
 type connectionTracker struct {
 	mu          sync.Mutex
 	connections map[*trackedConnection]struct{}
 	closed      bool
+	dialing     sync.WaitGroup
 	dialer      net.Dialer
 }
 type trackedConnection struct {
 	net.Conn
-	owner *connectionTracker
-	once  sync.Once
+	owner      *connectionTracker
+	dialCancel context.CancelFunc // under owner.mu until the socket is ready
+	once       lifecycle.Once
 }
 
 func newConnectionTracker() *connectionTracker {
 	return &connectionTracker{connections: make(map[*trackedConnection]struct{}), dialer: net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}}
 }
 func (tracker *connectionTracker) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	connection, err := tracker.dialer.DialContext(ctx, network, address)
-	if err != nil {
-		return nil, err
-	}
-	wrapped := &trackedConnection{Conn: connection, owner: tracker}
+	// net/http can keep a dial alive independently of its original request.
+	// Register before dialing so shutdown also owns that interval.
 	tracker.mu.Lock()
-	defer tracker.mu.Unlock()
 	if tracker.closed {
-		_ = connection.Close()
+		tracker.mu.Unlock()
 		return nil, net.ErrClosed
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	wrapped := &trackedConnection{owner: tracker, dialCancel: cancel}
 	tracker.connections[wrapped] = struct{}{}
+	tracker.dialing.Add(1)
+	tracker.mu.Unlock()
+	defer tracker.dialing.Done()
+	connection, err := tracker.dialer.DialContext(ctx, network, address)
+	cancel()
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	wrapped.dialCancel = nil
+	if err != nil {
+		delete(tracker.connections, wrapped)
+		return nil, err
+	}
+	wrapped.Conn = connection
+	if tracker.closed {
+		// Shutdown already selected this entry and will close the socket.
+		return nil, net.ErrClosed
+	}
 	return wrapped, nil
 }
 func (connection *trackedConnection) Close() error {
-	err := connection.Conn.Close()
-	connection.once.Do(func() {
+	return connection.once.Do(func() error {
+		err := connection.Conn.Close()
 		connection.owner.mu.Lock()
 		delete(connection.owner.connections, connection)
 		connection.owner.mu.Unlock()
+		return err
 	})
-	return err
 }
 func (tracker *connectionTracker) Close() error {
 	tracker.mu.Lock()
 	tracker.closed = true
 	connections := make([]*trackedConnection, 0, len(tracker.connections))
 	for connection := range tracker.connections {
+		if connection.dialCancel != nil {
+			connection.dialCancel()
+		}
 		connections = append(connections, connection)
 	}
 	tracker.mu.Unlock()
+	tracker.dialing.Wait()
 	var failures []error
 	for _, connection := range connections {
+		if connection.Conn == nil { // A canceled or failed dial has no socket.
+			continue
+		}
 		if err := connection.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 			failures = append(failures, err)
 		}

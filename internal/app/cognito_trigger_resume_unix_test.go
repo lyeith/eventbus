@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lyeith/eventbus/internal/cognitotrigger"
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/lyeith/eventbus/internal/devquiescence"
 	"github.com/stretchr/testify/require"
 )
@@ -24,18 +25,18 @@ type heldWarmRetirementActivity struct {
 	holdOnce, openOnce sync.Once
 }
 
-func (activity *heldWarmRetirementActivity) BeginActivity(kind, requestID string) (func(error), error) {
+func (activity *heldWarmRetirementActivity) BeginActivity(kind, requestID string) (*devactivity.Lease, error) {
 	release, err := activity.owner.BeginActivity(kind, requestID)
 	if err != nil || kind != "lambda_warm_worker" {
 		return release, err
 	}
-	return func(err error) {
-		release(err)
+	return devactivity.NewLease(func(err error) {
+		release.Release(err, &err)
 		activity.holdOnce.Do(func() {
 			close(activity.entered)
 			<-activity.release
 		})
-	}, nil
+	}), nil
 }
 
 func (activity *heldWarmRetirementActivity) open() {

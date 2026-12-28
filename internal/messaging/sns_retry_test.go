@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/stretchr/testify/require"
 )
 
@@ -48,10 +49,10 @@ func TestSNSRetryKeepsOriginalPublicationAndHonorsTerminalDLQ(t *testing.T) {
 			}})
 			topic := b.CreateTopic("retry-native-admission")
 			dlq := b.CreateQueue("retry-native-dlq", 0, 0)
-			_, err := b.subscribeSNS(topic.ARN, "lambda", snsTestLambdaARN,
-				map[string]string{"RedrivePolicy": `{"deadLetterTargetArn":"` + dlq.ARN + `"}`}, "")
+			_, err := b.subscribeSNS(topic.arn, "lambda", snsTestLambdaARN,
+				map[string]string{"RedrivePolicy": `{"deadLetterTargetArn":"` + dlq.arn + `"}`}, "")
 			require.NoError(t, err)
-			published, err := b.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Message: "preserve payload", RequestID: "publication"})
+			published, err := b.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Message: "preserve payload", RequestID: "publication"})
 			require.NoError(t, err)
 			drainCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
@@ -87,12 +88,12 @@ type snsRetryCustody struct {
 	active   atomic.Int64
 }
 
-func (f *snsRetryCustody) BeginActivity(kind, _ string) (func(error), error) {
+func (f *snsRetryCustody) BeginActivity(kind, _ string) (*devactivity.Lease, error) {
 	if kind == "sqs_message" && !f.allowSQS.Load() {
 		return nil, errors.New("fixture temporarily refuses SQS custody")
 	}
 	f.active.Add(1)
-	return func(error) { f.active.Add(-1) }, nil
+	return devactivity.NewLease(func(error) { f.active.Add(-1) }), nil
 }
 
 func TestSNSRetryFIFOHoldsNextDeliveryBehindRetryAndKeepsCustody(t *testing.T) {
@@ -108,17 +109,14 @@ func TestSNSRetryFIFOHoldsNextDeliveryBehindRetryAndKeepsCustody(t *testing.T) {
 	})
 	topic := b.CreateTopic("retry-fifo.fifo")
 	queue := b.CreateQueue("retry-fifo.fifo", 0, 0)
-	queue.mu.Lock()
-	queue.Attributes["FifoQueue"] = "true"
-	queue.mu.Unlock()
 	release, err := b.RegisterSQSLambdaCustody(queue)
 	require.NoError(t, err)
 	defer release()
-	_, err = b.Subscribe(topic.ARN, "sqs", queue.ARN, nil)
+	_, err = b.Subscribe(topic.arn, "sqs", queue.arn, nil)
 	require.NoError(t, err)
-	first, err := b.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Message: "first", MessageGroupID: "group", MessageDeduplicationID: "id1"})
+	first, err := b.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Message: "first", MessageGroupID: "group", MessageDeduplicationID: "id1"})
 	require.NoError(t, err)
-	second, err := b.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Message: "second", MessageGroupID: "group", MessageDeduplicationID: "id2"})
+	second, err := b.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Message: "second", MessageGroupID: "group", MessageDeduplicationID: "id2"})
 	require.NoError(t, err)
 	require.False(t, b.SNSDeliveriesIdle())
 	require.EqualValues(t, 2, custody.active.Load(), "retain both accepted SNS deliveries while SQS refuses admission")
@@ -139,6 +137,28 @@ func TestSNSRetryFIFOHoldsNextDeliveryBehindRetryAndKeepsCustody(t *testing.T) {
 	require.Zero(t, custody.active.Load())
 }
 
+// Finish the final task between the locked idle check and the wait.
+type finishOnWait struct {
+	context.Context
+	finish func()
+}
+
+func (c finishOnWait) Done() <-chan struct{} {
+	c.finish()
+	return c.Context.Done()
+}
+
+func TestSNSWaitReturnsAlreadyPublishedDeliveryEvidence(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	failure := errors.New("delivery completion failed")
+	for range 32 {
+		owner := &snsRetryOwner{count: 1, idle: make(chan struct{})}
+		err := owner.wait(finishOnWait{ctx, func() { owner.finish(&snsDeliveryTask{}, failure, false) }})
+		require.ErrorIs(t, err, failure)
+	}
+}
+
 func TestSNSRetryCloseDeadlineJoinsActiveAttempt(t *testing.T) {
 	b := newTestBroker()
 	started := make(chan struct{})
@@ -154,9 +174,9 @@ func TestSNSRetryCloseDeadlineJoinsActiveAttempt(t *testing.T) {
 		return "", ctx.Err()
 	}})
 	topic := b.CreateTopic("retry-join")
-	_, err := b.Subscribe(topic.ARN, "lambda", snsTestLambdaARN, nil)
+	_, err := b.Subscribe(topic.arn, "lambda", snsTestLambdaARN, nil)
 	require.NoError(t, err)
-	_, err = b.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Message: "pending"})
+	_, err = b.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Message: "pending"})
 	require.NoError(t, err)
 	select {
 	case <-started:
@@ -172,7 +192,7 @@ func TestSNSRetryCloseDeadlineJoinsActiveAttempt(t *testing.T) {
 		t.Fatal("close returned before joining active attempt")
 	}
 	require.True(t, b.SNSDeliveriesIdle())
-	_, err = b.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Message: "rejected"})
+	_, err = b.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Message: "rejected"})
 	require.Error(t, err)
 	require.EqualValues(t, 2, attempts.Load())
 }
@@ -189,9 +209,9 @@ func TestSNSRetryCaptureFailureCannotRepeatAcceptedAdmission(t *testing.T) {
 		return "accepted-after-retry", nil
 	}})
 	topic := b.CreateTopic("retry-accepted-once")
-	_, err := b.Subscribe(topic.ARN, "lambda", snsTestLambdaARN, nil)
+	_, err := b.Subscribe(topic.arn, "lambda", snsTestLambdaARN, nil)
 	require.NoError(t, err)
-	result, err := b.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Message: "accepted"})
+	result, err := b.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Message: "accepted"})
 	require.NoError(t, err)
 	require.NotEmpty(t, result.MessageID)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)

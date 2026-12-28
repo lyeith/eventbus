@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -117,34 +118,47 @@ func deliveryDetails(attribute, destination string) codeDeliveryDetails {
 	return codeDeliveryDetails{masked, medium, attribute}
 }
 
-func validateInvitationMediums(desiredMediums []string) error {
-	seen := map[string]bool{}
-	for _, medium := range desiredMediums {
-		if medium != "EMAIL" && medium != "SMS" {
-			return workflowCodeError("InvalidParameterException", "DesiredDeliveryMediums supports only EMAIL or SMS")
+// invitationContacts resolves the wire selection once, including its order.
+// SUPPRESS still validates the request but requires no destination.
+func invitationContacts(mediums []string) ([]string, error) {
+	if len(mediums) == 0 {
+		return []string{"phone_number"}, nil
+	}
+	var contacts []string
+	for _, medium := range mediums {
+		var attribute string
+		switch medium {
+		case "EMAIL":
+			attribute = "email"
+		case "SMS":
+			attribute = "phone_number"
+		default:
+			return nil, workflowCodeError("InvalidParameterException", "DesiredDeliveryMediums supports only EMAIL or SMS")
 		}
-		if seen[medium] {
-			return workflowCodeError("InvalidParameterException", "DesiredDeliveryMediums must not contain duplicates")
+		if slices.Contains(contacts, attribute) {
+			return nil, workflowCodeError("InvalidParameterException", "DesiredDeliveryMediums must not contain duplicates")
 		}
-		seen[medium] = true
+		contacts = append(contacts, attribute)
+	}
+	return contacts, nil
+}
+
+func checkInvitationContacts(contacts []string, attributes map[string]string) error {
+	for _, attribute := range contacts {
+		if attributes[attribute] == "" {
+			return workflowCodeError("InvalidParameterException", "Missing "+attribute+" for invitation delivery")
+		}
 	}
 	return nil
 }
 
-func validateInvitationDelivery(attributes map[string]string, desiredMediums []string) error {
-	if err := validateInvitationMediums(desiredMediums); err != nil {
+func (s *Handler) checkInvitation(poolID string, contacts []string, attributes map[string]string) error {
+	if err := checkInvitationContacts(contacts, attributes); err != nil {
 		return err
 	}
-	if len(desiredMediums) == 0 {
-		desiredMediums = []string{"SMS"}
-	}
-	for _, medium := range desiredMediums {
-		attribute := "email"
-		if medium == "SMS" {
-			attribute = "phone_number"
-		}
-		if attributes[attribute] == "" {
-			return workflowCodeError("InvalidParameterException", "Missing "+attribute+" for invitation delivery")
+	for _, attribute := range contacts {
+		if s.notifications == nil && !s.customSender(poolID, attribute) {
+			return workflowCodeError("CodeDeliveryFailureException", "Invitation notification capture failed")
 		}
 	}
 	return nil
@@ -193,8 +207,8 @@ type EmailSender interface {
 	Send(poolID string, event map[string]any, secret string) error
 }
 
-func (s *Handler) customSender(poolID string) bool {
-	return s.emailSender != nil && s.emailSender.Sends(poolID)
+func (s *Handler) customSender(poolID, attribute string) bool {
+	return attribute == "email" && s.emailSender != nil && s.emailSender.Sends(poolID)
 }
 
 // prepareDelivery is the one owner of every message Cognito sends: codes for
@@ -208,7 +222,7 @@ func (s *Handler) prepareDelivery(ctx context.Context, message managedMessage) (
 		purpose = message.kind.purpose
 	}
 	failure := workflowCodeError("CodeDeliveryFailureException", "Failed to deliver "+purpose+" message")
-	if details.DeliveryMedium == "EMAIL" && s.customSender(message.user.PoolID) {
+	if s.customSender(message.user.PoolID, message.attribute) {
 		event, secret, err := s.customEmail(ctx, message)
 		if err != nil {
 			return details, nil, err
@@ -266,23 +280,16 @@ func (s *Handler) customEmail(ctx context.Context, message managedMessage) (map[
 	return event, message.code, err
 }
 
-func (s *Handler) deliverInvitation(ctx context.Context, user *CognitoUser, temporaryPassword string, desiredMediums []string) error {
-	if len(desiredMediums) == 0 {
-		desiredMediums = []string{"SMS"}
-	}
-	attributes, err := s.cognito.LoadUserAttributes(ctx, user.Sub)
-	if err != nil {
+// Use the stored response snapshot: the pool can normalize addresses, and
+// RESEND uses the existing account's contacts, never the request's.
+func (s *Handler) deliverInvitation(ctx context.Context, user *CognitoUser, password string, contacts []string, stored map[string]string) error {
+	if err := checkInvitationContacts(contacts, stored); err != nil {
 		return err
 	}
-	if err = validateInvitationDelivery(attributes, desiredMediums); err != nil {
-		return err
-	}
-	for _, medium := range desiredMediums {
-		attribute := "email"
-		if medium == "SMS" {
-			attribute = "phone_number"
-		}
-		if _, err = s.deliver(ctx, managedMessage{kind: invitationMessage, user: user, attribute: attribute, destination: attributes[attribute], temporaryPassword: temporaryPassword}); err != nil {
+	for _, attribute := range contacts {
+		_, err := s.deliver(ctx, managedMessage{kind: invitationMessage, user: user,
+			attribute: attribute, destination: stored[attribute], temporaryPassword: password})
+		if err != nil {
 			return err
 		}
 	}

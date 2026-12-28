@@ -28,12 +28,12 @@ func TestPerformanceRound2SNSFiltering(t *testing.T) {
 					broker := NewBroker("us-east-1", "123456789012", 0)
 					topic := broker.CreateTopic("round2-filtering")
 					require.NotNil(t, topic)
-					t.Cleanup(func() { broker.DeleteTopic(topic.ARN) })
+					t.Cleanup(func() { broker.deleteTopic(topic) })
 					queues := make([]*Queue, subscribers)
 					for index := range queues {
 						queue := broker.CreateQueue(fmt.Sprintf("round2-filtering-%d", index), time.Hour, 0)
 						queues[index] = queue
-						t.Cleanup(func() { broker.DeleteQueue(queue.Name) })
+						t.Cleanup(func() { broker.DeleteQueue(queue) })
 						attributes := map[string]string{}
 						switch mode {
 						case "body_all", "body_half":
@@ -47,13 +47,13 @@ func TestPerformanceRound2SNSFiltering(t *testing.T) {
 							attributes["FilterPolicy"] = `{"tags":["live"],"amount":[{"numeric":[">",1]}]}`
 							attributes["FilterPolicyScope"] = "MessageAttributes"
 						}
-						_, err := broker.subscribeSNS(topic.ARN, "sqs", queue.ARN, attributes, "")
+						_, err := broker.subscribeSNS(topic.arn, "sqs", queue.arn, attributes, "")
 						require.NoError(t, err)
 					}
 					encoded, err := json.Marshal(map[string]any{"tenant": "east", "amount": 1.5, "payload": strings.Repeat("x", payloadBytes)})
 					require.NoError(t, err)
 					body := string(encoded)
-					input := SNSPublishInput{TopicARN: topic.ARN, Message: body, Attributes: map[string]MessageAttribute{
+					input := SNSPublishInput{TopicARN: topic.arn, Message: body, Attributes: map[string]MessageAttribute{
 						"tags":   {DataType: "String.Array", StringValue: `["live","east"]`},
 						"amount": {DataType: "Number", StringValue: "1.5"},
 					}}
@@ -87,7 +87,7 @@ func TestPerformanceRound2SNSFiltering(t *testing.T) {
 							var envelope snsEnvelope
 							require.NoError(t, json.Unmarshal([]byte(messages[0].Body), &envelope))
 							require.Equal(t, result.MessageID, envelope.MessageID)
-							require.Equal(t, topic.ARN, envelope.TopicArn)
+							require.Equal(t, topic.arn, envelope.TopicArn)
 							require.Equal(t, body, envelope.Message)
 							require.Equal(t, "1.5", envelope.MessageAttributes["amount"].Value)
 							require.Equal(t, input.Attributes["tags"].StringValue, envelope.MessageAttributes["tags"].Value)
@@ -108,15 +108,15 @@ func TestPerformanceRound2SNSFiltering(t *testing.T) {
 
 // FIFO setup uses native publications without subscribers, so its five-minute
 // dedup history grows independently of queue/capture cost. Expiry only changes
-// native-issued test entry timestamps under publishMu; it never invents IDs.
+// the timestamps of existing entries while holding the topic lock.
 func TestPerformanceRound2SNSFIFODedup(t *testing.T) {
 	for _, depth := range []int{0, 1000, 10000} {
 		t.Run(fmt.Sprint(depth), func(t *testing.T) {
 			broker := NewBroker("us-east-1", "123456789012", 0)
 			topic := broker.CreateTopic("round2-dedup.fifo")
 			require.NotNil(t, topic)
-			t.Cleanup(func() { broker.DeleteTopic(topic.ARN) })
-			input := SNSPublishInput{TopicARN: topic.ARN, Message: "native-dedup", MessageGroupID: "east"}
+			t.Cleanup(func() { broker.deleteTopic(topic) })
+			input := SNSPublishInput{TopicARN: topic.arn, Message: "native-dedup", MessageGroupID: "east"}
 			setup := time.Now()
 			for index := range depth {
 				input.MessageDeduplicationID = fmt.Sprintf("dedup-%d", index)
@@ -142,15 +142,15 @@ func TestPerformanceRound2SNSFIFODedup(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, result, replayed)
 			}
-			topic.publishMu.Lock()
-			historyCount := len(topic.dedup)
+			state := lockTestTopic(t, broker, topic)
+			historyCount := len(state.dedup.entries)
 			expired := time.Now().Add(-time.Second)
-			for key, entry := range topic.dedup {
-				entry.Expires = expired
-				topic.dedup[key] = entry
+			for key, entry := range state.dedup.entries {
+				entry.expires = expired
+				state.dedup.entries[key] = entry
 			}
-			topic.dedupExpiry = time.Time{} // Test mutation invalidates the conservative bound.
-			topic.publishMu.Unlock()
+			state.dedup.earliest = time.Time{} // Test mutation invalidates the conservative bound.
+			state.unlock()
 			require.Equal(t, depth+performanceMessagingSamples, historyCount)
 			input.MessageDeduplicationID = "after-expiry"
 			started := time.Now()
@@ -158,9 +158,9 @@ func TestPerformanceRound2SNSFIFODedup(t *testing.T) {
 			expiryMS := performanceMessagingMS(started)
 			require.NoError(t, err)
 			require.Equal(t, fmt.Sprint(depth+performanceMessagingSamples+1), result.SequenceNumber)
-			topic.publishMu.Lock()
-			remaining := len(topic.dedup)
-			topic.publishMu.Unlock()
+			state = lockTestTopic(t, broker, topic)
+			remaining := len(state.dedup.entries)
+			state.unlock()
 			require.Equal(t, 1, remaining)
 			testperf.Report(t, t.Name(), "unique_publish_ms", unique)
 			testperf.Report(t, t.Name(), "duplicate_publish_ms", duplicate)

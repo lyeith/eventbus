@@ -10,10 +10,8 @@ import (
 const maxWaitTime = 20 * time.Second
 
 const (
-	defaultRegion            = "us-east-1"
-	defaultAccountID         = "000000000000"
-	defaultVisibilityTimeout = 30 * time.Second
-	defaultRetentionPeriod   = 4 * 24 * time.Hour // 4 days
+	defaultRegion    = "us-east-1"
+	defaultAccountID = "000000000000"
 )
 
 type Broker struct {
@@ -25,7 +23,8 @@ type Broker struct {
 	accountID             string
 	origin                string
 	sns                   *snsState
-	sqs                   *sqsBrokerState
+	queueCooldowns        expiryMap[struct{}] // guarded by mu with the registry
+	moves                 sqsMoveState
 	capture               *SNSCapture
 	firehose              FirehoseDelivery
 	lambda                LambdaDelivery
@@ -46,6 +45,7 @@ func NewBroker(region, accountID string, port int) *Broker {
 		topics:    make(map[string]*Topic),
 		queues:    make(map[string]*Queue),
 		arnIndex:  make(map[string]*Queue),
+		moves:     sqsMoveState{tasks: make(map[string]*sqsMoveTask)},
 		region:    region,
 		accountID: accountID,
 		origin:    "http://localhost:" + strconv.Itoa(port),

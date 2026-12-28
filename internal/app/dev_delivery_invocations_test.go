@@ -98,7 +98,7 @@ func TestDevReceiptAdapterDelegatesInspectionAndSettlementToOriginalQueue(t *tes
 		_, err := broker.SendQueueMessage(queue, messaging.QueueMessageInput{Body: "native-body"})
 		require.NoError(t, err)
 	}
-	bound, err := (sqsMappingSource{broker: broker}).ResolveQueue(t.Context(), queue.ARN)
+	bound, err := (sqsMappingSource{broker: broker}).ResolveQueue(t.Context(), queue.ARN())
 	require.NoError(t, err)
 	adapter := bound.(*sqsMappingQueue)
 	batch, err := adapter.Receive(t.Context(), eventsource.BatchReceiveOptions{MaxRecords: 2})

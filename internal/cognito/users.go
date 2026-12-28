@@ -110,15 +110,19 @@ func (s *Handler) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	if pool.Native || !s.allowLegacyFixturePool(pool) {
-		if err := validateInvitationMediums(req.DesiredDeliveryMediums); err != nil {
+	var contacts []string
+	if !s.allowLegacyFixturePool(pool) {
+		contacts, err = invitationContacts(req.DesiredDeliveryMediums)
+		if err != nil {
 			writeWorkflowError(w, err)
 			return
 		}
+		if req.MessageAction == "SUPPRESS" {
+			contacts = nil
+		}
 	}
-	deliver := req.MessageAction != "SUPPRESS" && (pool.Native || !s.allowLegacyFixturePool(pool))
 	var resendUser *CognitoUser
-	if deliver {
+	if len(contacts) != 0 {
 		deliveryAttributes := attributes
 		if req.MessageAction == "RESEND" {
 			resendUser, err = s.cognito.LookupPoolUser(r.Context(), req.UserPoolID, req.Username)
@@ -136,12 +140,8 @@ func (s *Handler) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 		}
-		if err = validateInvitationDelivery(deliveryAttributes, req.DesiredDeliveryMediums); err != nil {
+		if err = s.checkInvitation(pool.ID, contacts, deliveryAttributes); err != nil {
 			writeWorkflowError(w, err)
-			return
-		}
-		if s.notifications == nil && !s.customSender(pool.ID) {
-			writeWorkflowError(w, workflowCodeError("CodeDeliveryFailureException", "Invitation notification capture failed"))
 			return
 		}
 	}
@@ -155,7 +155,7 @@ func (s *Handler) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) 
 	if passwordless {
 		// Cognito generates no password when the pool has a passwordless factor.
 		// What its invitation then says is not documented, so none is invented.
-		if email == "" || deliver {
+		if email == "" || len(contacts) != 0 {
 			writeWorkflowError(w, workflowCodeError("InvalidParameterException", "A user without TemporaryPassword needs an email address and MessageAction=SUPPRESS in a pool that allows EMAIL_OTP"))
 			return
 		}
@@ -205,17 +205,16 @@ func (s *Handler) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) 
 		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
 		return
 	}
-	body, err := s.userProfile(r, user, "Attributes")
+	stored, err := s.cognito.LoadUserAttributes(r.Context(), user.Sub)
 	if err != nil {
 		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
 		return
 	}
-	if deliver {
-		if err = s.deliverInvitation(r.Context(), user, password, req.DesiredDeliveryMediums); err != nil {
-			writeWorkflowError(w, err)
-			return
-		}
+	if err = s.deliverInvitation(r.Context(), user, password, contacts, stored); err != nil {
+		writeWorkflowError(w, err)
+		return
 	}
+	body := formatUserProfile(user, stored, "Attributes")
 	cognitoJSONResponse(w, http.StatusOK, map[string]interface{}{"User": body})
 }
 

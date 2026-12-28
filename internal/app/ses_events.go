@@ -19,8 +19,7 @@ func (publisher sesSNSPublisher) ValidateTopic(arn string) error {
 	if publisher.broker == nil || strings.HasSuffix(arn, ".fifo") {
 		return errors.New("SES events require an existing standard SNS topic")
 	}
-	topic := publisher.broker.GetTopic(arn)
-	if topic == nil || topic.ARN != arn {
+	if publisher.broker.GetTopic(arn) == nil {
 		return errors.New("SES events require an existing standard SNS topic")
 	}
 	return nil

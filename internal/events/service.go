@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
 	"sort"
@@ -17,6 +18,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/lyeith/eventbus/internal/lifecycle"
 )
 
 var namePattern = regexp.MustCompile(`^[.\-_A-Za-z0-9]{1,64}$`)
@@ -35,22 +38,22 @@ type entry struct {
 	changed  chan struct{}
 }
 type Service struct {
-	mu                    sync.Mutex
-	region, account       string
-	entries               map[string]*entry
-	invoker               TargetInvoker
-	dev                   DevOptions
-	ctx                   context.Context
-	cancel                context.CancelFunc
-	deliveryCtx           context.Context
-	deliveryCancel        context.CancelFunc
-	wg                    sync.WaitGroup
-	closing               bool
-	done                  chan struct{}
-	pending               int
-	capacityChanged       chan struct{}
-	closeErr, evidenceErr error
-	tokenKey              []byte
+	mu              sync.Mutex
+	region, account string
+	entries         map[string]*entry
+	invoker         TargetInvoker
+	dev             DevOptions
+	ctx             context.Context
+	cancel          context.CancelFunc
+	deliveryCtx     context.Context
+	deliveryCancel  context.CancelFunc
+	wg              sync.WaitGroup
+	closing         bool
+	closeOnce       lifecycle.Once
+	pending         int
+	capacityChanged chan struct{}
+	evidenceErr     error
+	tokenKey        []byte
 }
 
 func New(options Options, invoker TargetInvoker) (*Service, error) {
@@ -75,7 +78,7 @@ func New(options Options, invoker TargetInvoker) (*Service, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	deliveryCtx, deliveryCancel := context.WithCancel(context.Background())
-	return &Service{region: options.Region, account: options.AccountID, entries: map[string]*entry{}, invoker: invoker, dev: options.Dev, ctx: ctx, cancel: cancel, deliveryCtx: deliveryCtx, deliveryCancel: deliveryCancel, done: make(chan struct{}), capacityChanged: make(chan struct{}), tokenKey: key}, nil
+	return &Service{region: options.Region, account: options.AccountID, entries: map[string]*entry{}, invoker: invoker, dev: options.Dev, ctx: ctx, cancel: cancel, deliveryCtx: deliveryCtx, deliveryCancel: deliveryCancel, capacityChanged: make(chan struct{}), tokenKey: key}, nil
 }
 
 func rateDuration(expression string) (time.Duration, error) {
@@ -144,54 +147,29 @@ func (s *Service) PutRule(ctx context.Context, input PutRuleInput) (string, erro
 		return "", err
 	}
 	rule := Rule{Name: input.Name, Arn: s.ruleARN(input.Name), Description: input.Description, ScheduleExpression: input.ScheduleExpression, State: input.State, EventBusName: "default", CreatedBy: s.account}
-	// Existing-entry mutations take their barrier before registry state. Creation
-	// retries if a competing writer changed which entry owns the rule name.
-	for {
-		s.mu.Lock()
-		if s.closing {
-			s.mu.Unlock()
-			return "", unavailable()
-		}
-		item := s.entries[input.Name]
+	err = s.writeRule(ctx, input.Name, func(item *entry) error {
 		if item == nil {
 			if len(s.entries) >= s.dev.MaxRules {
-				s.mu.Unlock()
-				return "", &APIError{"LimitExceededException", 400, "Local rule capacity is full"}
+				return &APIError{"LimitExceededException", 400, "Local rule capacity is full"}
 			}
 			item = &entry{rule: rule, targets: map[string]Target{}, interval: interval, next: s.dev.Clock.Now().Add(interval), changed: make(chan struct{})}
 			s.entries[input.Name] = item
 			s.wg.Add(1)
 			go s.run(input.Name, item)
-			s.mu.Unlock()
-			return rule.Arn, nil
-		}
-		s.mu.Unlock()
-		item.gate.Lock()
-		s.mu.Lock()
-		if s.entries[input.Name] != item {
-			s.mu.Unlock()
-			item.gate.Unlock()
-			continue
-		}
-		if s.closing {
-			s.mu.Unlock()
-			item.gate.Unlock()
-			return "", unavailable()
-		}
-		if err := ctx.Err(); err != nil {
-			s.mu.Unlock()
-			item.gate.Unlock()
-			return "", err
+			return nil
 		}
 		item.rule = rule
 		item.interval = interval
 		item.next = s.dev.Clock.Now().Add(interval)
 		changed(item)
-		s.mu.Unlock()
-		item.gate.Unlock()
-		return rule.Arn, nil
+		return nil
+	})
+	if err != nil {
+		return "", err
 	}
+	return rule.Arn, nil
 }
+
 func (s *Service) DescribeRule(input RuleInput) (Rule, error) {
 	if err := s.validateRuleInput(input); err != nil {
 		return Rule{}, err
@@ -211,38 +189,42 @@ func (s *Service) mutate(ctx context.Context, input RuleInput, mutation func(*en
 	if err := s.validateRuleInput(input); err != nil {
 		return err
 	}
-	for {
-		s.mu.Lock()
-		if s.closing {
-			s.mu.Unlock()
-			return unavailable()
-		}
-		item := s.entries[input.Name]
+	return s.writeRule(ctx, input.Name, func(item *entry) error {
 		if item == nil {
-			s.mu.Unlock()
 			return absent()
 		}
+		return mutation(item)
+	})
+}
+
+// writeRule calls write under the registry lock with the current rule or nil.
+// Wait for first admissions outside the registry so reads can still proceed.
+// A deletion during the wait requires selecting the name again.
+func (s *Service) writeRule(ctx context.Context, name string, write func(*entry) error) error {
+	s.mu.Lock()
+	item := s.entries[name]
+	for item != nil && !s.closing && ctx.Err() == nil {
 		s.mu.Unlock()
 		item.gate.Lock()
 		s.mu.Lock()
-		if s.entries[input.Name] != item {
-			s.mu.Unlock()
-			item.gate.Unlock()
-			continue
+		current := s.entries[name]
+		if current == item {
+			defer item.gate.Unlock()
+			break
 		}
-		var err error
-		if s.closing {
-			err = unavailable()
-		} else if ctx.Err() != nil {
-			err = ctx.Err()
-		} else {
-			err = mutation(item)
-		}
-		s.mu.Unlock()
 		item.gate.Unlock()
+		item = current
+	}
+	defer s.mu.Unlock()
+	if s.closing {
+		return unavailable()
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
+	return write(item)
 }
+
 func (s *Service) EnableRule(ctx context.Context, input RuleInput) error {
 	return s.mutate(ctx, input, func(item *entry) error {
 		if item.rule.State != "ENABLED" {
@@ -274,14 +256,35 @@ func (s *Service) DeleteRule(ctx context.Context, input RuleInput) error {
 	return err
 }
 
-func cloneTarget(target Target) Target {
-	// Native targets contain only JSON data; serialization provides detached
-	// nested snapshots and preserves all supported optional field presence.
-	data, _ := json.Marshal(target)
-	var copied Target
-	_ = json.Unmarshal(data, &copied)
-	return copied
+// Only supported fields cross the registry boundary. Preserve explicit
+// optional values without applying wire omission rules to typed callers.
+func snapshotTarget(target Target) Target {
+	result := Target{Id: target.Id, Arn: target.Arn}
+	if target.Input != nil {
+		value := *target.Input
+		result.Input = &value
+	}
+	if target.InputPath != nil {
+		path := *target.InputPath
+		result.InputPath = &path
+	}
+	if source := target.InputTransformer; source != nil {
+		result.InputTransformer = &InputTransformer{InputTemplate: source.InputTemplate, InputPathsMap: maps.Clone(source.InputPathsMap)}
+	}
+	if source := target.RetryPolicy; source != nil {
+		result.RetryPolicy = &RetryPolicy{}
+		if source.MaximumRetryAttempts != nil {
+			attempts := *source.MaximumRetryAttempts
+			result.RetryPolicy.MaximumRetryAttempts = &attempts
+		}
+		if source.MaximumEventAgeInSeconds != nil {
+			age := *source.MaximumEventAgeInSeconds
+			result.RetryPolicy.MaximumEventAgeInSeconds = &age
+		}
+	}
+	return result
 }
+
 func validateTargetShape(target Target) error {
 	if !targetPattern.MatchString(target.Id) {
 		return validation("Invalid target Id")
@@ -302,8 +305,11 @@ func validateTargetShape(target Target) error {
 			return validation("MaximumRetryAttempts must be 0..185")
 		}
 	}
+	// Long paths and large templates can compile to much more than their
+	// source size. Keep only the validated recipe between scheduled fires.
 	return validateTargetInput(target)
 }
+
 func (s *Service) PutTargets(ctx context.Context, input PutTargetsInput) (TargetsResult, error) {
 	result := TargetsResult{FailedEntries: []FailedEntry{}}
 	if err := s.validateRuleInput(RuleInput{Name: input.Rule, EventBusName: input.EventBusName}); err != nil {
@@ -312,8 +318,11 @@ func (s *Service) PutTargets(ctx context.Context, input PutTargetsInput) (Target
 	if len(input.Targets) < 1 || len(input.Targets) > 10 {
 		return result, validation("PutTargets requires 1..10 entries")
 	}
+	// An invoker can reuse the caller's entire batch during the first
+	// registration check. Detach every valid shape before calling it.
+	targets := make([]Target, len(input.Targets))
 	seen := map[string]bool{}
-	for _, target := range input.Targets {
+	for i, target := range input.Targets {
 		if seen[target.Id] {
 			return result, validation("Duplicate target Id")
 		}
@@ -321,11 +330,12 @@ func (s *Service) PutTargets(ctx context.Context, input PutTargetsInput) (Target
 		if err := validateTargetShape(target); err != nil {
 			return result, err
 		}
+		targets[i] = snapshotTarget(target)
 	}
 	// Validate registration outside registry and mutation locks. Failures are
 	// per-target; malformed common input is rejected before any mutation.
-	valid := make([]Target, 0, len(input.Targets))
-	for _, target := range input.Targets {
+	valid := targets[:0]
+	for _, target := range targets {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
@@ -344,7 +354,7 @@ func (s *Service) PutTargets(ctx context.Context, input PutTargetsInput) (Target
 		if code != "" {
 			result.FailedEntries = append(result.FailedEntries, FailedEntry{target.Id, code, message})
 		} else {
-			valid = append(valid, cloneTarget(target))
+			valid = append(valid, target)
 		}
 	}
 	err := s.mutate(ctx, RuleInput{Name: input.Rule, EventBusName: input.EventBusName}, func(item *entry) error {
@@ -477,7 +487,7 @@ func (s *Service) ListTargetsByRule(input ListTargetsInput) (ListTargetsOutput, 
 	}
 	sort.Strings(ids)
 	for _, id := range ids[:min(limit, len(ids))] {
-		result.Targets = append(result.Targets, cloneTarget(item.targets[id]))
+		result.Targets = append(result.Targets, snapshotTarget(item.targets[id]))
 	}
 	if len(ids) > limit {
 		result.NextToken = s.encodeCursor(cursor{"targets", input.Rule, ids[limit-1]})

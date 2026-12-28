@@ -143,7 +143,7 @@ func TestCoalescedSameIdentityCacheInsertionRetainsOtherEntries(t *testing.T) {
 	authorizer.now = func() time.Time { return now }
 	request := httptest.NewRequest("GET", "/api/object", nil)
 	request.Header.Set("Authorization", "same-new-identity")
-	event := newRequestEvent(gateway.config, gateway.routes[0].config, request, map[string]string{"proxy": "object"}, "native-request")
+	event := testRequestEvent(gateway.config, gateway.routes[0].config, request, map[string]string{"proxy": "object"}, "native-request")
 	data, err := json.Marshal(allowResponse(event.MethodARN, nil))
 	if err != nil {
 		t.Fatal(err)

@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/lyeith/eventbus/internal/devactivity"
 )
 
 type warmTestActivity struct {
@@ -19,16 +21,16 @@ type warmTestActivity struct {
 	errors []error
 }
 
-func (activity *warmTestActivity) BeginActivity(kind, id string) (func(error), error) {
+func (activity *warmTestActivity) BeginActivity(kind, id string) (*devactivity.Lease, error) {
 	activity.mu.Lock()
 	activity.counts[kind]++
 	activity.mu.Unlock()
-	return func(err error) {
+	return devactivity.NewLease(func(err error) {
 		activity.mu.Lock()
 		activity.counts[kind]--
 		activity.errors = append(activity.errors, err)
 		activity.mu.Unlock()
-	}, nil
+	}), nil
 }
 func (activity *warmTestActivity) count(kind string) int {
 	activity.mu.Lock()

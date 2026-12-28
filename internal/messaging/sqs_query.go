@@ -12,19 +12,13 @@ import (
 	"github.com/lyeith/eventbus/internal/awsprotocol"
 )
 
-func (s *Handler) serveSQSQuery(w http.ResponseWriter, r *http.Request, action string) {
-	if err := r.ParseForm(); err != nil {
-		s.writeSQSError(w, newSQSError("InvalidParameterValue", "Invalid Query request"), false)
-		return
-	}
+func (s *Handler) serveSQSQuery(w http.ResponseWriter, r *http.Request, action, queueURL string) {
 	input, err := parseSQSQuery(r.Form, action)
 	if err != nil {
 		s.writeSQSError(w, err, false)
 		return
 	}
-	if input.QueueURL == "" && (strings.HasPrefix(r.URL.Path, "/queue/") || strings.HasPrefix(r.URL.Path, "/"+s.broker.accountID+"/")) {
-		input.QueueURL = "http://" + r.Host + r.URL.Path
-	}
+	input.QueueURL = queueURL
 	result, apiErr := s.executeSQS(r.Context(), action, input)
 	if apiErr != nil {
 		s.writeSQSError(w, apiErr, false)
@@ -41,7 +35,7 @@ func (s *Handler) serveSQSQuery(w http.ResponseWriter, r *http.Request, action s
 	awsprotocol.XMLResponse(w, http.StatusOK, body.String())
 }
 func parseSQSQuery(form url.Values, action string) (sqsRequest, *sqsError) {
-	input := sqsRequest{QueueURL: form.Get("QueueUrl"), QueueName: form.Get("QueueName"), QueueOwnerAWSAccountID: form.Get("QueueOwnerAWSAccountId"), QueueNamePrefix: form.Get("QueueNamePrefix"), NextToken: form.Get("NextToken"), Label: form.Get("Label"), SourceARN: form.Get("SourceArn"), DestinationARN: form.Get("DestinationArn"), TaskHandle: form.Get("TaskHandle"), MessageBody: form.Get("MessageBody"), ReceiptHandle: form.Get("ReceiptHandle"), MessageGroupID: form.Get("MessageGroupId"), MessageDeduplicationID: form.Get("MessageDeduplicationId"), ReceiveRequestAttemptID: form.Get("ReceiveRequestAttemptId")}
+	input := sqsRequest{QueueName: form.Get("QueueName"), QueueOwnerAWSAccountID: form.Get("QueueOwnerAWSAccountId"), QueueNamePrefix: form.Get("QueueNamePrefix"), NextToken: form.Get("NextToken"), Label: form.Get("Label"), SourceARN: form.Get("SourceArn"), DestinationARN: form.Get("DestinationArn"), TaskHandle: form.Get("TaskHandle"), MessageBody: form.Get("MessageBody"), ReceiptHandle: form.Get("ReceiptHandle"), MessageGroupID: form.Get("MessageGroupId"), MessageDeduplicationID: form.Get("MessageDeduplicationId"), ReceiveRequestAttemptID: form.Get("ReceiveRequestAttemptId")}
 	integers := map[string]**int{"MaxResults": &input.MaxResults, "MaxNumberOfMessagesPerSecond": &input.MaxNumberOfMessagesPerSecond, "DelaySeconds": &input.DelaySeconds, "VisibilityTimeout": &input.VisibilityTimeout, "MaxNumberOfMessages": &input.MaxNumberOfMessages, "WaitTimeSeconds": &input.WaitTimeSeconds}
 	for name, target := range integers {
 		value, err := sqsQueryInteger(form, name)

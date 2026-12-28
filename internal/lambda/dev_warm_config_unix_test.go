@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/lyeith/eventbus/internal/devactivity"
 )
 
 func requireWarmControlError(t *testing.T, err error, code string) {
@@ -88,7 +90,7 @@ func TestDevWarmUpdateCanceledWaitRetainsOwnerAndPublishedLimits(t *testing.T) {
 	entered, proceed := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	defer once.Do(func() { close(proceed) })
-	idle[0].release = func(error) { close(entered); <-proceed }
+	idle[0].lease = devactivity.NewLease(func(error) { close(entered); <-proceed })
 	activity := &warmTestActivity{counts: make(map[string]int)}
 	service := &Service{warm: pool, devActivity: activity}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -415,14 +417,7 @@ func TestDevWarmUpdateCloseJoinsPublishedIdleRetirement(t *testing.T) {
 	pool.mu.Lock()
 	for worker := range pool.workers {
 		if worker.command.Process.Pid == int(first["pid"].(float64)) {
-			original := worker.release
-			worker.release = func(err error) {
-				close(entered)
-				<-proceed
-				if original != nil {
-					original(err)
-				}
-			}
+			worker.lease = devactivity.NewLease(func(error) { close(entered); <-proceed })
 		}
 	}
 	pool.mu.Unlock()

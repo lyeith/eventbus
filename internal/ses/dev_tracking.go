@@ -3,7 +3,6 @@ package ses
 import (
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -95,13 +94,12 @@ func (manager *SESManager) devTrackingHTML(api string, input, email map[string]a
 			source = content.HtmlPart
 		}
 	}
-	values, err := sesTemplateData(sesString(email["template_data"]))
-	if err != nil {
+	values := exactTemplateValues(sesString(email["template_data"]))
+	if values == nil {
 		return "", ""
 	}
 	values["ses:openTracker"] = "{{ses:openTracker}}"
-	data, _ := json.Marshal(values)
-	rendered, err := sesRenderTemplate(SESTemplate{HtmlPart: source}, string(data))
+	rendered, err := sesRenderTemplate(SESTemplate{HtmlPart: source}, values)
 	if err != nil {
 		return "", ""
 	}

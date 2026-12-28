@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,7 +38,7 @@ func awaitState(t *testing.T, c *Coordinator, state State) {
 func TestPreParseEnvelopeSurvivesCallerCancellationAndJoinsTaskRetryLifetime(t *testing.T) {
 	c := New()
 	entered, release := make(chan struct{}), make(chan struct{})
-	var taskDone func(error)
+	var taskDone *devactivity.Lease
 	handler := c.Wrap(Source, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(entered)
 		<-release
@@ -69,16 +70,16 @@ func TestPreParseEnvelopeSurvivesCallerCancellationAndJoinsTaskRetryLifetime(t *
 	}
 	callback, err := c.BeginActivity("lambda.sync", "nested-id")
 	require.NoError(t, err)
-	taskDone(nil)
+	require.NoError(t, taskDone.Join(nil))
 	require.Equal(t, 1, c.Snapshot().WorkCount, "independent nested callback outlives outer task")
-	callback(nil)
+	require.NoError(t, callback.Join(nil))
 	require.NoError(t, <-joined)
 	require.True(t, c.Snapshot().FixtureSafe)
 	_, err = c.Resume(c.Snapshot().Generation)
 	require.NoError(t, err)
 	second, err := c.BeginActivity("lambda.async", "second-suite")
 	require.NoError(t, err)
-	second(nil)
+	require.NoError(t, second.Join(nil))
 }
 
 func TestTimeoutRetainsFenceAndRetryDoesNotCancelBusinessWork(t *testing.T) {
@@ -98,7 +99,7 @@ func TestTimeoutRetainsFenceAndRetryDoesNotCancelBusinessWork(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	source.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/", nil))
 	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
-	done(nil)
+	require.NoError(t, done.Join(nil))
 	snapshot, err = c.Quiesce(t.Context())
 	require.NoError(t, err)
 	require.True(t, snapshot.FixtureSafe)
@@ -146,8 +147,8 @@ func TestShutdownAllowsAcceptedCallbacksAndNeverResumes(t *testing.T) {
 	var called bool
 	c.Wrap(Callback, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called = true; require.Equal(t, Work, RequestMode(r)) }), nil).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil))
 	require.True(t, called)
-	done(nil)
-	callback(nil)
+	require.NoError(t, done.Join(nil))
+	require.NoError(t, callback.Join(nil))
 	joined, err := c.Quiesce(t.Context())
 	require.NoError(t, err)
 	require.False(t, joined.FixtureSafe)
@@ -176,8 +177,8 @@ func TestEvidenceFailureIsStickyRedactedAndChecksRunOutsideLock(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "activity", other.Snapshot().Activities[0].Kind)
 	require.Empty(t, other.Snapshot().Activities[0].RequestID)
-	complete(errors.New("private child cleanup error"))
-	complete(nil)
+	require.NoError(t, complete.Join(errors.New("private child cleanup error")))
+	require.NoError(t, complete.Join(nil))
 	_, err = other.Quiesce(t.Context())
 	require.ErrorIs(t, err, ErrEvidence)
 	require.Zero(t, other.Snapshot().WorkCount)
@@ -199,7 +200,7 @@ func TestEvidenceCheckRechecksConcurrentProvisionalEnvelopeBeforeHolding(t *test
 		t.Fatalf("held with active provisional envelope: %v", err)
 	default:
 	}
-	release(nil)
+	require.NoError(t, release.Join(nil))
 	require.NoError(t, <-joined)
 	require.True(t, c.Snapshot().FixtureSafe)
 }
@@ -223,7 +224,7 @@ func TestConcurrentResumeGenerationAndShutdownRemainExclusive(t *testing.T) {
 
 func TestSnapshotActivityMetadataIsBounded(t *testing.T) {
 	c := New()
-	var completions []func(error)
+	var completions []*devactivity.Lease
 	for range 100 {
 		complete, err := c.BeginActivity("lambda.async", "id")
 		require.NoError(t, err)
@@ -234,7 +235,7 @@ func TestSnapshotActivityMetadataIsBounded(t *testing.T) {
 	require.Equal(t, 100, snapshot.WorkCount)
 	require.Equal(t, 36, snapshot.UnlistedActivities)
 	for _, complete := range completions {
-		complete(nil)
+		require.NoError(t, complete.Join(nil))
 	}
 	require.Zero(t, c.Snapshot().WorkCount)
 }
@@ -245,7 +246,7 @@ func TestEvidenceFailureFencesSourcesButJoinsExistingCallbackChain(t *testing.T)
 	require.NoError(t, err)
 	outer, err := c.BeginActivity("lambda.async", "accepted-chain")
 	require.NoError(t, err)
-	failed(errors.New("private writer error"))
+	require.NoError(t, failed.Join(errors.New("private writer error")))
 	require.Equal(t, Draining, c.Snapshot().State)
 	callback, err := c.BeginActivity("lambda.sync", "nested-after-evidence-failure")
 	require.NoError(t, err, "accepted business chains must still join")
@@ -254,13 +255,13 @@ func TestEvidenceFailureFencesSourcesButJoinsExistingCallbackChain(t *testing.T)
 	require.True(t, called)
 	joined := make(chan error, 1)
 	go func() { _, err := c.Quiesce(t.Context()); joined <- err }()
-	outer(nil)
+	require.NoError(t, outer.Join(nil))
 	select {
 	case err := <-joined:
 		t.Fatalf("failed barrier skipped owned callback: %v", err)
 	default:
 	}
-	callback(nil)
+	require.NoError(t, callback.Join(nil))
 	require.ErrorIs(t, <-joined, ErrEvidence)
 	require.Zero(t, c.Snapshot().WorkCount)
 	require.False(t, c.Snapshot().FixtureSafe)
@@ -295,7 +296,7 @@ func TestOldQuiescerCannotRefenceResumedGeneration(t *testing.T) {
 	require.Equal(t, resumed.Generation, snapshot.Generation)
 	complete, err := c.BeginActivity("lambda.async", "resumed-suite")
 	require.NoError(t, err)
-	complete(nil)
+	require.NoError(t, complete.Join(nil))
 }
 
 func TestConcurrentResumeAndShutdownNeverReopensClosingOwner(t *testing.T) {
@@ -332,7 +333,7 @@ func TestExpiredDeadlineRetainsSourceFenceAndReportsRedactedTimeout(t *testing.T
 	require.Equal(t, Draining, snapshot.State)
 	require.False(t, snapshot.FixtureSafe)
 	require.Equal(t, 1, snapshot.WorkCount)
-	complete(nil)
+	require.NoError(t, complete.Join(nil))
 	snapshot, err = c.Quiesce(t.Context())
 	require.NoError(t, err)
 	require.True(t, snapshot.FixtureSafe)

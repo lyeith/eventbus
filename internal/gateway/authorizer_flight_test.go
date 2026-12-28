@@ -55,7 +55,7 @@ func awaitFlightResult(t *testing.T, results <-chan flightTestResult) flightTest
 func flightEvent(gateway *Gateway, token, suffix string) requestEvent {
 	request := httptest.NewRequest("GET", "/api/"+suffix, nil)
 	request.Header.Set("Authorization", token)
-	return newRequestEvent(gateway.config, gateway.routes[0].config, request, map[string]string{"proxy": suffix}, "request-"+suffix)
+	return testRequestEvent(gateway.config, gateway.routes[0].config, request, map[string]string{"proxy": suffix}, "request-"+suffix)
 }
 
 func flightGateway(t *testing.T, endpoint string, ttl int) *Gateway {

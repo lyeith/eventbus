@@ -5,39 +5,43 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lyeith/eventbus/internal/registration"
 )
 
-// Queue owns all mutable SQS delivery state. The public identifiers never
-// change; delivery snapshots returned to consumers are copies.
+// Queue identifies one registration. Only the owning broker can acquire
+// the messages, settings and leases. Handle copies share that registration.
 type Queue struct {
-	Name, ARN, URL                          string
-	messages                                []*Message
-	inFlight                                map[string]*Message
-	VisibilityTimeout, RetentionPeriod      time.Duration
-	Attributes, Tags                        map[string]string
-	CreatedTimestamp, LastModifiedTimestamp time.Time
-	LastPurgeTimestamp                      time.Time
-	OriginalSourceARN                       string
-	deleted                                 bool
-	receipts                                map[string]sqsReceipt
-	dedup                                   map[string]sqsDedupEntry
-	dedupExpiry                             time.Time
-	attempts                                map[string]sqsReceiveAttempt
-	sequence                                uint64
-	lastFairGroup                           string
-	notify                                  chan struct{}
-	mu                                      sync.Mutex
-	cond                                    *sync.Cond
-	devCustody                              *devQueueCustody
+	name, arn, url string
+	entry          registration.Entry[Broker, queueState]
 }
+
+type queueState struct {
+	*Queue
+	messages                           []*Message
+	inFlight                           map[string]*Message
+	visibilityTimeout, retentionPeriod time.Duration
+	attributes, tags                   map[string]string
+	createdAt, modifiedAt, purgedAt    time.Time
+	receipts                           expiryMap[sqsReceipt]
+	dedup                              expiryMap[sqsDedupEntry]
+	attempts                           expiryMap[[]sqsAttemptDelivery]
+	sequence                           uint64
+	fairQueue                          sqsFairQueue
+	notify                             chan struct{}
+	devCustody                         *devQueueCustody
+}
+
+func (q *Queue) Name() string { return q.name }
+func (q *Queue) ARN() string  { return q.arn }
+func (q *Queue) URL() string  { return q.url }
+
 type Message struct {
 	ID, Body, ReceiptHandle                                               string
 	SentTimestamp, VisibleAt, ReceivedAt, FirstReceivedAt                 time.Time
@@ -47,32 +51,6 @@ type Message struct {
 }
 type sqsDedupEntry struct {
 	ID, Sequence string
-	Expires      time.Time
-}
-type sqsReceiveAttempt struct {
-	Handles []string
-	IDs     []string
-	Expires time.Time
-	Invalid bool
-}
-type sqsBrokerState struct {
-	mu            sync.Mutex
-	DeletedQueues map[string]time.Time
-	MoveTasks     map[string]*sqsMoveTask
-}
-
-func (b *Broker) sqsStateLocked() *sqsBrokerState {
-	if b.sqs == nil {
-		b.sqs = &sqsBrokerState{DeletedQueues: make(map[string]time.Time), MoveTasks: make(map[string]*sqsMoveTask)}
-	}
-	return b.sqs
-}
-
-func (b *Broker) sqsState() *sqsBrokerState {
-	b.mu.Lock()
-	state := b.sqsStateLocked()
-	b.mu.Unlock()
-	return state
 }
 
 // QueueMessageInput is the SNS/consumer-independent enqueue contract.
@@ -84,26 +62,72 @@ type QueueMessageInput struct {
 }
 type QueueSendResult struct{ MessageID, MD5OfMessageBody, MD5OfMessageAttributes, MD5OfMessageSystemAttributes, SequenceNumber string }
 
-func defaultQueueAttributes() map[string]string {
-	return map[string]string{"VisibilityTimeout": "30", "MessageRetentionPeriod": "345600", "DelaySeconds": "0", "MaximumMessageSize": "1048576", "ReceiveMessageWaitTimeSeconds": "0", "SqsManagedSseEnabled": "true"}
+func defaultQueueAttributes(name string) map[string]string {
+	attrs := map[string]string{
+		"VisibilityTimeout": "30", "MessageRetentionPeriod": "345600",
+		"DelaySeconds": "0", "MaximumMessageSize": "1048576",
+		"ReceiveMessageWaitTimeSeconds": "0", "SqsManagedSseEnabled": "true",
+	}
+	if strings.HasSuffix(name, fifoSuffix) {
+		attrs["FifoQueue"] = "true"
+		attrs["ContentBasedDeduplication"] = "false"
+		attrs["DeduplicationScope"] = "queue"
+		attrs["FifoThroughputLimit"] = "perQueue"
+	}
+	return attrs
 }
-func newQueue(b *Broker, name string, attrs, tags map[string]string) *Queue {
+
+// Publish both indexes together. The typed fixture API may choose
+// sub-second durations that the wire attributes cannot represent.
+func (b *Broker) registerQueueLocked(name string, attrs, tags map[string]string, visibility, retention time.Duration) *Queue {
 	now := time.Now()
-	q := &Queue{Name: name, ARN: fmt.Sprintf("arn:aws:sqs:%s:%s:%s", b.region, b.accountID, name), URL: b.origin + "/queue/" + name, messages: make([]*Message, 0), inFlight: make(map[string]*Message), Attributes: attrs, Tags: tags, CreatedTimestamp: now, LastModifiedTimestamp: now, receipts: make(map[string]sqsReceipt), dedup: make(map[string]sqsDedupEntry), attempts: make(map[string]sqsReceiveAttempt), notify: make(chan struct{})}
-	q.cond = sync.NewCond(&q.mu)
-	q.devCustody = newDevQueueCustodyLocked(b)
-	applyQueueDurationsLocked(q)
+	q := &Queue{name: name, arn: fmt.Sprintf("arn:aws:sqs:%s:%s:%s", b.region, b.accountID, name), url: b.origin + "/queue/" + name}
+	state := &queueState{
+		Queue: q, attributes: attrs, tags: tags, createdAt: now, modifiedAt: now,
+		messages: make([]*Message, 0), inFlight: make(map[string]*Message),
+		devCustody: newDevQueueCustodyLocked(b),
+	}
+	applyQueueDurationsLocked(state)
+	if visibility != 0 {
+		state.visibilityTimeout = visibility
+	}
+	if retention != 0 {
+		state.retentionPeriod = retention
+	}
+	q.entry = registration.New(b, state)
+	b.queues[name] = q
+	b.arnIndex[q.arn] = q
 	return q
 }
-func applyQueueDurationsLocked(q *Queue) {
-	visibility, _ := strconv.Atoi(q.Attributes["VisibilityTimeout"])
-	retention, _ := strconv.Atoi(q.Attributes["MessageRetentionPeriod"])
-	q.VisibilityTimeout = time.Duration(visibility) * time.Second
-	q.RetentionPeriod = time.Duration(retention) * time.Second
+
+func applyQueueDurationsLocked(q *queueState) {
+	visibility, _ := strconv.Atoi(q.attributes["VisibilityTimeout"])
+	retention, _ := strconv.Atoi(q.attributes["MessageRetentionPeriod"])
+	q.visibilityTimeout = time.Duration(visibility) * time.Second
+	q.retentionPeriod = time.Duration(retention) * time.Second
 }
-func notifyQueueLocked(q *Queue)            { close(q.notify); q.notify = make(chan struct{}); q.cond.Broadcast() }
-func (q *Queue) nextSequenceLocked() string { q.sequence++; return strconv.FormatUint(q.sequence, 10) }
-func (q *Queue) fifoLocked() bool           { return q.Attributes["FifoQueue"] == "true" }
+
+// Long polls and retained mappings subscribe under the same lock as their
+// state check. A queue with no subscribers needs no channel per mutation.
+func (q *queueState) wakeLocked() <-chan struct{} {
+	if q.notify == nil {
+		q.notify = make(chan struct{})
+	}
+	return q.notify
+}
+
+func notifyQueueLocked(q *queueState) {
+	if q.notify != nil {
+		close(q.notify)
+		q.notify = nil
+	}
+}
+
+func (q *queueState) nextSequenceLocked() string {
+	q.sequence++
+	return strconv.FormatUint(q.sequence, 10)
+}
+func (q *Queue) fifo() bool { return strings.HasSuffix(q.name, fifoSuffix) }
 func cloneMessageAttributes(attributes map[string]MessageAttribute) map[string]MessageAttribute {
 	if attributes == nil {
 		return nil
@@ -130,24 +154,16 @@ func (b *Broker) CreateQueue(name string, visibility, retention time.Duration) *
 	if existing := b.queues[name]; existing != nil {
 		return existing
 	}
-	attrs := defaultQueueAttributes()
+	attrs := defaultQueueAttributes(name)
 	if visibility != 0 {
 		attrs["VisibilityTimeout"] = strconv.Itoa(int(visibility.Seconds()))
 	}
 	if retention != 0 {
 		attrs["MessageRetentionPeriod"] = strconv.Itoa(int(retention.Seconds()))
 	}
-	q := newQueue(b, name, attrs, make(map[string]string))
-	if visibility != 0 {
-		q.VisibilityTimeout = visibility
-	}
-	if retention != 0 {
-		q.RetentionPeriod = retention
-	}
-	b.queues[name] = q
-	b.arnIndex[q.ARN] = q
-	return q
+	return b.registerQueueLocked(name, attrs, make(map[string]string), visibility, retention)
 }
+
 func (b *Broker) GetQueue(name string) *Queue {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -160,7 +176,7 @@ func (b *Broker) ListQueues() []*Queue {
 	for _, q := range b.queues {
 		queues = append(queues, q)
 	}
-	sort.Slice(queues, func(i, j int) bool { return queues[i].Name < queues[j].Name })
+	sort.Slice(queues, func(i, j int) bool { return queues[i].name < queues[j].name })
 	return queues
 }
 func (b *Broker) GetQueueByARN(arn string) *Queue {
@@ -168,58 +184,57 @@ func (b *Broker) GetQueueByARN(arn string) *Queue {
 	defer b.mu.RUnlock()
 	return b.arnIndex[arn]
 }
-func (b *Broker) DeleteQueue(name string) bool {
-	b.mu.Lock()
-	q := b.queues[name]
+
+// Wait for the selected queue without blocking unrelated registry lookups.
+// Its name becomes reusable only when this registration is retired.
+func (b *Broker) DeleteQueue(handle *Queue) bool {
+	q := b.lockQueue(handle)
 	if q == nil {
-		b.mu.Unlock()
 		return false
 	}
-	delete(b.arnIndex, q.ARN)
-	delete(b.queues, name)
-	b.sqsStateLocked().DeletedQueues[name] = time.Now()
-	b.mu.Unlock()
-	q.mu.Lock()
-	q.deleted = true
+	defer q.unlock()
+	q.entry.Retire(&b.mu, func() {
+		delete(b.arnIndex, q.arn)
+		delete(b.queues, q.name)
+		now := time.Now()
+		b.queueCooldowns.prune(now)
+		b.queueCooldowns.put(q.name, struct{}{}, now.Add(time.Minute))
+	})
 	releaseAllDevSQSCustodyLocked(q)
-	q.messages = nil
-	q.inFlight = make(map[string]*Message)
 	notifyQueueLocked(q)
-	q.mu.Unlock()
 	return true
 }
-func (b *Broker) enqueueMessage(q *Queue, body string) {
-	_, _ = b.SendQueueMessage(q, QueueMessageInput{Body: body})
+
+func (b *Broker) lockQueue(q *Queue) *queueState {
+	if q == nil {
+		return nil
+	}
+	return q.entry.Lock(b)
 }
 
-func (b *Broker) SendQueueMessage(q *Queue, input QueueMessageInput) (QueueSendResult, error) {
+func (q *queueState) unlock() { q.entry.Unlock() }
+
+func (b *Broker) SendQueueMessage(handle *Queue, input QueueMessageInput) (QueueSendResult, error) {
+	if handle == nil {
+		return QueueSendResult{}, newSQSError("QueueDoesNotExist", "Queue does not exist")
+	}
+	if err := prepareMessageInput(&input); err != nil {
+		return QueueSendResult{}, err
+	}
+	q := b.lockQueue(handle)
 	if q == nil {
 		return QueueSendResult{}, newSQSError("QueueDoesNotExist", "Queue does not exist")
 	}
-	if err := validateMessageInput(input); err != nil {
-		return QueueSendResult{}, err
-	}
-	input.Attributes = cloneMessageAttributes(input.Attributes)
-	for name, attribute := range input.Attributes {
-		if strings.SplitN(attribute.DataType, ".", 2)[0] == "Number" {
-			attribute.StringValue, _ = normalizeSQSNumber(attribute.StringValue)
-			input.Attributes[name] = attribute
-		}
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.deleted {
-		return QueueSendResult{}, newSQSError("QueueDoesNotExist", "Queue does not exist")
-	}
-	maximum, _ := strconv.Atoi(q.Attributes["MaximumMessageSize"])
+	defer q.unlock()
+	maximum, _ := strconv.Atoi(q.attributes["MaximumMessageSize"])
 	if messageSize(input.Body, input.Attributes) > maximum {
 		return QueueSendResult{}, newSQSError("InvalidParameterValue", "Message exceeds MaximumMessageSize")
 	}
-	delay, _ := strconv.Atoi(q.Attributes["DelaySeconds"])
+	delay, _ := strconv.Atoi(q.attributes["DelaySeconds"])
 	if input.DelaySeconds != nil {
 		delay = *input.DelaySeconds
 	}
-	if q.fifoLocked() {
+	if q.fifo() {
 		if input.DelaySeconds != nil {
 			return QueueSendResult{}, newSQSError("InvalidParameterValue", "DelaySeconds is not supported per message on FIFO queues")
 		}
@@ -227,7 +242,7 @@ func (b *Broker) SendQueueMessage(q *Queue, input QueueMessageInput) (QueueSendR
 			return QueueSendResult{}, newSQSError("MissingParameter", "MessageGroupId is required for FIFO queues")
 		}
 		if input.MessageDeduplicationID == "" {
-			if q.Attributes["ContentBasedDeduplication"] != "true" {
+			if q.attributes["ContentBasedDeduplication"] != "true" {
 				return QueueSendResult{}, newSQSError("InvalidParameterValue", "MessageDeduplicationId is required when content-based deduplication is disabled")
 			}
 			sum := sha256.Sum256([]byte(input.Body))
@@ -239,8 +254,8 @@ func (b *Broker) SendQueueMessage(q *Queue, input QueueMessageInput) (QueueSendR
 	result := QueueSendResult{MD5OfMessageBody: md5Body(input.Body), MD5OfMessageAttributes: md5Attributes(input.Attributes), MD5OfMessageSystemAttributes: md5Attributes(input.SystemAttributes)}
 	now := time.Now()
 	dedupKey := sqsDedupKeyLocked(q, input.MessageGroupID, input.MessageDeduplicationID)
-	if q.fifoLocked() {
-		if existing, ok := q.dedup[dedupKey]; ok && now.Before(existing.Expires) {
+	if q.fifo() {
+		if existing, ok := q.dedup.get(dedupKey, now); ok {
 			result.MessageID = existing.ID
 			result.SequenceNumber = existing.Sequence
 			return result, nil
@@ -250,7 +265,7 @@ func (b *Broker) SendQueueMessage(q *Queue, input QueueMessageInput) (QueueSendR
 	if err := admitDevSQSMessageLocked(q, result.MessageID); err != nil {
 		return QueueSendResult{}, err
 	}
-	if q.fifoLocked() {
+	if q.fifo() {
 		result.SequenceNumber = q.nextSequenceLocked()
 		rememberSQSDedupLocked(q, dedupKey, result.MessageID, result.SequenceNumber, now)
 	}
@@ -258,40 +273,69 @@ func (b *Broker) SendQueueMessage(q *Queue, input QueueMessageInput) (QueueSendR
 	if sender == "" {
 		sender = b.accountID
 	}
-	message := &Message{ID: result.MessageID, Body: input.Body, SentTimestamp: now, VisibleAt: now.Add(time.Duration(delay) * time.Second), Attributes: cloneMessageAttributes(input.Attributes), SystemAttributes: cloneMessageAttributes(input.SystemAttributes), GroupID: input.MessageGroupID, DeduplicationID: input.MessageDeduplicationID, SequenceNumber: result.SequenceNumber, SenderID: sender}
+	message := &Message{ID: result.MessageID, Body: input.Body, SentTimestamp: now, VisibleAt: now.Add(time.Duration(delay) * time.Second), Attributes: input.Attributes, SystemAttributes: cloneMessageAttributes(input.SystemAttributes), GroupID: input.MessageGroupID, DeduplicationID: input.MessageDeduplicationID, SequenceNumber: result.SequenceNumber, SenderID: sender}
 	q.messages = append(q.messages, message)
 	notifyQueueLocked(q)
 	return result, nil
 }
 
-func sqsDedupKeyLocked(q *Queue, group, id string) string {
-	if q.Attributes["DeduplicationScope"] == "messageGroup" {
+func sqsDedupKeyLocked(q *queueState, group, id string) string {
+	if q.attributes["DeduplicationScope"] == "messageGroup" {
 		return group + "\x00" + id
 	}
 	return id
 }
 
-func pruneSQSDedupLocked(q *Queue, now time.Time) {
-	pruneDedupEntries(q.dedup, &q.dedupExpiry, now, func(entry sqsDedupEntry) time.Time { return entry.Expires })
+func rememberSQSDedupLocked(q *queueState, key, id, sequence string, now time.Time) {
+	q.dedup.prune(now)
+	q.dedup.put(key, sqsDedupEntry{ID: id, Sequence: sequence}, now.Add(5*time.Minute))
 }
 
-func rememberSQSDedupLocked(q *Queue, key, id, sequence string, now time.Time) {
-	pruneSQSDedupLocked(q, now)
-	if q.dedup == nil {
-		q.dedup = make(map[string]sqsDedupEntry)
+// endSQSLeaseLocked removes one current lease and records its occupied time.
+func endSQSLeaseLocked(q *queueState, receipt string, message *Message, end time.Time) {
+	if !q.fifo() {
+		q.fairQueue.finish(message, end)
 	}
-	expiry := now.Add(5 * time.Minute)
-	q.dedup[key] = sqsDedupEntry{ID: id, Sequence: sequence, Expires: expiry}
-	lowerDedupExpiry(&q.dedupExpiry, expiry)
+	delete(q.inFlight, receipt)
 }
 
-// pruneQueueLocked owns retention and visibility transitions; a receive never
-// depends on the background maintenance ticker for a message to become visible.
-func pruneQueueLocked(q *Queue, now time.Time) int {
+func (q *queueState) retainedLocked(message *Message, now time.Time) bool {
+	return q.retentionPeriod <= 0 || now.Before(message.SentTimestamp.Add(q.retentionPeriod))
+}
+
+// Maintenance can release the source for registry lookup and ordered
+// transfer. Only return state reacquired from the same registration.
+func (b *Broker) lockMaintainedQueue(handle *Queue, cutoff time.Time) (*queueState, int) {
+	return b.maintainQueue(b.lockQueue(handle), cutoff)
+}
+
+func (b *Broker) maintainQueue(q *queueState, cutoff time.Time) (*queueState, int) {
+	if q == nil {
+		return nil, 0
+	}
+	if raw := q.attributes["RedrivePolicy"]; raw != "" && len(q.inFlight) > 0 {
+		handle := q.Queue
+		q.unlock()
+		b.redriveExpiredSQS(handle, raw, cutoff)
+		q = b.lockQueue(handle)
+		if q == nil {
+			return nil, 0
+		}
+	}
+	now := time.Now()
+	if cutoff.After(now) {
+		now = cutoff
+	}
+	return q, q.pruneLocked(cutoff, now)
+}
+
+// Visibility returns and redrive share one cutoff. Retention keeps advancing
+// while waiting for either the initial lock or a transfer to finish.
+func (q *queueState) pruneLocked(cutoff, now time.Time) int {
 	changed := false
 	waiting := q.messages[:0]
 	for _, message := range q.messages {
-		if q.RetentionPeriod <= 0 || now.Before(message.SentTimestamp.Add(q.RetentionPeriod)) {
+		if q.retainedLocked(message, now) {
 			waiting = append(waiting, message)
 		} else {
 			releaseDevSQSMessageLocked(q, message.ID)
@@ -301,47 +345,47 @@ func pruneQueueLocked(q *Queue, now time.Time) int {
 	clear(q.messages[len(waiting):])
 	q.messages = waiting
 	count := 0
+	fifo := q.fifo()
 	for handle, message := range q.inFlight {
-		if q.RetentionPeriod > 0 && !now.Before(message.SentTimestamp.Add(q.RetentionPeriod)) {
-			delete(q.inFlight, handle)
+		if !q.retainedLocked(message, now) {
+			endSQSLeaseLocked(q, handle, message, message.SentTimestamp.Add(q.retentionPeriod))
 			releaseDevSQSMessageLocked(q, message.ID)
 			changed = true
 			continue
 		}
-		if !now.Before(message.VisibleAt) {
-			delete(q.inFlight, handle)
+		if !cutoff.Before(message.VisibleAt) {
+			endSQSLeaseLocked(q, handle, message, cutoff)
 			message.ReceiptHandle = ""
 			q.messages = append(q.messages, message)
 			count++
 		}
 	}
+	if !fifo {
+		q.fairQueue.expire(now)
+	}
 	// New sends and transfers append destination-owned increasing sequences;
 	// pruning/receiving only removes entries. Visibility returns are the only
 	// insertion which can place an older FIFO sequence behind a waiting tail.
-	if count > 0 && q.fifoLocked() {
+	if count > 0 && fifo {
 		sort.SliceStable(q.messages, func(i, j int) bool {
 			left, _ := strconv.ParseUint(q.messages[i].SequenceNumber, 10, 64)
 			right, _ := strconv.ParseUint(q.messages[j].SequenceNumber, 10, 64)
 			return left < right
 		})
 	}
-	pruneSQSReceiptsLocked(q, now)
-	for attempt, entry := range q.attempts {
-		if !now.Before(entry.Expires) {
-			delete(q.attempts, attempt)
-		}
-	}
+	q.receipts.prune(now)
+	q.attempts.prune(now)
 	if count > 0 || changed {
 		notifyQueueLocked(q)
 	}
 	return count
 }
-func (b *Broker) RequeueExpired(q *Queue) int {
-	now := time.Now()
-	b.redriveExpiredSQS(q, now)
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return pruneQueueLocked(q, now)
+func (b *Broker) RequeueExpired(handle *Queue) int {
+	q, count := b.lockMaintainedQueue(handle, time.Now())
+	if q != nil {
+		q.unlock()
+	}
+	return count
 }
 
 type sqsReceiveOptions struct {
@@ -367,8 +411,8 @@ type sqsReceiveResult struct {
 // admission observes a prospective native receive snapshot before its receipt,
 // count or visibility is committed. Lambda batch byte admission uses this same
 // FIFO/fairness owner; ordinary SQS receives pass nil and keep their wire flow.
-func collectVisibleForReceiveLocked(q *Queue, max int, visibility time.Duration, now time.Time, admission func(*Message) sqsReceiveDisposition, snapshots bool) sqsReceiveResult {
-	fifo := q.fifoLocked()
+func collectVisibleForReceiveLocked(q *queueState, limit int, visibility time.Duration, now time.Time, admission func(*Message) sqsReceiveDisposition, snapshots bool) sqsReceiveResult {
+	fifo := q.fifo()
 	blocked := make(map[string]bool)
 	if fifo {
 		for _, message := range q.inFlight {
@@ -376,27 +420,25 @@ func collectVisibleForReceiveLocked(q *Queue, max int, visibility time.Duration,
 		}
 	}
 	var groupCount map[string]int
-	if fifo && max > maxSQSReceiveCount {
+	if fifo && limit > maxSQSReceiveCount {
 		groupCount = make(map[string]int)
 	}
-	var result sqsReceiveResult
-	// Queue.mu exclusively owns this slice. In-place stable compaction only
-	// writes behind the current read index; returned delivery values are copies.
-	candidates := q.messages
-	remaining := candidates[:0]
-	// Standard MessageGroupId provides tenant fairness without FIFO locking.
-	if !fifo && q.lastFairGroup != "" {
-		sort.SliceStable(candidates, func(i, j int) bool {
-			return candidates[i].GroupID != q.lastFairGroup && candidates[j].GroupID == q.lastFairGroup
-		})
+	var order []int
+	if !fifo {
+		order = standardReceiveOrderLocked(q, now)
 	}
-	for index, message := range candidates {
-		if result.count >= max || result.discarded >= maxFilteredSQSPerReceive {
-			remaining = append(remaining, candidates[index:]...)
+	var result sqsReceiveResult
+	changed := 0
+	for position := range q.messages {
+		if result.count >= limit || result.discarded >= maxFilteredSQSPerReceive {
 			break
 		}
+		index := position
+		if order != nil {
+			index = order[position]
+		}
+		message := q.messages[index]
 		if now.Before(message.VisibleAt) || fifo && (blocked[message.GroupID] || groupCount[message.GroupID] >= maxSQSReceiveCount) {
-			remaining = append(remaining, message)
 			if fifo && now.Before(message.VisibleAt) {
 				blocked[message.GroupID] = true
 			}
@@ -410,30 +452,29 @@ func collectVisibleForReceiveLocked(q *Queue, max int, visibility time.Duration,
 			prepared.FirstReceivedAt = now
 		}
 		prepared.ReceiveCount++
+		disposition := sqsReceiveLease
 		if admission != nil {
-			switch admission(&prepared) {
-			case sqsReceiveSkip:
-				remaining = append(remaining, message)
-				if fifo {
-					// A candidate left in the queue still owns its group's head.
-					blocked[message.GroupID] = true
-				}
-				continue
-			case sqsReceiveDiscard:
-				// A source filter consumed this waiting record. It grants no new
-				// receipt, and old expired handles never become settlement proof.
-				invalidateReceiveAttemptsForMessageLocked(q, message.ID)
-				releaseDevSQSMessageLocked(q, message.ID)
-				q.lastFairGroup = message.GroupID
-				result.discarded++
-				continue
-			}
+			disposition = admission(&prepared)
 		}
-		invalidateReceiveAttemptsForMessageLocked(q, message.ID)
+		if disposition == sqsReceiveSkip {
+			if fifo {
+				// A deferred record still owns its group's head.
+				blocked[message.GroupID] = true
+			}
+			continue
+		}
+
+		q.messages[index] = nil
+		changed = max(changed, index+1)
+		if disposition == sqsReceiveDiscard {
+			// Filtering removes the record without issuing or settling a receipt.
+			releaseDevSQSMessageLocked(q, message.ID)
+			result.discarded++
+			continue
+		}
 		*message = prepared
 		q.inFlight[message.ReceiptHandle] = message
 		issueSQSReceiptLocked(q, message)
-		q.lastFairGroup = message.GroupID
 		result.count++
 		if groupCount != nil {
 			groupCount[message.GroupID]++
@@ -442,10 +483,12 @@ func collectVisibleForReceiveLocked(q *Queue, max int, visibility time.Duration,
 			result.messages = append(result.messages, cloneMessage(message))
 		}
 	}
-	// The reused backing array must not retain selected/settled messages beyond
-	// the waiting slice. In-flight ownership lives in q.inFlight independently.
-	clear(candidates[len(remaining):])
-	q.messages = remaining
+	// Compact only the visited prefix in queue order. The untouched tail
+	// moves once and the vacated slots release their payload references.
+	if changed != 0 {
+		kept := slices.DeleteFunc(q.messages[:changed], func(m *Message) bool { return m == nil })
+		q.messages = slices.Delete(q.messages, len(kept), changed)
+	}
 	if result.discarded != 0 {
 		notifyQueueLocked(q)
 	}
@@ -469,86 +512,44 @@ func (b *Broker) receiveSQS(ctx context.Context, q *Queue, max int, wait time.Du
 	return result.messages, failure
 }
 
-func (b *Broker) receiveSQSWithOwnership(ctx context.Context, q *Queue, max int, wait time.Duration, visibility *time.Duration, attempt string, admission func(*Message) sqsReceiveDisposition, options sqsReceiveOptions) (sqsReceiveResult, *sqsError) {
+func (b *Broker) receiveSQSWithOwnership(ctx context.Context, handle *Queue, max int, wait time.Duration, visibility *time.Duration, attempt string, admission func(*Message) sqsReceiveDisposition, options sqsReceiveOptions) (sqsReceiveResult, *sqsError) {
 	deadline := time.Now().Add(wait)
 	for {
 		if admission != nil && ctx.Err() != nil {
 			return sqsReceiveResult{}, nil
 		}
-		now := time.Now()
-		if options.ownedOnly {
-			q.mu.Lock()
-			empty := !hasDevSQSCustodyLocked(q)
-			deleted := q.deleted
-			q.mu.Unlock()
-			if deleted {
-				return sqsReceiveResult{}, newSQSError("QueueDoesNotExist", "Queue does not exist")
-			}
-			if empty {
-				return sqsReceiveResult{custodyEmpty: true}, nil
-			}
-		} else {
-			b.advanceSQSMessageMoveTasks(now)
+		if !options.ownedOnly {
+			b.advanceSQSMessageMoveTasks(time.Now())
 		}
-		b.redriveExpiredSQS(q, now)
-		q.mu.Lock()
-		if q.deleted {
-			q.mu.Unlock()
+		q := b.lockQueue(handle)
+		if q == nil {
 			return sqsReceiveResult{}, newSQSError("QueueDoesNotExist", "Queue does not exist")
 		}
-		pruneQueueLocked(q, now)
 		if options.ownedOnly && !hasDevSQSCustodyLocked(q) {
-			q.mu.Unlock()
+			q.unlock()
 			return sqsReceiveResult{custodyEmpty: true}, nil
 		}
-		timeout := q.VisibilityTimeout
+		cutoff := time.Now()
+		q, _ = b.maintainQueue(q, cutoff)
+		if q == nil {
+			return sqsReceiveResult{}, newSQSError("QueueDoesNotExist", "Queue does not exist")
+		}
+		if options.ownedOnly && !hasDevSQSCustodyLocked(q) {
+			q.unlock()
+			return sqsReceiveResult{custodyEmpty: true}, nil
+		}
+		// Maintenance can block on unrelated work. Grant visibility from
+		// selection, while the poll deadline still runs from the first call.
+		now := time.Now()
+		timeout := q.visibilityTimeout
 		if visibility != nil {
 			timeout = *visibility
 		}
 		if attempt != "" {
-			if cached, ok := q.attempts[attempt]; ok {
-				if cached.Invalid {
-					q.mu.Unlock()
-					return sqsReceiveResult{}, newSQSError("InvalidParameterValue", "ReceiveRequestAttemptId has been modified")
-				}
-				selected := make([]*Message, 0, len(cached.Handles))
-				for i, handle := range cached.Handles {
-					message := q.inFlight[handle]
-					if message == nil && i < len(cached.IDs) {
-						for _, waiting := range q.messages {
-							if waiting.ID == cached.IDs[i] && waiting.ReceiptHandle == "" {
-								message = waiting
-								break
-							}
-						}
-					}
-					if message == nil {
-						q.mu.Unlock()
-						return sqsReceiveResult{}, newSQSError("InvalidParameterValue", "ReceiveRequestAttemptId has been modified")
-					}
-					selected = append(selected, message)
-				}
-				restored := make(map[*Message]bool, len(selected))
-				result := make([]*Message, 0, len(selected))
-				for i, message := range selected {
-					handle := cached.Handles[i]
-					message.ReceiptHandle = handle
-					message.VisibleAt = now.Add(timeout)
-					q.inFlight[handle] = message
-					restored[message] = true
-					result = append(result, cloneMessage(message))
-				}
-				remaining := q.messages[:0]
-				for _, message := range q.messages {
-					if !restored[message] {
-						remaining = append(remaining, message)
-					}
-				}
-				clear(q.messages[len(remaining):])
-				q.messages = remaining
-
-				q.mu.Unlock()
-				return sqsReceiveResult{messages: result, count: len(selected)}, nil
+			if deliveries, ok := q.attempts.get(attempt, now); ok {
+				result, err := replaySQSAttemptLocked(q, deliveries, now, timeout)
+				q.unlock()
+				return result, err
 			}
 		}
 		candidateSeen := false
@@ -569,55 +570,46 @@ func (b *Broker) receiveSQSWithOwnership(ctx context.Context, q *Queue, max int,
 		result := collectVisibleForReceiveLocked(q, max, timeout, now, choose, options.nativeSnapshots || attempt != "")
 		if result.count > 0 {
 			if attempt != "" {
-				handles := make([]string, len(result.messages))
-				ids := make([]string, len(result.messages))
-				for i, message := range result.messages {
-					handles[i] = message.ReceiptHandle
-					ids[i] = message.ID
-				}
-				q.attempts[attempt] = sqsReceiveAttempt{Handles: handles, IDs: ids, Expires: now.Add(5 * time.Minute)}
+				rememberSQSAttemptLocked(q, attempt, result.messages, now)
 			}
-			q.mu.Unlock()
+			q.unlock()
 			return result, nil
 		}
 		// A consumer byte budget that rejects every eligible candidate is a
 		// completed bounded receive, not an empty queue to repeatedly long poll.
 		if options.ownedOnly && !hasDevSQSCustodyLocked(q) {
-			q.mu.Unlock()
+			q.unlock()
 			return sqsReceiveResult{custodyEmpty: true}, nil
 		}
-		if candidateSeen || wait <= 0 || !now.Before(deadline) {
-			q.mu.Unlock()
+		if candidateSeen || wait <= 0 || !time.Now().Before(deadline) {
+			q.unlock()
 			return sqsReceiveResult{}, nil
 		}
 		if result.discarded >= maxFilteredSQSPerReceive {
-			q.mu.Unlock()
+			q.unlock()
 			continue // Bound filter work per lock acquisition.
 		}
-		wake := q.notify
-		until := deadline.Sub(now)
-		retentionWake := func(message *Message) {
-			if options.ownedOnly && q.RetentionPeriod > 0 {
-				remaining := message.SentTimestamp.Add(q.RetentionPeriod).Sub(now)
-				if remaining > 0 && remaining < until {
-					until = remaining
+		wake := q.wakeLocked()
+		next := deadline
+		considerWake := func(message *Message) {
+			if options.ownedOnly && q.retentionPeriod > 0 {
+				expires := message.SentTimestamp.Add(q.retentionPeriod)
+				if expires.Before(next) {
+					next = expires
 				}
+			}
+			if message.VisibleAt.After(cutoff) && message.VisibleAt.Before(next) {
+				next = message.VisibleAt
 			}
 		}
 		for _, message := range q.messages {
-			retentionWake(message)
-			if message.VisibleAt.After(now) && message.VisibleAt.Sub(now) < until {
-				until = message.VisibleAt.Sub(now)
-			}
+			considerWake(message)
 		}
 		for _, message := range q.inFlight {
-			retentionWake(message)
-			if message.VisibleAt.After(now) && message.VisibleAt.Sub(now) < until {
-				until = message.VisibleAt.Sub(now)
-			}
+			considerWake(message)
 		}
-		q.mu.Unlock()
-		timer := time.NewTimer(until)
+		q.unlock()
+		timer := time.NewTimer(time.Until(next))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -628,47 +620,14 @@ func (b *Broker) receiveSQSWithOwnership(ctx context.Context, q *Queue, max int,
 		}
 	}
 }
-func (b *Broker) ExtendMessageVisibility(q *Queue, receipt string, timeout time.Duration) bool {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	message := q.inFlight[receipt]
-	if message == nil {
-		return false
-	}
-	message.VisibleAt = time.Now().Add(timeout)
-	invalidateReceiveAttemptsLocked(q, receipt)
-	notifyQueueLocked(q)
-	return true
-}
-func invalidateReceiveAttemptsForMessageLocked(q *Queue, id string) {
-	for attempt, entry := range q.attempts {
-		for _, cachedID := range entry.IDs {
-			if cachedID == id {
-				entry.Invalid = true
-				q.attempts[attempt] = entry
-				break
-			}
-		}
-	}
-}
-func invalidateReceiveAttemptsLocked(q *Queue, receipt string) {
-	for attempt, entry := range q.attempts {
-		for _, handle := range entry.Handles {
-			if handle == receipt {
-				entry.Invalid = true
-				q.attempts[attempt] = entry
-				break
-			}
-		}
-	}
-}
 
-func (b *Broker) QueueDepth(q *Queue) (waiting, inFlight int) {
+func (b *Broker) QueueDepth(handle *Queue) (waiting, inFlight int) {
+	q, _ := b.lockMaintainedQueue(handle, time.Now())
+	if q == nil {
+		return 0, 0
+	}
+	defer q.unlock()
 	now := time.Now()
-	b.redriveExpiredSQS(q, now)
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	pruneQueueLocked(q, now)
 	for _, message := range q.messages {
 		if !now.Before(message.VisibleAt) {
 			waiting++
@@ -676,50 +635,94 @@ func (b *Broker) QueueDepth(q *Queue) (waiting, inFlight int) {
 	}
 	return waiting, len(q.inFlight)
 }
-func (b *Broker) PurgeQueue(q *Queue) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
+func (b *Broker) PurgeQueue(handle *Queue) {
+	q := b.lockQueue(handle)
+	if q == nil {
+		return
+	}
+	defer q.unlock()
+	purgeSQSQueueLocked(q, time.Now())
+}
+
+func purgeSQSQueueLocked(q *queueState, now time.Time) {
 	releaseAllDevSQSCustodyLocked(q)
+	q.fairQueue = sqsFairQueue{}
 	q.messages = nil
 	q.inFlight = make(map[string]*Message)
-	q.attempts = make(map[string]sqsReceiveAttempt)
-	q.LastPurgeTimestamp = time.Now()
+	q.attempts = expiryMap[[]sqsAttemptDelivery]{}
+	q.purgedAt = now
 	notifyQueueLocked(q)
 }
-func (b *Broker) MoveMessage(source, destination *Queue, receipt string) bool {
-	return b.moveSQSMessage(source, destination, receipt, nil, 0)
+
+type queueTransfer struct {
+	source, destination *queueState
 }
-func (b *Broker) moveSQSMessage(source, destination *Queue, receipt string, deadline *time.Time, maxCount int) bool {
-	if source == nil || destination == nil || source == destination {
-		return false
+
+func (p queueTransfer) unlock() {
+	p.destination.unlock()
+	p.source.unlock()
+}
+
+// All transfers take both locks in name order. Reject equal names first:
+// a retired handle and its replacement have different addresses but no order.
+func (b *Broker) lockQueueTransfer(source, destination *Queue) (queueTransfer, string) {
+	const missingSource = "Source queue does not exist."
+	const missingDestination = "Destination queue does not exist."
+	if source == nil {
+		return queueTransfer{}, missingSource
+	}
+	if destination == nil {
+		return queueTransfer{}, missingDestination
+	}
+	if source.name == destination.name || source.fifo() != destination.fifo() {
+		return queueTransfer{}, "Destination queue must be a different queue of the same type."
 	}
 	first, second := source, destination
-	if first.Name > second.Name {
+	firstError, secondError := missingSource, missingDestination
+	if first.name > second.name {
 		first, second = second, first
+		firstError, secondError = secondError, firstError
 	}
-	first.mu.Lock()
-	second.mu.Lock()
-	defer second.mu.Unlock()
-	defer first.mu.Unlock()
-	message := source.inFlight[receipt]
-	if message == nil || source.deleted || destination.deleted {
+	left := b.lockQueue(first)
+	if left == nil {
+		return queueTransfer{}, firstError
+	}
+	right := b.lockQueue(second)
+	if right == nil {
+		left.unlock()
+		return queueTransfer{}, secondError
+	}
+	if first == destination {
+		return queueTransfer{source: right, destination: left}, ""
+	}
+	return queueTransfer{source: left, destination: right}, ""
+}
+
+func (b *Broker) MoveMessage(source, destination *Queue, receipt string) bool {
+	pair, failure := b.lockQueueTransfer(source, destination)
+	if failure != "" {
 		return false
 	}
-	if deadline != nil && (deadline.Before(message.VisibleAt) || message.ReceiveCount < maxCount || source.RetentionPeriod > 0 && !deadline.Before(message.SentTimestamp.Add(source.RetentionPeriod))) {
-		return false
-	}
+	defer pair.unlock()
+	now := time.Now()
+	message, current := currentSQSReceiptLocked(pair.source, receipt, now)
+	return current && pair.move(message, now)
+}
+
+func (p queueTransfer) move(message *Message, now time.Time) bool {
+	source, destination := p.source, p.destination
 	if err := admitDevSQSMessageLocked(destination, message.ID); err != nil {
 		return false
 	}
-	delete(source.inFlight, receipt)
-	invalidateReceiveAttemptsLocked(source, receipt)
+	receipt := message.ReceiptHandle
+	endSQSLeaseLocked(source, receipt, message, now)
 	message.ReceiptHandle = ""
-	message.VisibleAt = time.Now()
-	message.OriginalSourceARN = source.ARN
-	if destination.fifoLocked() {
+	message.VisibleAt = now
+	message.OriginalSourceARN = source.arn
+	if destination.fifo() {
 		message.SequenceNumber = destination.nextSequenceLocked()
 		message.DeduplicationID = message.ID
-		message.SentTimestamp = time.Now()
+		message.SentTimestamp = now
 	}
 	destination.messages = append(destination.messages, message)
 	releaseDevSQSMessageLocked(source, message.ID)
@@ -727,41 +730,46 @@ func (b *Broker) moveSQSMessage(source, destination *Queue, receipt string, dead
 	notifyQueueLocked(destination)
 	return true
 }
-func (b *Broker) redriveExpiredSQS(source *Queue, now time.Time) {
-	source.mu.Lock()
-	raw := source.Attributes["RedrivePolicy"]
-	source.mu.Unlock()
-	if raw == "" {
-		return
-	}
+
+func eligibleForRedrive(q *queueState, message *Message, now time.Time, maxCount int) bool {
+	return message != nil && !now.Before(message.VisibleAt) && message.ReceiveCount >= maxCount && q.retainedLocked(message, now)
+}
+
+func (b *Broker) redriveExpiredSQS(handle *Queue, raw string, now time.Time) {
 	policy, err := parseRedrivePolicy(raw)
 	if err != nil {
 		return
 	}
 	destination := b.GetQueueByARN(policy.DeadLetterTargetARN)
-	if destination == nil || destination == source {
+	if destination == nil {
 		return
 	}
-	source.mu.Lock()
-	var handles []string
-	for handle, message := range source.inFlight {
-		if !now.Before(message.VisibleAt) && message.ReceiveCount >= policy.MaxReceiveCount && (source.RetentionPeriod <= 0 || now.Before(message.SentTimestamp.Add(source.RetentionPeriod))) {
-			handles = append(handles, handle)
+	source := b.lockQueue(handle)
+	if source == nil {
+		return
+	}
+	var receipts []string
+	for receipt, message := range source.inFlight {
+		if eligibleForRedrive(source, message, now, policy.MaxReceiveCount) {
+			receipts = append(receipts, receipt)
 		}
 	}
-	source.mu.Unlock()
-	for _, handle := range handles {
-		b.moveSQSMessage(source, destination, handle, &now, policy.MaxReceiveCount)
+	source.unlock()
+	for _, receipt := range receipts {
+		// The policy and lease may have changed while acquiring the pair.
+		pair, failure := b.lockQueueTransfer(handle, destination)
+		if failure != "" {
+			return
+		}
+		if pair.source.attributes["RedrivePolicy"] != raw {
+			pair.unlock()
+			return
+		}
+		message := pair.source.inFlight[receipt]
+		start := time.Now()
+		if eligibleForRedrive(pair.source, message, now, policy.MaxReceiveCount) && pair.source.retainedLocked(message, start) {
+			pair.move(message, start)
+		}
+		pair.unlock()
 	}
-}
-func queueNameFromURL(raw string) string {
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return ""
-	}
-	parts := strings.Split(strings.TrimRight(parsed.Path, "/"), "/")
-	if len(parts) == 0 {
-		return ""
-	}
-	return parts[len(parts)-1]
 }

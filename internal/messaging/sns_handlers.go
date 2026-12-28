@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,11 +28,13 @@ func (s *Handler) serveSNSQuery(w http.ResponseWriter, r *http.Request, action s
 	case "ListTopics":
 		s.handleListTopics(w, r)
 	case "GetTopicAttributes", "SetTopicAttributes", "GetDataProtectionPolicy", "PutDataProtectionPolicy", "AddPermission", "RemovePermission", "TagResource", "UntagResource", "ListTagsForResource":
-		s.handleSNSTopicControl(w, r, action)
+		body, err := s.topicControl(r, action)
+		snsControlResponse(w, action, body, err)
 	case "Subscribe":
 		s.handleSubscribe(w, r)
 	case "ConfirmSubscription", "Unsubscribe", "GetSubscriptionAttributes", "SetSubscriptionAttributes":
-		s.handleSNSSubscriptionControl(w, r, action)
+		body, err := s.subscriptionControl(r, action, snsRequestID(w))
+		snsControlResponse(w, action, body, err)
 	case "ListSubscriptions", "ListSubscriptionsByTopic":
 		s.handleSNSListSubscriptions(w, r, action)
 	case "Publish":
@@ -58,7 +61,7 @@ func (s *Handler) handleCreateTopic(w http.ResponseWriter, r *http.Request) {
 		snsWriteError(w, err)
 		return
 	}
-	snsResponse(w, "CreateTopic", "<TopicArn>"+awsprotocol.XMLEscape(topic.ARN)+"</TopicArn>")
+	snsResponse(w, "CreateTopic", "<TopicArn>"+awsprotocol.XMLEscape(topic.arn)+"</TopicArn>")
 }
 
 func (s *Handler) handleDeleteTopic(w http.ResponseWriter, r *http.Request) {
@@ -67,20 +70,9 @@ func (s *Handler) handleDeleteTopic(w http.ResponseWriter, r *http.Request) {
 		snsWriteError(w, snsInvalid("Invalid TopicArn"))
 		return
 	}
-	topic := s.broker.GetTopic(arn)
-	if topic != nil {
-		topic.controlMu.Lock()
-		defer topic.controlMu.Unlock()
-		topic.publishMu.Lock()
-		defer topic.publishMu.Unlock()
-		topic.mu.RLock()
-		retention, _ := snsArchiveRetention(topic.Attributes["ArchivePolicy"])
-		topic.mu.RUnlock()
-		if retention > 0 {
-			snsWriteError(w, &snsError{400, "InvalidState", "Disable ArchivePolicy before deleting an archived topic"})
-			return
-		}
-		s.broker.DeleteTopic(arn)
+	if err := s.broker.deleteTopic(s.broker.GetTopic(arn)); err != nil {
+		snsWriteError(w, err)
+		return
 	}
 	snsResponse(w, "DeleteTopic", "")
 }
@@ -97,15 +89,15 @@ func (s *Handler) handleListTopics(w http.ResponseWriter, r *http.Request) {
 	last := ""
 	next := ""
 	for _, topic := range topics {
-		if topic.ARN <= after {
+		if topic.arn <= after {
 			continue
 		}
 		if count == 100 {
 			next = snsPageToken("ListTopics", s.broker.accountID+":"+s.broker.region, last)
 			break
 		}
-		fmt.Fprintf(&members, "<member><TopicArn>%s</TopicArn></member>", awsprotocol.XMLEscape(topic.ARN))
-		last = topic.ARN
+		fmt.Fprintf(&members, "<member><TopicArn>%s</TopicArn></member>", awsprotocol.XMLEscape(topic.arn))
+		last = topic.arn
 		count++
 	}
 	result := "<Topics>" + members.String() + "</Topics>"
@@ -135,7 +127,16 @@ func snsReadTags(r *http.Request, prefix string) (map[string]string, error) {
 	return tags, validateSNSTags(tags)
 }
 
-func (s *Handler) handleSNSTopicControl(w http.ResponseWriter, r *http.Request, action string) {
+// A slow client must never hold a topic registration during a wire write.
+func snsControlResponse(w http.ResponseWriter, action, body string, err error) {
+	if err != nil {
+		snsWriteError(w, err)
+		return
+	}
+	snsResponse(w, action, body)
+}
+
+func (s *Handler) topicControl(r *http.Request, action string) (string, error) {
 	arn := r.FormValue("TopicArn")
 	if action == "ListTagsForResource" || action == "TagResource" || action == "UntagResource" {
 		arn = r.FormValue("ResourceArn")
@@ -144,54 +145,37 @@ func (s *Handler) handleSNSTopicControl(w http.ResponseWriter, r *http.Request, 
 		arn = r.FormValue("ResourceArn")
 	}
 	if !snsTopicARNValid(arn) {
-		snsWriteError(w, snsInvalid("Invalid topic resource ARN"))
-		return
+		return "", snsInvalid("Invalid topic resource ARN")
 	}
-	topic := s.broker.GetTopic(arn)
+	topic := s.broker.lockTopic(s.broker.GetTopic(arn))
 	if topic == nil {
-		snsWriteError(w, snsNotFound("Topic does not exist"))
-		return
+		return "", snsNotFound("Topic does not exist")
 	}
+	defer topic.unlock()
 	if action == "GetTopicAttributes" {
-		snsResponse(w, action, "<Attributes>"+snsMapXML(s.broker.topicAttributes(topic))+"</Attributes>")
-		return
+		return "<Attributes>" + snsMapXML(s.broker.topicAttributes(topic)) + "</Attributes>", nil
 	}
-	topic.controlMu.Lock()
-	defer topic.controlMu.Unlock()
-	topic.publishMu.Lock()
-	defer topic.publishMu.Unlock()
-	topic.mu.Lock()
-	defer topic.mu.Unlock()
 	var result string
 	switch action {
 	case "SetTopicAttributes":
 		name, value := r.FormValue("AttributeName"), r.FormValue("AttributeValue")
 		if err := validateSNSTopicAttribute(name, value, topic.Attributes["FifoTopic"] == "true", false); err != nil {
-			snsWriteError(w, err)
-			return
+			return "", err
 		}
 		if name == "DeliveryPolicy" {
 			for _, subscription := range topic.Subscriptions {
 				if isSNSHTTP(subscription.Protocol) {
 					if _, _, err := effectiveSNSHTTPPolicy(value, subscription.Attributes["DeliveryPolicy"], subscription.Attributes["RawMessageDelivery"] == "true"); err != nil {
-						snsWriteError(w, err)
-						return
+						return "", err
 					}
 				}
 			}
 		}
 		if name == "MaximumMessageSize" {
 			size, _ := strconv.Atoi(value)
-			if size > 262144 {
-				if len(topic.Subscriptions) > 100 {
-					snsWriteError(w, snsInvalid("Large topics support at most 100 subscriptions"))
-					return
-				}
-				for _, subscription := range topic.Subscriptions {
-					if subscription.Protocol != "sqs" && subscription.Protocol != "lambda" && subscription.Protocol != "firehose" {
-						snsWriteError(w, snsInvalid("Large topics support only SQS, Lambda or Firehose subscriptions"))
-						return
-					}
+			for _, sub := range topic.Subscriptions {
+				if err := validateSNSTopicCapacity(size, len(topic.Subscriptions), sub.Protocol); err != nil {
+					return "", err
 				}
 			}
 		}
@@ -204,39 +188,33 @@ func (s *Handler) handleSNSTopicControl(w http.ResponseWriter, r *http.Request, 
 		result = "<DataProtectionPolicy>" + awsprotocol.XMLEscape(topic.DataProtectionPolicy) + "</DataProtectionPolicy>"
 	case "PutDataProtectionPolicy":
 		if topic.Attributes["FifoTopic"] == "true" {
-			snsWriteError(w, snsInvalid("DataProtectionPolicy is supported only for standard topics"))
-			return
+			return "", snsInvalid("DataProtectionPolicy is supported only for standard topics")
 		}
 		policy := r.FormValue("DataProtectionPolicy")
 		if err := validateSNSProtectionPolicy(policy); err != nil {
-			snsWriteError(w, err)
-			return
+			return "", err
 		}
 		topic.DataProtectionPolicy = policy
 	case "TagResource":
 		tags, err := snsReadTags(r, "Tags")
 		if err != nil {
-			snsWriteError(w, err)
-			return
+			return "", err
 		}
 		if len(tags) == 0 {
-			snsWriteError(w, snsInvalid("Tags are required"))
-			return
+			return "", snsInvalid("Tags are required")
 		}
 		combined := maps.Clone(topic.Tags)
 		for key, value := range tags {
 			combined[key] = value
 		}
 		if err := validateSNSTags(combined); err != nil {
-			snsWriteError(w, err)
-			return
+			return "", err
 		}
 		topic.Tags = combined
 	case "UntagResource":
 		keys := snsReadList(r, "TagKeys")
 		if len(keys) == 0 {
-			snsWriteError(w, snsInvalid("TagKeys are required"))
-			return
+			return "", snsInvalid("TagKeys are required")
 		}
 		for _, key := range keys {
 			delete(topic.Tags, key)
@@ -254,11 +232,10 @@ func (s *Handler) handleSNSTopicControl(w http.ResponseWriter, r *http.Request, 
 		result = "<Tags>" + tags.String() + "</Tags>"
 	case "AddPermission", "RemovePermission":
 		if err := snsMutatePermission(topic, r, action); err != nil {
-			snsWriteError(w, err)
-			return
+			return "", err
 		}
 	}
-	snsResponse(w, action, result)
+	return result, nil
 }
 
 func snsReadList(request *http.Request, prefix string) []string {
@@ -276,7 +253,7 @@ func snsReadList(request *http.Request, prefix string) []string {
 	return values
 }
 
-func snsMutatePermission(topic *Topic, request *http.Request, action string) error {
+func snsMutatePermission(topic *topicState, request *http.Request, action string) error {
 	label := request.FormValue("Label")
 	if label == "" || len(label) > 100 {
 		return snsInvalid("A Label of at most 100 characters is required")
@@ -325,7 +302,7 @@ func snsMutatePermission(topic *Topic, request *http.Request, action string) err
 			}
 			actions[index] = "SNS:" + value
 		}
-		statements = append(statements, map[string]any{"Sid": label, "Effect": "Allow", "Principal": map[string]any{"AWS": principals}, "Action": actions, "Resource": topic.ARN})
+		statements = append(statements, map[string]any{"Sid": label, "Effect": "Allow", "Principal": map[string]any{"AWS": principals}, "Action": actions, "Resource": topic.arn})
 	}
 	policy["Statement"] = statements
 	encoded, err := json.Marshal(policy)
@@ -357,78 +334,52 @@ func (s *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 	snsResponse(w, "Subscribe", "<SubscriptionArn>"+awsprotocol.XMLEscape(arn)+"</SubscriptionArn>")
 }
 
-func (s *Handler) handleSNSSubscriptionControl(w http.ResponseWriter, r *http.Request, action string) {
+func (s *Handler) subscriptionControl(r *http.Request, action, requestID string) (string, error) {
 	if action == "ConfirmSubscription" {
 		arn, token := r.FormValue("TopicArn"), r.FormValue("Token")
 		if !snsTopicARNValid(arn) || token == "" {
-			snsWriteError(w, snsInvalid("Valid TopicArn and Token are required"))
-			return
+			return "", snsInvalid("Valid TopicArn and Token are required")
 		}
-		topic := s.broker.GetTopic(arn)
+		topic := s.broker.lockTopic(s.broker.GetTopic(arn))
 		if topic == nil {
-			snsWriteError(w, snsNotFound("Topic does not exist"))
-			return
+			return "", snsNotFound("Topic does not exist")
 		}
+		defer topic.unlock()
 		authenticate := r.FormValue("AuthenticateOnUnsubscribe")
 		if authenticate != "" && authenticate != "true" && authenticate != "false" {
-			snsWriteError(w, snsInvalid("AuthenticateOnUnsubscribe must be true or false"))
-			return
+			return "", snsInvalid("AuthenticateOnUnsubscribe must be true or false")
 		}
-		topic.controlMu.Lock()
-		defer topic.controlMu.Unlock()
-		topic.publishMu.Lock()
-		defer topic.publishMu.Unlock()
-		topic.mu.Lock()
-		defer topic.mu.Unlock()
-		for _, subscription := range topic.Subscriptions {
-			if subscription.Token == token && time.Now().Before(subscription.TokenExpires) {
-				subscription.Pending = false
-				subscription.Attributes["ConfirmationWasAuthenticated"] = strconv.FormatBool(authenticate == "true")
-				snsResponse(w, action, "<SubscriptionArn>"+awsprotocol.XMLEscape(subscription.ARN)+"</SubscriptionArn>")
-				return
-			}
+		subscriptionARN, err := topic.confirmSubscription(token, authenticate == "true")
+		if err != nil {
+			return "", err
 		}
-		if subscription := topic.deletedSubscriptions[token]; subscription != nil && time.Now().Before(subscription.TokenExpires) {
-			subscription.Pending = false
-			subscription.Attributes["ConfirmationWasAuthenticated"] = strconv.FormatBool(authenticate == "true")
-			topic.Subscriptions = append(topic.Subscriptions, subscription)
-			delete(topic.deletedSubscriptions, token)
-			snsResponse(w, action, "<SubscriptionArn>"+awsprotocol.XMLEscape(subscription.ARN)+"</SubscriptionArn>")
-			return
-		}
-		snsWriteError(w, snsInvalid("Invalid or expired subscription token"))
-		return
+		return "<SubscriptionArn>" + awsprotocol.XMLEscape(subscriptionARN) + "</SubscriptionArn>", nil
 	}
 	arn := r.FormValue("SubscriptionArn")
-	topic, snapshot := s.broker.findSNSSubscription(arn)
+	var handle *Topic
+	if i := strings.LastIndexByte(arn, ':'); i >= 0 {
+		handle = s.broker.GetTopic(arn[:i])
+	}
+	topic, position := s.broker.lockSubscription(handle, arn)
+	var route snsHTTPRoute
+	if action == "Unsubscribe" && topic != nil {
+		sub := topic.Subscriptions[position]
+		if snsRequiresConfirmation(sub.Protocol) {
+			// Transport selection calls application code. Reacquire the
+			// same subscription on the original topic before committing.
+			topic.unlock()
+			route = s.broker.snsHTTPRoute(sub.Protocol, sub.Endpoint)
+			topic, position = s.broker.lockSubscription(handle, arn)
+		}
+	}
 	if topic == nil {
 		if action == "Unsubscribe" && strings.Count(arn, ":") == 6 {
-			snsResponse(w, action, "")
-			return
+			return "", nil
 		}
-		snsWriteError(w, snsNotFound("Subscription does not exist"))
-		return
+		return "", snsNotFound("Subscription does not exist")
 	}
-	topic.controlMu.Lock()
-	defer topic.controlMu.Unlock()
-	topic.publishMu.Lock()
-	defer topic.publishMu.Unlock()
-	topic.mu.Lock()
-	var subscription *Subscription
-	position := -1
-	for index, value := range topic.Subscriptions {
-		if value.ARN == arn {
-			subscription = value
-			position = index
-			break
-		}
-	}
-	if subscription == nil {
-		topic.mu.Unlock()
-		snsWriteError(w, snsNotFound("Subscription does not exist"))
-		return
-	}
-	snapshot = cloneSNSSubscription(subscription)
+	defer topic.unlock()
+	subscription := topic.Subscriptions[position]
 	if action == "GetSubscriptionAttributes" {
 		attributes := maps.Clone(subscription.Attributes)
 		attributes["SubscriptionArn"] = subscription.ARN
@@ -440,9 +391,7 @@ func (s *Handler) handleSNSSubscriptionControl(w http.ResponseWriter, r *http.Re
 		if isSNSHTTP(subscription.Protocol) {
 			policy, _, err := effectiveSNSHTTPPolicy(topic.Attributes["DeliveryPolicy"], attributes["DeliveryPolicy"], attributes["RawMessageDelivery"] == "true")
 			if err != nil {
-				topic.mu.Unlock()
-				snsWriteError(w, snsInternal("Cannot resolve subscription delivery policy"))
-				return
+				return "", snsInternal("Cannot resolve subscription delivery policy")
 			}
 			encoded, _ := json.Marshal(policy)
 			attributes["EffectiveDeliveryPolicy"] = string(encoded)
@@ -451,44 +400,36 @@ func (s *Handler) handleSNSSubscriptionControl(w http.ResponseWriter, r *http.Re
 		if attributes["ConfirmationWasAuthenticated"] == "" {
 			attributes["ConfirmationWasAuthenticated"] = "false"
 		}
-		topic.mu.Unlock()
-		snsResponse(w, action, "<Attributes>"+snsMapXML(attributes)+"</Attributes>")
-		return
+		return "<Attributes>" + snsMapXML(attributes) + "</Attributes>", nil
 	}
 	if action == "SetSubscriptionAttributes" {
 		name, value := r.FormValue("AttributeName"), r.FormValue("AttributeValue")
-		attributes := maps.Clone(subscription.Attributes)
-		delete(attributes, "ConfirmationWasAuthenticated")
-		delete(attributes, "ReplayStatus")
+		attributes := subscription.writableAttributes()
 		attributes[name] = value
 		filter, err := validateSNSSubscriptionAttributes(attributes, subscription.Protocol, topic.Attributes["DeliveryPolicy"])
 		if err == nil {
-			err = s.broker.validateSNSRedrivePolicy(topic.ARN, attributes["RedrivePolicy"])
+			err = s.broker.validateSNSRedrivePolicy(topic.arn, attributes["RedrivePolicy"])
 		}
 		if err == nil && name == "ReplayPolicy" && topic.Attributes["FifoTopic"] != "true" {
 			err = snsInvalid("ReplayPolicy requires a FIFO topic")
 		}
 		if err != nil {
-			topic.mu.Unlock()
-			snsWriteError(w, err)
-			return
+			return "", err
 		}
+		candidate := *subscription
+		candidate.Attributes = attributes
+		candidate.FilterPolicy = filter
 		if name == "ReplayPolicy" {
-			candidate := cloneSNSSubscription(subscription)
-			candidate.Attributes = attributes
-			candidate.FilterPolicy = filter
-			topic.mu.Unlock()
-			err = s.broker.snsReplay(topic, candidate, value, action, snsRequestID(w))
+			err = s.broker.snsReplay(topic, &candidate, value, action, requestID)
 			if err != nil {
-				topic.mu.Lock()
-				subscription.Attributes["ReplayStatus"] = "Failed"
-				topic.mu.Unlock()
-				snsWriteError(w, err)
-				return
+				failed := *subscription
+				failed.Attributes = maps.Clone(subscription.Attributes)
+				failed.Attributes["ReplayStatus"] = "Failed"
+				topic.Subscriptions[position] = &failed
+				return "", err
 			}
-			topic.mu.Lock()
 			_, end, _ := snsReplayPolicy(value)
-			subscription.Paused = !end.IsZero()
+			candidate.Paused = !end.IsZero()
 			attributes["ReplayStatus"] = "Completed"
 		} else if status := subscription.Attributes["ReplayStatus"]; status != "" {
 			attributes["ReplayStatus"] = status
@@ -496,48 +437,38 @@ func (s *Handler) handleSNSSubscriptionControl(w http.ResponseWriter, r *http.Re
 		if confirmation := subscription.Attributes["ConfirmationWasAuthenticated"]; confirmation != "" {
 			attributes["ConfirmationWasAuthenticated"] = confirmation
 		}
-		subscription.Attributes = attributes
-		subscription.FilterPolicy = filter
-		topic.mu.Unlock()
-		snsResponse(w, action, "")
-		return
+		topic.Subscriptions[position] = &candidate
+		return "", nil
 	}
-	// Control serialization lets capture happen outside the state mutex while
-	// preserving a capture failure's no-delete guarantee.
-	topicPolicy := topic.Attributes["DeliveryPolicy"]
-	topic.mu.Unlock()
-	var token string
+	// Capture must succeed before removing the live endpoint.
 	var submitConfirmation func()
-	if isSNSHTTP(snapshot.Protocol) || snapshot.Protocol == "email" || snapshot.Protocol == "email-json" {
-		token = uuid.NewString()
-		commit, cancel, err := s.broker.prepareSNSConfirmation("Unsubscribe", snsRequestID(w), "UnsubscribeConfirmation", snapshot, token, topicPolicy)
+	if snsRequiresConfirmation(subscription.Protocol) {
+		token := uuid.NewString()
+		commit, cancel, err := s.broker.prepareSNSConfirmation("Unsubscribe", requestID, "UnsubscribeConfirmation", subscription, token, topic.Attributes["DeliveryPolicy"], route)
 		if err != nil {
-			snsWriteError(w, err)
-			return
+			return "", err
 		}
 		defer cancel()
 		submitConfirmation = commit
-	}
-	topic.mu.Lock()
-	if token != "" {
 		if topic.deletedSubscriptions == nil {
 			topic.deletedSubscriptions = make(map[string]*Subscription)
 		}
+		now := time.Now()
 		for key, deleted := range topic.deletedSubscriptions {
-			if !time.Now().Before(deleted.TokenExpires) {
+			if !now.Before(deleted.TokenExpires) {
 				delete(topic.deletedSubscriptions, key)
 			}
 		}
-		snapshot.Token = token
-		snapshot.TokenExpires = time.Now().Add(48 * time.Hour)
-		topic.deletedSubscriptions[token] = snapshot
+		saved := *subscription
+		saved.Token = token
+		saved.TokenExpires = now.Add(48 * time.Hour)
+		topic.deletedSubscriptions[token] = &saved
 	}
-	topic.Subscriptions = append(topic.Subscriptions[:position], topic.Subscriptions[position+1:]...)
-	topic.mu.Unlock()
+	topic.Subscriptions = slices.Delete(topic.Subscriptions, position, position+1)
 	if submitConfirmation != nil {
 		submitConfirmation()
 	}
-	snsResponse(w, action, "")
+	return "", nil
 }
 
 func (s *Handler) handleListSubscriptionsByTopic(w http.ResponseWriter, r *http.Request) {
@@ -560,7 +491,7 @@ func (s *Handler) handleSNSListSubscriptions(w http.ResponseWriter, r *http.Requ
 		}
 	} else {
 		for _, topic := range s.broker.ListTopics() {
-			values, err := s.broker.ListSubscriptionsByTopic(topic.ARN)
+			values, err := s.broker.listSubscriptions(topic)
 			if err == nil {
 				subscriptions = append(subscriptions, values...)
 			}
@@ -637,13 +568,8 @@ func (s *Handler) handleSNSPublishBatch(w http.ResponseWriter, r *http.Request) 
 		snsWriteError(w, snsNotFound("Topic does not exist"))
 		return
 	}
-	topic.mu.RLock()
-	maxSize, _ := strconv.Atoi(topic.Attributes["MaximumMessageSize"])
-	topic.mu.RUnlock()
-	var entries []SNSPublishInput
-	var ids []string
+	var entries []snsPublishEntry
 	seen := make(map[string]bool)
-	total := 0
 	for index := 1; index <= 11; index++ {
 		prefix := fmt.Sprintf("PublishBatchRequestEntries.member.%d.", index)
 		id := r.FormValue(prefix + "Id")
@@ -668,32 +594,26 @@ func (s *Handler) handleSNSPublishBatch(w http.ResponseWriter, r *http.Request) 
 			snsWriteError(w, err)
 			return
 		}
-		input.TopicARN = topicARN
 		input.Operation = "PublishBatch"
 		input.RequestID = snsRequestID(w)
-		entries = append(entries, input)
-		ids = append(ids, id)
-		total += snsMessageSize(input)
+		entries = append(entries, snsPublishEntry{batchID: id, input: input})
 	}
-	if len(entries) == 0 {
-		snsWriteError(w, &snsError{400, "EmptyBatchRequest", "PublishBatch requires entries"})
-		return
-	}
-	if total > maxSize {
-		snsWriteError(w, &snsError{400, "BatchRequestTooLong", fmt.Sprintf("Batch payload exceeds %d bytes", maxSize)})
+	if err := s.broker.publishTopic(topic, entries); err != nil {
+		snsWriteError(w, err)
 		return
 	}
 	var successful, failed strings.Builder
-	for index, input := range entries {
-		result, err := s.broker.PublishSNS(input)
+	for i := range entries {
+		entry := &entries[i]
+		result, err := entry.result, entry.err
 		if err != nil {
 			var failure *snsError
 			if !errors.As(err, &failure) {
 				failure = snsInternal("Publication failed")
 			}
-			fmt.Fprintf(&failed, "<member><Id>%s</Id><Code>%s</Code><Message>%s</Message><SenderFault>%t</SenderFault></member>", awsprotocol.XMLEscape(ids[index]), failure.Code, awsprotocol.XMLEscape(failure.Message), failure.Status < 500)
+			fmt.Fprintf(&failed, "<member><Id>%s</Id><Code>%s</Code><Message>%s</Message><SenderFault>%t</SenderFault></member>", awsprotocol.XMLEscape(entry.batchID), failure.Code, awsprotocol.XMLEscape(failure.Message), failure.Status < 500)
 		} else {
-			fmt.Fprintf(&successful, "<member><Id>%s</Id><MessageId>%s</MessageId>", awsprotocol.XMLEscape(ids[index]), awsprotocol.XMLEscape(result.MessageID))
+			fmt.Fprintf(&successful, "<member><Id>%s</Id><MessageId>%s</MessageId>", awsprotocol.XMLEscape(entry.batchID), awsprotocol.XMLEscape(result.MessageID))
 			if result.SequenceNumber != "" {
 				fmt.Fprintf(&successful, "<SequenceNumber>%s</SequenceNumber>", result.SequenceNumber)
 			}

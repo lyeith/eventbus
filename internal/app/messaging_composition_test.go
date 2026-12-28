@@ -375,13 +375,13 @@ func messagingCompositionMapping(t *testing.T, ctx context.Context, client *http
 func TestMessagingQueueAdapterRetainsOriginalIdentity(t *testing.T) {
 	broker := messaging.NewBroker("us-east-1", "000000000000", 0)
 	original := broker.CreateQueue("bound", 30*time.Second, time.Hour)
-	bound, err := (sqsMappingSource{broker: broker}).ResolveQueue(t.Context(), original.ARN)
+	bound, err := (sqsMappingSource{broker: broker}).ResolveQueue(t.Context(), original.ARN())
 	require.NoError(t, err)
-	require.True(t, broker.DeleteQueue("bound"))
+	require.True(t, broker.DeleteQueue(original))
 	// The direct fixture constructor skips only the native 60-second cooldown.
 	// The identical name/ARN makes an accidental adapter re-resolution observable.
 	replacement := broker.CreateQueue("bound", 30*time.Second, time.Hour)
-	require.Equal(t, original.ARN, replacement.ARN)
+	require.Equal(t, original.ARN(), replacement.ARN())
 	require.NotSame(t, original, replacement)
 	sent, err := broker.SendQueueMessage(replacement, messaging.QueueMessageInput{Body: "replacement remains owned"})
 	require.NoError(t, err)

@@ -55,13 +55,14 @@ func (service *Service) DevUpdateWarm(ctx context.Context, config DevWarmConfig)
 		service.mu.Unlock()
 		return DevWarmConfig{}, devWarmControlError("warm_unavailable")
 	}
-	release, err := service.beginActivityLocked("lambda_warm_update", uuid.NewString())
+	lease, err := service.beginActivityLocked("lambda_warm_update", uuid.NewString())
 	if err != nil {
 		service.mu.Unlock()
 		return DevWarmConfig{}, devWarmControlError("warm_unavailable")
 	}
 	service.inflight.Add(1)
 	service.mu.Unlock()
+	defer service.inflight.Done()
 
 	normal, ownershipErr := false, error(nil)
 	defer func() {
@@ -70,13 +71,7 @@ func (service *Service) DevUpdateWarm(ctx context.Context, config DevWarmConfig)
 		}
 		service.mu.Lock()
 		defer service.mu.Unlock()
-		if ownershipErr != nil && service.invocationEvidenceErr == nil {
-			service.invocationEvidenceErr = ownershipErr
-		}
-		service.inflight.Done()
-		if release != nil {
-			release(ownershipErr)
-		}
+		service.finishInvocationLocked(lease, ownershipErr)
 	}()
 
 	workers, err := service.warm.updateLimits(ctx, config)
@@ -84,19 +79,11 @@ func (service *Service) DevUpdateWarm(ctx context.Context, config DevWarmConfig)
 		normal = true
 		return DevWarmConfig{}, err
 	}
-	// Retirement remains independently owned if the caller stops waiting. A
-	// joined boundary can precede pool-map removal, so the same retire owner
-	// publishes removal before returning a successful update.
-	for _, worker := range workers {
-		select {
-		case <-worker.retired:
-			ownershipErr = errors.Join(ownershipErr, service.warm.retire(worker))
-		case <-ctx.Done():
-			normal = true
-			return config, ctx.Err()
-		}
-	}
+	ownershipErr, err = service.warm.joinRetiredWorkers(ctx, workers)
 	normal = true
+	if err != nil {
+		return config, err
+	}
 	if ownershipErr != nil {
 		return config, devWarmControlError("warm_update_failed")
 	}
@@ -108,12 +95,11 @@ func (service *Service) DevUpdateWarm(ctx context.Context, config DevWarmConfig)
 // retiring workers are not counted as idle candidates for another eviction.
 func (pool *warmWorkers) updateLimits(ctx context.Context, config DevWarmConfig) ([]*warmWorker, error) {
 	pool.mu.Lock()
+	defer pool.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		pool.mu.Unlock()
 		return nil, err
 	}
 	if pool.closed || pool.closeErr != nil {
-		pool.mu.Unlock()
 		return nil, devWarmControlError("warm_unavailable")
 	}
 	pool.idleLimit, pool.executionLimit = config.MaxWorkers, config.MaxConcurrency
@@ -131,13 +117,9 @@ func (pool *warmWorkers) updateLimits(ctx context.Context, config DevWarmConfig)
 	})
 	if excess := len(idle) - config.MaxWorkers; excess > 0 {
 		for _, worker := range idle[:excess] {
-			pool.workers[worker] = warmWorkerState{phase: warmRetiringIdle}
+			pool.retireIdleLocked(worker)
 			retiring = append(retiring, worker)
 		}
-	}
-	pool.mu.Unlock()
-	for _, worker := range retiring {
-		go pool.retire(worker)
 	}
 	return retiring, nil
 }

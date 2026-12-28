@@ -21,7 +21,11 @@ func TestWarmResponseJoinsStalledAdmittedRuntimeBodyAfterDeadline(t *testing.T) 
 	point, release := filepath.Join(directory, "runtime-point"), filepath.Join(directory, "release-handler")
 	source := `import json, os, pathlib, time
 def handler(event, context):
-    pathlib.Path(os.environ['POINT']).write_text(json.dumps({'address':os.environ['AWS_LAMBDA_RUNTIME_API'],'id':context.aws_request_id}))
+    # The parent reads the JSON as soon as the path exists.
+    point = pathlib.Path(os.environ['POINT'])
+    temporary = point.with_suffix('.tmp')
+    temporary.write_text(json.dumps({'address':os.environ['AWS_LAMBDA_RUNTIME_API'],'id':context.aws_request_id}))
+    temporary.replace(point)
     while not pathlib.Path(os.environ['RELEASE']).exists(): time.sleep(0.002)
     return {'ok':True}
 `

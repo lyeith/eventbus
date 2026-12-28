@@ -14,7 +14,7 @@ import (
 func snsPerformanceRegressionSubscription(t *testing.T, broker *Broker, topic *Topic, name string, attributes map[string]string) (*Queue, *Subscription) {
 	t.Helper()
 	queue := broker.CreateQueue(name, time.Hour, 0)
-	subscription, err := broker.subscribeSNS(topic.ARN, "sqs", queue.ARN, attributes, "")
+	subscription, err := broker.subscribeSNS(topic.arn, "sqs", queue.arn, attributes, "")
 	require.NoError(t, err)
 	return queue, subscription
 }
@@ -46,7 +46,7 @@ func TestSNSSharedEnvelopePreservesRawFilteringAndSubscriptionSpecificLambdaEven
 	// notification subsequently delivered to another protocol.
 	var lambdaSubscriptions []*Subscription
 	for _, qualifier := range []string{"first", "second"} {
-		subscription, err := broker.Subscribe(topic.ARN, "lambda", "arn:aws:lambda:us-east-1:000000000000:function:handler:"+qualifier, nil)
+		subscription, err := broker.Subscribe(topic.arn, "lambda", "arn:aws:lambda:us-east-1:000000000000:function:handler:"+qualifier, nil)
 		require.NoError(t, err)
 		lambdaSubscriptions = append(lambdaSubscriptions, subscription)
 	}
@@ -55,7 +55,7 @@ func TestSNSSharedEnvelopePreservesRawFilteringAndSubscriptionSpecificLambdaEven
 	raw, _ := snsPerformanceRegressionSubscription(t, broker, topic, "raw", map[string]string{"RawMessageDelivery": "true"})
 	filtered, filteredSubscription := snsPerformanceRegressionSubscription(t, broker, topic, "filtered", map[string]string{"FilterPolicy": `{"kind":["blocked"]}`})
 	message := "original <>&\n\"text\""
-	input := SNSPublishInput{TopicARN: topic.ARN, Subject: "subject", Message: message, RequestID: "mixed-request", Attributes: map[string]MessageAttribute{
+	input := SNSPublishInput{TopicARN: topic.arn, Subject: "subject", Message: message, RequestID: "mixed-request", Attributes: map[string]MessageAttribute{
 		"kind": {DataType: "String", StringValue: "allowed"}, "number": {DataType: "Number", StringValue: "001.23000"},
 		"array": {DataType: "String.Array", StringValue: `["one",2]`}, "binary": {DataType: "Binary.fixture", BinaryValue: []byte{0, 1, 255}},
 	}}
@@ -68,7 +68,7 @@ func TestSNSSharedEnvelopePreservesRawFilteringAndSubscriptionSpecificLambdaEven
 	require.Empty(t, two.Attributes)
 	envelope := snsPerformanceRegressionEnvelope(t, one.Body)
 	expected := map[string]any{
-		"Type": "Notification", "MessageId": result.MessageID, "TopicArn": topic.ARN, "Subject": "subject", "Message": message, "Timestamp": envelope.Timestamp,
+		"Type": "Notification", "MessageId": result.MessageID, "TopicArn": topic.arn, "Subject": "subject", "Message": message, "Timestamp": envelope.Timestamp,
 		"MessageAttributes": map[string]any{
 			"kind": map[string]string{"Type": "String", "Value": "allowed"}, "number": map[string]string{"Type": "Number", "Value": "1.23"},
 			"array": map[string]string{"Type": "String.Array", "Value": `["one",2]`}, "binary": map[string]string{"Type": "Binary.fixture", "Value": "AAH/"},
@@ -134,9 +134,9 @@ func TestSNSProtocolEnvelopeCacheIsPerPublicationAndKeepsAttributeStripping(t *t
 	wrappedTwo, _ := snsPerformanceRegressionSubscription(t, broker, topic, "protocol-two", nil)
 	raw, _ := snsPerformanceRegressionSubscription(t, broker, topic, "protocol-raw", map[string]string{"RawMessageDelivery": "true"})
 	filtered, _ := snsPerformanceRegressionSubscription(t, broker, topic, "protocol-filtered", map[string]string{"FilterPolicy": `{"kind":["blocked"]}`, "FilterPolicyScope": "MessageBody"})
-	_, err := broker.Subscribe(topic.ARN, "lambda", snsTestLambdaARN, nil)
+	_, err := broker.Subscribe(topic.arn, "lambda", snsTestLambdaARN, nil)
 	require.NoError(t, err)
-	_, err = broker.subscribeSNS(topic.ARN, "firehose", "arn:aws:firehose:us-east-1:000000000000:deliverystream/protocol", map[string]string{"SubscriptionRoleArn": "arn:aws:iam::000000000000:role/sns-firehose"}, "")
+	_, err = broker.subscribeSNS(topic.arn, "firehose", "arn:aws:firehose:us-east-1:000000000000:deliverystream/protocol", map[string]string{"SubscriptionRoleArn": "arn:aws:iam::000000000000:role/sns-firehose"}, "")
 	require.NoError(t, err)
 	var previousID string
 	for index := range 2 {
@@ -145,7 +145,7 @@ func TestSNSProtocolEnvelopeCacheIsPerPublicationAndKeepsAttributeStripping(t *t
 		firehoseText := fmt.Sprintf("firehose-%d", index)
 		protocols, err := json.Marshal(map[string]string{"default": fmt.Sprintf("default-%d", index), "sqs": selected, "lambda": lambdaText, "firehose": firehoseText})
 		require.NoError(t, err)
-		input := SNSPublishInput{TopicARN: topic.ARN, Subject: fmt.Sprintf("subject-%d", index), Message: string(protocols), MessageStructure: "json", Attributes: map[string]MessageAttribute{"kind": {DataType: "String", StringValue: "original-attribute"}}}
+		input := SNSPublishInput{TopicARN: topic.arn, Subject: fmt.Sprintf("subject-%d", index), Message: string(protocols), MessageStructure: "json", Attributes: map[string]MessageAttribute{"kind": {DataType: "String", StringValue: "original-attribute"}}}
 		result, err := broker.PublishSNS(input)
 		require.NoError(t, err)
 		require.NotEqual(t, previousID, result.MessageID, "cache lifetime cannot cross publications")
@@ -154,7 +154,7 @@ func TestSNSProtocolEnvelopeCacheIsPerPublicationAndKeepsAttributeStripping(t *t
 		two := snsPerformanceRegressionReceive(t, broker, wrappedTwo)
 		require.Equal(t, one.Body, two.Body)
 		envelope := snsPerformanceRegressionEnvelope(t, one.Body)
-		expected := map[string]any{"Type": "Notification", "MessageId": result.MessageID, "TopicArn": topic.ARN, "Subject": input.Subject, "Message": selected, "Timestamp": envelope.Timestamp}
+		expected := map[string]any{"Type": "Notification", "MessageId": result.MessageID, "TopicArn": topic.arn, "Subject": input.Subject, "Message": selected, "Timestamp": envelope.Timestamp}
 		encoded, err := json.Marshal(expected)
 		require.NoError(t, err)
 		require.JSONEq(t, string(encoded), one.Body)

@@ -62,7 +62,7 @@ func TestSNSArchiveReplayPolicy(t *testing.T) {
 func TestSNSArchivePruningReleasesExpiredRecords(t *testing.T) {
 	now := time.Now().UTC()
 	cutoff := now.Add(-24 * time.Hour)
-	topic := &Topic{archive: []snsArchivedPublication{
+	topic := &topicState{archive: []snsArchivedPublication{
 		{Input: SNSPublishInput{Message: "expired", Attributes: map[string]MessageAttribute{"binary": {BinaryValue: []byte{1, 2, 3}}}}, PublishedAt: cutoff.Add(-time.Nanosecond), Size: 30},
 		{Input: SNSPublishInput{Message: "boundary"}, PublishedAt: cutoff, Size: 40},
 		{Input: SNSPublishInput{Message: "recent"}, PublishedAt: now, Size: 50},
@@ -87,7 +87,7 @@ func TestSNSArchiveCommitCopiesRequestAttributes(t *testing.T) {
 		"binary": {DataType: "Binary", BinaryValue: []byte{1, 2, 3}}, "string": {DataType: "String", StringValue: "original"},
 	}}
 	result := SNSPublishResult{MessageID: "original-id", SequenceNumber: "42"}
-	topic := &Topic{}
+	topic := &topicState{}
 	if err := snsPrepareArchive(topic, input, 1, now); err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestSNSArchiveCapRejectsBeforeDiscardingRetainedRecords(t *testing.T) {
 	size := snsArchiveSize(input)
 	// Model the existing archive's accounting without allocating 64 MiB in a
 	// policy/helper test. The production commit derives Size from each request.
-	topic := &Topic{archive: []snsArchivedPublication{{Input: SNSPublishInput{Message: "retained"}, PublishedAt: now, Size: snsArchiveMaxBytes - size}}, archiveBytes: snsArchiveMaxBytes - size}
+	topic := &topicState{archive: []snsArchivedPublication{{Input: SNSPublishInput{Message: "retained"}, PublishedAt: now, Size: snsArchiveMaxBytes - size}}, archiveBytes: snsArchiveMaxBytes - size}
 	if err := snsPrepareArchive(topic, input, 1, now); err != nil {
 		t.Fatal(err)
 	}
@@ -139,26 +139,21 @@ func TestSNSArchiveReplayPreservesPublicationAndBypassesQueueDedup(t *testing.T)
 		t.Fatal(err)
 	}
 	queue := broker.CreateQueue("replay.fifo", 0, 0)
-	queue.mu.Lock()
-	queue.Attributes["FifoQueue"] = "true"
-	queue.mu.Unlock()
-	subscription, err := broker.Subscribe(topic.ARN, "sqs", queue.ARN, nil)
+	subscription, err := broker.Subscribe(topic.arn, "sqs", queue.arn, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	publishedAt := time.Now().UTC().Add(-time.Minute).Truncate(time.Millisecond)
-	input := SNSPublishInput{TopicARN: topic.ARN, Message: "archived", MessageGroupID: "group", MessageDeduplicationID: "original-dedup"}
+	input := SNSPublishInput{TopicARN: topic.arn, Message: "archived", MessageGroupID: "group", MessageDeduplicationID: "original-dedup"}
 	result := SNSPublishResult{MessageID: "original-message-id", SequenceNumber: "37"}
-	topic.publishMu.Lock()
-	snsCommitArchive(topic, input, result, publishedAt)
-	topic.publishMu.Unlock()
+	state := lockTestTopic(t, broker, topic)
+	snsCommitArchive(state, input, result, publishedAt)
+	state.unlock()
 	policy := fmt.Sprintf(`{"PointType":"Timestamp","StartingPoint":%q}`, publishedAt.Add(-time.Second).Format(time.RFC3339Nano))
 	for index := 0; index < 2; index++ {
-		topic.controlMu.Lock()
-		topic.publishMu.Lock()
-		err := broker.snsReplay(topic, subscription, policy, "SetSubscriptionAttributes", "replay-request")
-		topic.publishMu.Unlock()
-		topic.controlMu.Unlock()
+		state := lockTestTopic(t, broker, topic)
+		err := broker.snsReplay(state, subscription, policy, "SetSubscriptionAttributes", "replay-request")
+		state.unlock()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -190,7 +185,10 @@ func TestSNSArchiveReplayPreservesPublicationAndBypassesQueueDedup(t *testing.T)
 		}
 		broker.DeleteMessage(queue, messages[0].ReceiptHandle)
 	}
-	if len(topic.archive) != 1 {
+	state = lockTestTopic(t, broker, topic)
+	archiveCount := len(state.archive)
+	state.unlock()
+	if archiveCount != 1 {
 		t.Fatal("replay itself entered the archive")
 	}
 	if !strings.Contains(capture.String(), `"operation":"Replay"`) || !strings.Contains(capture.String(), `"published_at"`) || !strings.Contains(capture.String(), `"message_id":"original-message-id"`) {
@@ -205,21 +203,19 @@ func TestSNSArchiveReplayCaptureFailureHasNoQueueSideEffect(t *testing.T) {
 		t.Fatal(err)
 	}
 	queue := broker.CreateQueue("atomic-replay", 0, 0)
-	subscription, err := broker.Subscribe(topic.ARN, "sqs", queue.ARN, nil)
+	subscription, err := broker.Subscribe(topic.arn, "sqs", queue.arn, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	publishedAt := time.Now().UTC().Add(-time.Minute)
-	topic.publishMu.Lock()
-	snsCommitArchive(topic, SNSPublishInput{TopicARN: topic.ARN, Message: "atomic", MessageGroupID: "group"}, SNSPublishResult{MessageID: "id"}, publishedAt)
-	topic.publishMu.Unlock()
+	state := lockTestTopic(t, broker, topic)
+	snsCommitArchive(state, SNSPublishInput{TopicARN: topic.arn, Message: "atomic", MessageGroupID: "group"}, SNSPublishResult{MessageID: "id"}, publishedAt)
+	state.unlock()
 	broker.SetSNSCapture(NewSNSCapture(snsArchiveFailWriter{}))
 	policy := fmt.Sprintf(`{"PointType":"Timestamp","StartingPoint":%q}`, publishedAt.Add(-time.Second).Format(time.RFC3339Nano))
-	topic.controlMu.Lock()
-	topic.publishMu.Lock()
-	err = broker.snsReplay(topic, subscription, policy, "Subscribe", "request")
-	topic.publishMu.Unlock()
-	topic.controlMu.Unlock()
+	state = lockTestTopic(t, broker, topic)
+	err = broker.snsReplay(state, subscription, policy, "Subscribe", "request")
+	state.unlock()
 	snsArchiveTestErrorCode(t, err, "InternalError")
 	if len(broker.ReceiveMessages(queue, 10, 0)) != 0 {
 		t.Fatal("replay sent a queue message before durable capture")

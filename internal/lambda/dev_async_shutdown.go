@@ -24,8 +24,7 @@ func (service *Service) DevDiscardPendingAsync() {
 		return
 	}
 	service.devAsyncShutdown.discardPending = true
-	service.asyncClosed = true
-	service.wakeAsyncLocked()
+	service.closeAsyncAdmissionLocked()
 }
 
 // DevDiscardedAsyncCount counts published intentional pending cancellations,

@@ -138,7 +138,7 @@ func TestSNSHTTPNativeSDKDelivery(t *testing.T) {
 	require.NoError(t, err)
 	dlq, err := queues.CreateQueue(ctx, &sqs.CreateQueueInput{QueueName: aws.String("local-webhook-dlq")})
 	require.NoError(t, err)
-	queueARN := broker.GetQueue("local-webhook-dlq").ARN
+	queueARN := broker.GetQueue("local-webhook-dlq").arn
 	subscription, err := client.Subscribe(ctx, &sns.SubscribeInput{
 		TopicArn: topic.TopicArn, Endpoint: aws.String(fixture.URL), Protocol: aws.String("http"), ReturnSubscriptionArn: true,
 		Attributes: map[string]string{
@@ -310,7 +310,7 @@ func TestSNSHTTPConfirmationRetainsOriginalRedrivePolicyAcrossCallback(t *testin
 	defer cancel()
 	queue, err := queues.CreateQueue(ctx, &sqs.CreateQueueInput{QueueName: aws.String("original-confirmation-dlq")})
 	require.NoError(t, err)
-	queueARN := broker.GetQueue("original-confirmation-dlq").ARN
+	queueARN := broker.GetQueue("original-confirmation-dlq").arn
 	callback := make(chan error, 1)
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var confirmation map[string]string

@@ -25,6 +25,7 @@ import (
 	fhtypes "github.com/aws/aws-sdk-go-v2/service/firehose/types"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	snstypes "github.com/aws/aws-sdk-go-v2/service/sns/types"
+	"github.com/lyeith/eventbus/internal/devquiescence"
 	"github.com/lyeith/eventbus/internal/messaging"
 	"github.com/lyeith/eventbus/internal/server"
 	"github.com/stretchr/testify/require"
@@ -52,6 +53,10 @@ func TestNativeSNSFirehosePipelineGZIPPartitionsFiltersErrorsRecoveryAndDrain(t 
 	require.NoError(t, manager.SetMetadataExtractor(NewGoJQMetadataExtractor()))
 	t.Cleanup(func() { _ = manager.Shutdown() })
 	broker := messaging.NewBroker("us-east-1", "000000000000", 0)
+	owner := devquiescence.New(manager.DevEvidence, broker.DevEvidence)
+	require.NoError(t, manager.SetDevActivity(owner))
+	require.NoError(t, broker.SetSNSRetryOptions(messaging.SNSRetryOptions{Activity: owner}))
+	t.Cleanup(func() { _ = broker.CloseSNSDeliveries(context.Background()) })
 	broker.SetFirehoseDelivery(manager)
 	emulator := httptest.NewServer(server.New(server.Services{Firehose: NewHandler(manager), Messaging: messaging.NewHandler(broker)}))
 	t.Cleanup(emulator.Close)
@@ -86,19 +91,24 @@ func TestNativeSNSFirehosePipelineGZIPPartitionsFiltersErrorsRecoveryAndDrain(t 
 	publish(second.TopicArn, "filtered", "refused")
 	publish(topic.TopicArn, "not-json", "accepted")
 	publish(second.TopicArn, "not-json", "accepted")
+	require.NoError(t, broker.DrainSNSDeliveries(ctx))
 	snapshot, _ := manager.Snapshot("sdk-pipeline")
 	require.Equal(t, 6, snapshot.BufferedRecords)
+	require.Equal(t, 6, owner.Snapshot().WorkCount, "only the six Firehose records remain")
 	stream := manager.GetStream("sdk-pipeline")
 	require.Error(t, manager.flushBuffer(ctx, stream))
 	snapshot, _ = manager.Snapshot("sdk-pipeline")
 	require.Equal(t, 6, snapshot.BufferedRecords)
 	require.Equal(t, 3, snapshot.PendingObjects)
 	require.NotEmpty(t, snapshot.LastDeliveryError)
+	require.Equal(t, 6, owner.Snapshot().WorkCount, "a failed PUT must keep every record lease")
+	require.NoError(t, manager.DevEvidence(), "retained records have a known owner")
 	keys, err := fixture.list(ctx)
 	require.NoError(t, err)
 	require.Empty(t, keys)
 	available.Store(true)
 	require.NoError(t, manager.flushBuffer(ctx, stream))
+	require.Zero(t, owner.Snapshot().WorkCount)
 	keys, err = fixture.list(ctx)
 	require.NoError(t, err)
 	require.Len(t, keys, 3)
@@ -143,7 +153,13 @@ func TestNativeSNSFirehosePipelineGZIPPartitionsFiltersErrorsRecoveryAndDrain(t 
 	require.Equal(t, 2, errorRecords)
 	publish(topic.TopicArn, north, "accepted")
 	emulator.Close()
+	require.NoError(t, broker.CloseSNSDeliveries(ctx))
+	require.Equal(t, 1, owner.Snapshot().WorkCount)
 	require.NoError(t, manager.ShutdownContext(ctx))
+	held, err := owner.Quiesce(ctx)
+	require.NoError(t, err)
+	require.True(t, held.FixtureSafe)
+	require.Zero(t, held.WorkCount)
 	after, err := fixture.list(ctx)
 	require.NoError(t, err)
 	require.Len(t, after, 4)

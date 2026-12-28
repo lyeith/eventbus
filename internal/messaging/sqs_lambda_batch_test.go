@@ -18,7 +18,7 @@ const testSQSLambdaPayloadLimit = 6 << 20
 func sendSQSLambdaBatchFixture(t *testing.T, broker *Broker, queue *Queue, body, group string) string {
 	t.Helper()
 	input := QueueMessageInput{Body: body, MessageGroupID: group}
-	if queue.Attributes["FifoQueue"] == "true" {
+	if queue.fifo() {
 		input.MessageDeduplicationID = md5Body(body)
 	}
 	result, err := broker.SendQueueMessage(queue, input)
@@ -49,7 +49,7 @@ func TestSQSLambdaBatchReceivesFiveWithNativeMetadata(t *testing.T) {
 		require.Equal(t, ids[index], record.MessageID)
 		require.Equal(t, fmt.Sprintf("message-%d", index), record.Body)
 		require.Equal(t, "aws:sqs", record.EventSource)
-		require.Equal(t, queue.ARN, record.EventSourceARN)
+		require.Equal(t, queue.arn, record.EventSourceARN)
 		require.Equal(t, "1", record.Attributes["ApproximateReceiveCount"])
 		require.NotEmpty(t, record.ReceiptHandle)
 		require.NotEmpty(t, record.Attributes["ApproximateFirstReceiveTimestamp"])
@@ -63,31 +63,33 @@ func TestSQSLambdaBatchByteLimitDoesNotLeaseOrRedriveExcludedTail(t *testing.T) 
 	broker := newTestBroker()
 	queue := broker.CreateQueue("lambda-byte-budget", time.Minute, 0)
 	dead := broker.CreateQueue("lambda-byte-dlq", time.Minute, 0)
-	require.Nil(t, NewHandler(broker).setQueueAttributes(queue, map[string]string{"RedrivePolicy": `{"deadLetterTargetArn":"` + dead.ARN + `","maxReceiveCount":1}`}))
+	require.Nil(t, NewHandler(broker).setQueueAttributes(queue, map[string]string{"RedrivePolicy": `{"deadLetterTargetArn":"` + dead.arn + `","maxReceiveCount":1}`}))
 	body := strings.Repeat("x", (1<<20)-64)
 	var ids []string
 	var visibleAt []time.Time
 	for index := range 10 {
 		ids = append(ids, sendSQSLambdaBatchFixture(t, broker, queue, body, ""))
-		visibleAt = append(visibleAt, queue.messages[index].VisibleAt)
+		withTestQueue(t, broker, queue, func(state *queueState) {
+			visibleAt = append(visibleAt, state.messages[index].VisibleAt)
+		})
 	}
 	event, err := broker.ReceiveSQSLambdaBatchContext(t.Context(), queue, 10, 0, testSQSLambdaPayloadLimit)
 	require.NoError(t, err)
 	require.Len(t, event.Records, 5, "six near-1MiB bodies plus actual metadata exceed the 6MiB invocation limit")
 	requireSQSLambdaBatchPayload(t, event, testSQSLambdaPayloadLimit)
-	queue.mu.Lock()
-	require.Len(t, queue.inFlight, 5)
-	require.Len(t, queue.messages, 5)
-	require.Len(t, queue.receipts, 5, "byte-rejected candidates must not issue receipts")
-	for index, message := range queue.messages {
-		require.Equal(t, ids[index+5], message.ID)
-		require.Zero(t, message.ReceiveCount)
-		require.Empty(t, message.ReceiptHandle)
-		require.True(t, message.ReceivedAt.IsZero())
-		require.True(t, message.FirstReceivedAt.IsZero())
-		require.Equal(t, visibleAt[index+5], message.VisibleAt)
-	}
-	queue.mu.Unlock()
+	withTestQueue(t, broker, queue, func(state *queueState) {
+		require.Len(t, state.inFlight, 5)
+		require.Len(t, state.messages, 5)
+		require.Len(t, state.receipts.entries, 5, "byte-rejected candidates must not issue receipts")
+		for index, message := range state.messages {
+			require.Equal(t, ids[index+5], message.ID)
+			require.Zero(t, message.ReceiveCount)
+			require.Empty(t, message.ReceiptHandle)
+			require.True(t, message.ReceivedAt.IsZero())
+			require.True(t, message.FirstReceivedAt.IsZero())
+			require.Equal(t, visibleAt[index+5], message.VisibleAt)
+		}
+	})
 	broker.RequeueExpired(queue)
 	waiting, flight := broker.QueueDepth(dead)
 	require.Zero(t, waiting, "unreceived tails must not enter a maxReceiveCount=1 DLQ")
@@ -114,13 +116,15 @@ func TestSQSLambdaBatchBudgetCountsEscapingBinaryAttributesAndSeparators(t *test
 		require.NoError(t, err)
 	}
 	prospective := make([]*Message, 2)
-	for index := range 2 {
-		prospective[index] = cloneMessage(queue.messages[index])
-		prospective[index].ReceiptHandle = strings.Repeat("x", 36) // Native UUIDs have the same encoded length.
-		prospective[index].ReceiveCount = 1
-		prospective[index].FirstReceivedAt = time.Now()
-	}
-	encoded, err := json.Marshal(BuildSQSLambdaEvent(prospective, queue.ARN))
+	withTestQueue(t, broker, queue, func(state *queueState) {
+		for index := range prospective {
+			prospective[index] = cloneMessage(state.messages[index])
+			prospective[index].ReceiptHandle = strings.Repeat("x", 36) // Native UUIDs have the same encoded length.
+			prospective[index].ReceiveCount = 1
+			prospective[index].FirstReceivedAt = time.Now()
+		}
+	})
+	encoded, err := json.Marshal(BuildSQSLambdaEvent(prospective, queue.arn))
 	require.NoError(t, err)
 	limit := len(encoded)
 	event, err := broker.ReceiveSQSLambdaBatchContext(t.Context(), queue, 3, 0, limit)
@@ -132,7 +136,10 @@ func TestSQSLambdaBatchBudgetCountsEscapingBinaryAttributesAndSeparators(t *test
 	require.Equal(t, string(actual), event.Payload)
 	require.Contains(t, string(actual), `\u003c\u003e\u0026`)
 	require.Contains(t, string(actual), `"binaryValue":"AAH/"`)
-	require.Zero(t, queue.messages[0].ReceiveCount)
+	withTestQueue(t, broker, queue, func(state *queueState) {
+		require.Len(t, state.messages, 1)
+		require.Zero(t, state.messages[0].ReceiveCount)
+	})
 }
 
 func TestSQSLambdaBatchFIFORejectBlocksTailButAllowsOtherGroups(t *testing.T) {
@@ -147,11 +154,14 @@ func TestSQSLambdaBatchFIFORejectBlocksTailButAllowsOtherGroups(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, event.Records, 2)
 	require.Equal(t, []string{first, other}, []string{event.Records[0].MessageID, event.Records[1].MessageID})
-	require.Equal(t, []string{second, third}, []string{queue.messages[0].ID, queue.messages[1].ID})
-	for _, message := range queue.messages {
-		require.Zero(t, message.ReceiveCount)
-		require.Empty(t, message.ReceiptHandle)
-	}
+	withTestQueue(t, broker, queue, func(state *queueState) {
+		require.Len(t, state.messages, 2)
+		require.Equal(t, []string{second, third}, []string{state.messages[0].ID, state.messages[1].ID})
+		for _, message := range state.messages {
+			require.Zero(t, message.ReceiveCount)
+			require.Empty(t, message.ReceiptHandle)
+		}
+	})
 	blocked, err := broker.ReceiveSQSLambdaBatchContext(t.Context(), queue, 10, 0, testSQSLambdaPayloadLimit)
 	require.NoError(t, err)
 	require.Empty(t, blocked.Records, "another receive cannot enter an already leased FIFO group")
@@ -227,10 +237,13 @@ func TestSQSLambdaBatchCannotFitReturnsWithoutLeaseOrLongPoll(t *testing.T) {
 	require.ErrorIs(t, err, ErrSQSLambdaPayloadTooLarge)
 	require.Empty(t, event.Records)
 	require.NoError(t, ctx.Err(), "eligible oversized record must not repeatedly long poll")
-	require.Zero(t, queue.messages[0].ReceiveCount)
-	require.True(t, queue.messages[0].FirstReceivedAt.IsZero())
-	require.Empty(t, queue.inFlight)
-	require.Empty(t, queue.receipts)
+	withTestQueue(t, broker, queue, func(state *queueState) {
+		require.Len(t, state.messages, 1)
+		require.Zero(t, state.messages[0].ReceiveCount)
+		require.True(t, state.messages[0].FirstReceivedAt.IsZero())
+		require.Empty(t, state.inFlight)
+		require.Empty(t, state.receipts.entries)
+	})
 }
 
 func TestSQSLambdaBatchContextOwnershipBoundsAndOrdinaryReceive(t *testing.T) {
@@ -254,9 +267,12 @@ func TestSQSLambdaBatchContextOwnershipBoundsAndOrdinaryReceive(t *testing.T) {
 	sendSQSLambdaBatchFixture(t, broker, queue, "retained", "")
 	_, err = broker.ReceiveSQSLambdaBatchContext(ctx, queue, 1, 0, testSQSLambdaPayloadLimit)
 	require.ErrorIs(t, err, context.Canceled)
-	require.Zero(t, queue.messages[0].ReceiveCount)
-	broker.DeleteQueue(queue.Name)
-	replacement := broker.CreateQueue(queue.Name, time.Minute, 0)
+	withTestQueue(t, broker, queue, func(state *queueState) {
+		require.Len(t, state.messages, 1)
+		require.Zero(t, state.messages[0].ReceiveCount)
+	})
+	broker.DeleteQueue(queue)
+	replacement := broker.CreateQueue(queue.name, time.Minute, 0)
 	_, err = broker.ReceiveSQSLambdaBatchContext(t.Context(), queue, 1, 0, testSQSLambdaPayloadLimit)
 	require.ErrorIs(t, err, ErrQueueUnavailable)
 	pollCtx, stop := context.WithCancel(t.Context())
@@ -290,9 +306,9 @@ func TestSQSLambdaByteRejectionPreservesNativeReceiveAttemptReplay(t *testing.T)
 	first, failure := broker.receiveSQS(t.Context(), queue, 1, 0, nil, "native-attempt")
 	require.Nil(t, failure)
 	require.Len(t, first, 1)
-	queue.mu.Lock()
-	queue.inFlight[first[0].ReceiptHandle].VisibleAt = time.Now().Add(-time.Second)
-	queue.mu.Unlock()
+	withTestQueue(t, broker, queue, func(state *queueState) {
+		state.inFlight[first[0].ReceiptHandle].VisibleAt = time.Now().Add(-time.Second)
+	})
 	_, err := broker.ReceiveSQSLambdaBatchContext(t.Context(), queue, 1, 0, 100)
 	require.ErrorIs(t, err, ErrSQSLambdaPayloadTooLarge)
 	replayed, failure := broker.receiveSQS(t.Context(), queue, 1, 0, nil, "native-attempt")
@@ -309,14 +325,17 @@ func TestSQSNativeFIFOReceiveDoesNotSkipDelayedTailAfterSelectingGroup(t *testin
 	for _, body := range []string{"A1", "A2", "A3", "B1"} {
 		sendSQSLambdaBatchFixture(t, broker, queue, body, body[:1])
 	}
-	queue.mu.Lock()
-	queue.messages[1].VisibleAt = time.Now().Add(time.Minute)
-	queue.mu.Unlock()
+	withTestQueue(t, broker, queue, func(state *queueState) {
+		state.messages[1].VisibleAt = time.Now().Add(time.Minute)
+	})
 	messages := broker.ReceiveMessages(queue, 10, 0)
 	require.Len(t, messages, 2)
 	require.Equal(t, "A1", messages[0].Body)
 	require.Equal(t, "B1", messages[1].Body)
-	require.Equal(t, "A2", queue.messages[0].Body)
-	require.Equal(t, "A3", queue.messages[1].Body)
-	require.Zero(t, queue.messages[1].ReceiveCount)
+	withTestQueue(t, broker, queue, func(state *queueState) {
+		require.Len(t, state.messages, 2)
+		require.Equal(t, "A2", state.messages[0].Body)
+		require.Equal(t, "A3", state.messages[1].Body)
+		require.Zero(t, state.messages[1].ReceiveCount)
+	})
 }

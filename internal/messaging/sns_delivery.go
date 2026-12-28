@@ -38,7 +38,7 @@ func snsDeliveryAttributes(source map[string]MessageAttribute) map[string]Messag
 	return attributes
 }
 
-func (b *Broker) snsPlanDeliveries(input SNSPublishInput, result SNSPublishResult, subscriptions []*Subscription, topicAttributes map[string]string, publishedAt time.Time, replayed bool) ([]snsPlannedDelivery, []SNSCaptureDelivery) {
+func (b *Broker) snsPlanDeliveries(input SNSPublishInput, result SNSPublishResult, subscriptions []*Subscription, topicPolicy string, publishedAt time.Time, replayed bool) ([]snsPlannedDelivery, []SNSCaptureDelivery) {
 	var protocolMessages map[string]string
 	if input.MessageStructure == "json" {
 		protocolMessages, _ = snsProtocolMessages(input.Message)
@@ -134,7 +134,7 @@ func (b *Broker) snsPlanDeliveries(input SNSPublishInput, result SNSPublishResul
 			}
 			plans = append(plans, plan)
 		case "http", "https":
-			plan.webhook = b.planSNSWebhook(input, result, subscription, body, topicAttributes)
+			plan.webhook = b.planSNSWebhook(input, result, subscription, body, topicPolicy)
 			if plan.webhook != nil {
 				delivery.Status = "scheduled"
 				plans = append(plans, plan)
@@ -273,19 +273,23 @@ func (b *Broker) snsAttempt(ctx context.Context, t *snsDeliveryTask) (failure, e
 }
 
 func (t *snsDeliveryTask) queueInput(queue *Queue) QueueMessageInput {
+	groupID := t.input.MessageGroupID
 	var dedupID string
-	if queue != nil && strings.HasSuffix(queue.Name, ".fifo") {
+	if queue != nil && queue.fifo() {
 		dedupID = t.dedupID
 		if dedupID == "" {
 			dedupID = t.result.MessageID
 		}
+	} else if strings.HasSuffix(t.input.TopicARN, ".fifo") {
+		// A FIFO topic supplies message groups only to FIFO queues.
+		groupID = ""
 	}
 	body := t.plan.body
 	if t.plan.webhook != nil {
 		body = t.plan.webhook.body
 	}
 	return QueueMessageInput{Body: body, Attributes: t.plan.attributes,
-		MessageGroupID: t.input.MessageGroupID, MessageDeduplicationID: dedupID}
+		MessageGroupID: groupID, MessageDeduplicationID: dedupID}
 }
 
 func (b *Broker) snsFailDelivery(t *snsDeliveryTask, cause error) error {

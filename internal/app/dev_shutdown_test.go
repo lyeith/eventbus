@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/lyeith/eventbus/internal/devquiescence"
 	"github.com/stretchr/testify/require"
 )
@@ -65,15 +66,15 @@ func TestDiscardPendingPolicyPrecedesRetainedJoinAndResourceRelease(t *testing.T
 	completeRule, _, err := retained.BeginSource("events.dispatch", "rule")
 	require.NoError(t, err)
 
-	discard := func(name string, release func(error)) func() {
+	discard := func(name string, release *devactivity.Lease) func() {
 		return func() {
 			require.Equal(t, devquiescence.Shutdown, retained.Snapshot().State,
 				"permanent source fence must precede any irreversible discard")
 			order = append(order, name+".discard")
-			release(nil)
+			require.NoError(t, release.Join(nil))
 		}
 	}
-	source := func(name string, release func(error)) contextCloser {
+	source := func(name string, release *devactivity.Lease) contextCloser {
 		return devShutdownAdmissions{
 			contextCloser: contextCloseFunc(func(context.Context) error {
 				require.Zero(t, retained.Snapshot().WorkCount)

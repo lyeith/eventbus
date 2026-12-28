@@ -85,7 +85,7 @@ func TestPerformanceReviewSQSDepth(t *testing.T) {
 				}
 				queue, failure := broker.createSQSQueue(name, attributes, nil)
 				require.Nil(t, failure)
-				t.Cleanup(func() { broker.DeleteQueue(queue.Name) })
+				t.Cleanup(func() { broker.DeleteQueue(queue) })
 				setup := time.Now()
 				model := make([]performanceQueueMessage, 0, depth)
 				for index := range depth {
@@ -128,7 +128,7 @@ func TestPerformanceReviewSQSDepth(t *testing.T) {
 						started = time.Now()
 						marshalMetric := mode + "_marshal_ms"
 						if mode == "native" {
-							event = BuildSQSLambdaEvent(messages, queue.ARN)
+							event = BuildSQSLambdaEvent(messages, queue.arn)
 							marshalMetric = "native_projection_marshal_ms"
 						}
 						payload, err := json.Marshal(event)
@@ -144,7 +144,7 @@ func TestPerformanceReviewSQSDepth(t *testing.T) {
 							require.Equal(t, expected.result.MessageID, record.MessageID)
 							require.Equal(t, expected.input.Body, record.Body)
 							require.Equal(t, "1", record.Attributes["ApproximateReceiveCount"])
-							require.Equal(t, queue.ARN, record.EventSourceARN)
+							require.Equal(t, queue.arn, record.EventSourceARN)
 							require.Equal(t, expected.input.MessageGroupID, record.Attributes["MessageGroupId"])
 							require.Equal(t, expected.result.SequenceNumber, record.Attributes["SequenceNumber"])
 							require.Equal(t, expected.result.MD5OfMessageBody, record.MD5OfBody)
@@ -244,17 +244,17 @@ func newPerformanceSNSFixture(t *testing.T, topics, subscribers int, durable boo
 		fixture.topics = append(fixture.topics, topic)
 		for subscriber := range subscribers {
 			queue := fixture.broker.CreateQueue(fmt.Sprintf("destination-%d-%d", index, subscriber), time.Hour, 0)
-			_, err := fixture.broker.Subscribe(topic.ARN, "sqs", queue.ARN, nil)
+			_, err := fixture.broker.Subscribe(topic.arn, "sqs", queue.arn, nil)
 			require.NoError(t, err)
-			fixture.destinations[topic.ARN] = append(fixture.destinations[topic.ARN], queue)
-			t.Cleanup(func() { fixture.broker.DeleteQueue(queue.Name) })
+			fixture.destinations[topic.arn] = append(fixture.destinations[topic.arn], queue)
+			t.Cleanup(func() { fixture.broker.DeleteQueue(queue) })
 		}
 	}
 	return fixture
 }
 
 func (fixture *performanceSNSFixture) publish(index, topic int) performanceSNSPublication {
-	publication := performanceSNSPublication{topicARN: fixture.topics[topic].ARN, requestID: fmt.Sprintf("publication-%d", index), message: fmt.Sprintf("%08d:%s", index, strings.Repeat("x", 1015))}
+	publication := performanceSNSPublication{topicARN: fixture.topics[topic].arn, requestID: fmt.Sprintf("publication-%d", index), message: fmt.Sprintf("%08d:%s", index, strings.Repeat("x", 1015))}
 	input := SNSPublishInput{TopicARN: publication.topicARN, RequestID: publication.requestID, Message: publication.message, Attributes: map[string]MessageAttribute{"control": {DataType: "String", StringValue: "local-only"}}}
 	started := time.Now()
 	publication.result, publication.err = fixture.broker.PublishSNS(input)
@@ -336,7 +336,7 @@ func (fixture *performanceSNSFixture) verify(t *testing.T, publications []perfor
 		require.Len(t, record.Deliveries, len(fixture.destinations[publication.topicARN]))
 		endpoints := map[string]bool{}
 		for _, queue := range fixture.destinations[publication.topicARN] {
-			endpoints[queue.ARN] = true
+			endpoints[queue.arn] = true
 		}
 		for _, delivery := range record.Deliveries {
 			require.Equal(t, "sqs", delivery.Protocol)

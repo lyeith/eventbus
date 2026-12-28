@@ -93,7 +93,7 @@ func TestSSMStoreVersionsRetentionAndSealedSnapshots(t *testing.T) {
 	latest, err = store.GetParameter("/versions")
 	require.NoError(t, err)
 	require.Equal(t, "value-105", latest.Value)
-	for _, stored := range store.parameters["/versions"] {
+	for _, stored := range store.parameters["/versions"].versions {
 		require.Empty(t, stored.parameter.Value, "SecureString plaintext must not be retained in stored records")
 		require.NotEmpty(t, stored.sealedValue)
 	}
@@ -101,4 +101,74 @@ func TestSSMStoreVersionsRetentionAndSealedSnapshots(t *testing.T) {
 	require.False(t, store.DeleteParameterIfExists("/versions"))
 	_, err = store.GetParameterValue("/versions", 6, true)
 	require.ErrorIs(t, err, errParameterNotFound)
+}
+
+func TestSSMStoreRejectsEmptyHierarchyLevel(t *testing.T) {
+	store := NewSSMStore()
+	_, err := store.PutParameterValue(SSMParameter{Name: "//app/item", Value: "refused"}, true)
+	require.Error(t, err)
+	require.Empty(t, store.GetParametersByPath("/"))
+}
+
+func TestSSMStoreNameOwnership(t *testing.T) {
+	store := NewSSMStore()
+	const padded = "  /app/item  "
+	require.NoError(t, store.PutParameter(padded, "first", "String", false))
+	require.NoError(t, store.PutParameter("/app/item", "second", "", true))
+	first, err := store.GetParameterValue(padded, 1, false)
+	require.NoError(t, err)
+	require.Equal(t, "first", first.Value)
+	last, err := store.GetParameter(padded)
+	require.NoError(t, err)
+	require.Equal(t, "/app/item", last.Name)
+	require.Equal(t, "second", last.Value)
+	require.False(t, store.DeleteParameterIfExists("//app/item"))
+	require.True(t, store.DeleteParameterIfExists(padded))
+	require.Empty(t, store.GetParametersByPath("/"))
+}
+
+func TestSSMStorePathOwnership(t *testing.T) {
+	store := NewSSMStore()
+	require.NoError(t, store.PutParameter("/app/item", "first", "String", false))
+	fixtures := store.GetParametersByPath("  /app/  ")
+	require.Len(t, fixtures, 1)
+	page, next, err := store.ListParametersByPath("  /app/  ", false, false, 1, "")
+	require.NoError(t, err)
+	require.Empty(t, next)
+	require.Equal(t, fixtures, page)
+}
+
+func TestSSMHistoryAcrossRetentionWindows(t *testing.T) {
+	store := NewSSMStore()
+	const name = "/app/item"
+	for i := 1; i <= 351; i++ {
+		result, err := store.PutParameterValue(SSMParameter{Name: name, Value: fmt.Sprint(i)}, true)
+		require.NoError(t, err)
+		require.Equal(t, int64(i), result.Version)
+		latest, err := store.GetParameter(name)
+		require.NoError(t, err)
+		require.Equal(t, *result, *latest)
+		require.Equal(t, *result, *store.GetParametersByPath("/app")[0])
+		if i > 100 {
+			_, err := store.GetParameterValue(name, int64(i-100), false)
+			require.ErrorIs(t, err, errParameterVersionNotFound)
+			oldest, err := store.GetParameterValue(name, int64(i-99), false)
+			require.NoError(t, err)
+			require.Equal(t, fmt.Sprint(i-99), oldest.Value)
+		}
+		_, err = store.GetParameterValue(name, int64(i+1), false)
+		require.ErrorIs(t, err, errParameterVersionNotFound)
+	}
+	for i := 252; i <= 351; i++ {
+		version, err := store.GetParameterValue(name, int64(i), false)
+		require.NoError(t, err)
+		require.Equal(t, fmt.Sprint(i), version.Value)
+	}
+	require.True(t, store.DeleteParameterIfExists(name))
+	require.NoError(t, store.PutParameter(name, "new", "String", false))
+	fresh, err := store.GetParameter(name)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), fresh.Version)
+	_, err = store.GetParameterValue(name, 351, false)
+	require.ErrorIs(t, err, errParameterVersionNotFound)
 }

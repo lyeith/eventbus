@@ -40,7 +40,7 @@ func TestAcknowledgedBuffersReleaseReferencesWithoutDroppingRetainedRecords(t *t
 	require.NoError(t, err)
 	stream.buffer[0].arrived = time.Now().Add(-61 * time.Second)
 	originalBacking := stream.buffer[:cap(stream.buffer)]
-	require.NoError(t, manager.flushReady(t.Context(), stream, false))
+	require.NoError(t, manager.flush(t.Context(), stream, flushScheduled))
 	require.Len(t, stream.buffer, 1, "unselected partition remains admitted")
 	require.Equal(t, south, stream.buffer[0].source)
 	for _, record := range originalBacking[len(stream.buffer):] {

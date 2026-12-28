@@ -52,14 +52,10 @@ func retainedCleanupInvocations(owner *devquiescence.Coordinator, functions *lam
 			devquiescence.WriteAdmissionError(w, r, err)
 			return
 		}
-		defer func() {
-			if value := recover(); value != nil {
-				complete(devquiescence.ErrEvidence)
-				panic(value)
-			}
-			complete(nil)
-		}()
-		router.ServeHTTP(w, r)
+		complete.Run(func() error {
+			router.ServeHTTP(w, r)
+			return nil
+		})
 	}), nil
 }
 

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/lyeith/eventbus/internal/devcapture"
 )
 
@@ -67,12 +68,12 @@ func TestDevAsyncShutdownCancelsEligibleAndFuturePendingOnce(t *testing.T) {
 		for _, delay := range []time.Duration{0, time.Hour} {
 			service, task := shutdownOwner(t, state, 1, time.Now().Add(delay), nil)
 			releases := 0
-			task.release = func(err error) {
+			task.lease = devactivity.NewLease(func(err error) {
 				if err != nil {
 					t.Errorf("intentional discard dirtied ownership:%v", err)
 				}
 				releases++
-			}
+			})
 			service.DevDiscardPendingAsync()
 			service.DevDiscardPendingAsync()
 			claimed, wake, _, stopped := service.pollAsync()

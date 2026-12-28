@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/lyeith/eventbus/internal/devactivity"
+	"github.com/lyeith/eventbus/internal/lifecycle"
 )
 
 // devDelivery owns optional retained-suite observation and force flushing.
@@ -16,7 +17,7 @@ import (
 type devDelivery struct {
 	activity         devactivity.Activity
 	mu               sync.Mutex
-	forcing, aborted bool
+	forcing          bool
 	leases, attempts int
 	evidence         error
 	changed          chan struct{}
@@ -26,33 +27,66 @@ type devDelivery struct {
 	forceDone        chan struct{}
 	abortContext     context.Context
 	abortCancel      context.CancelFunc
-	abortDone        chan struct{}
-	abortResult      error
+	abort            *lifecycle.Completion
 }
 
 type devForceContextKey struct{}
 
-type devRecordLease struct {
-	owner    *devDelivery
-	complete func(error)
-	once     sync.Once
+func (owner *devDelivery) finishRecord(observer *devactivity.Lease, err error) {
+	owner.mu.Lock()
+	owner.leases--
+	if err != nil && owner.evidence == nil {
+		owner.evidence = err
+	}
+	owner.signalLocked()
+	owner.mu.Unlock()
+
+	// The observer may block or unwind. Keep abort waits independent of it
+	// and retain the first failure before propagating any interruption.
+	var interrupted error
+	defer func() {
+		if interrupted != nil {
+			owner.mu.Lock()
+			if owner.evidence == nil {
+				owner.evidence = interrupted
+			}
+			owner.mu.Unlock()
+		}
+	}()
+	observer.Release(err, &interrupted)
 }
 
-func (lease *devRecordLease) finish(err error) {
-	if lease == nil {
+// Keep the stream and force workers alive through interrupted observer
+// releases. One join covers every acknowledgment in this delivery attempt.
+// Explicit shutdown and delete still propagate the original caller's exit.
+func finishDeliveredLeases(leases []*devactivity.Lease, mode flushMode) error {
+	if len(leases) == 0 {
+		return nil
+	}
+	if mode == flushFinal {
+		finishDevLeases(leases, nil)
+		return nil
+	}
+	return devactivity.NewLease(func(err error) { finishDevLeases(leases, err) }).Join(nil)
+}
+
+// An interrupted observer must not strand sibling records. Only unwinding
+// installs individual defers so another interruption cannot skip a release.
+func finishDevLeases(leases []*devactivity.Lease, err error) {
+	if len(leases) == 0 {
 		return
 	}
-	lease.once.Do(func() {
-		owner := lease.owner
-		owner.mu.Lock()
-		owner.leases--
-		if err != nil && owner.evidence == nil {
-			owner.evidence = err
+	var interrupted error
+	defer func() {
+		for i := len(leases) - 1; i >= 0; i-- {
+			defer leases[i].Release(err, &interrupted)
 		}
-		owner.signalLocked()
-		owner.mu.Unlock()
-		lease.complete(err)
-	})
+	}()
+	for len(leases) > 0 {
+		lease := leases[0]
+		leases = leases[1:]
+		lease.Release(err, &interrupted)
+	}
 }
 
 func (owner *devDelivery) signalLocked() {
@@ -60,22 +94,22 @@ func (owner *devDelivery) signalLocked() {
 	owner.changed = make(chan struct{})
 }
 
-func (owner *devDelivery) beginRecord(recordID string) (*devRecordLease, error) {
+func (owner *devDelivery) beginRecord(recordID string) (*devactivity.Lease, error) {
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
-	if owner.aborted {
+	if owner.abort != nil {
 		return nil, errors.New("Firehose delivery owner was aborted")
 	}
-	complete, err := owner.activity.BeginActivity("firehose.record", recordID)
+	observer, err := owner.activity.BeginActivity("firehose.record", recordID)
 	if err != nil {
 		return nil, err
 	}
-	if complete == nil {
+	if observer == nil {
 		return nil, errors.New("Firehose activity observer refused ownership")
 	}
 	owner.leases++
 	owner.signalLocked()
-	return &devRecordLease{owner: owner, complete: complete}, nil
+	return devactivity.NewLease(func(err error) { owner.finishRecord(observer, err) }), nil
 }
 
 // SetDevActivity configures optional development ownership before streams exist.
@@ -83,7 +117,7 @@ func (owner *devDelivery) beginRecord(recordID string) (*devRecordLease, error) 
 func (fm *FirehoseManager) SetDevActivity(activity devactivity.Activity) error {
 	fm.mu.Lock()
 	defer fm.mu.Unlock()
-	if fm.stopping || len(fm.streams) != 0 || fm.dev != nil {
+	if fm.shutdown != nil || len(fm.streams) != 0 || fm.dev != nil {
 		return errors.New("Firehose development activity must be configured before stream creation")
 	}
 	if activity == nil {
@@ -103,7 +137,7 @@ func (fm *FirehoseManager) SetDevActivity(activity devactivity.Activity) error {
 	fm.dev = &devDelivery{
 		activity: activity, changed: make(chan struct{}), wake: make(chan struct{}, 1),
 		forceContext: forceContext, forceCancel: forceCancel, forceDone: make(chan struct{}),
-		abortContext: abortContext, abortCancel: abortCancel, abortDone: make(chan struct{}),
+		abortContext: abortContext, abortCancel: abortCancel,
 	}
 	fm.dev.forceContext = context.WithValue(forceContext, devForceContextKey{}, fm.dev)
 	go fm.devForceLoop(fm.dev)
@@ -124,13 +158,13 @@ func (fm *FirehoseManager) devOwner() (*devDelivery, error) {
 func (fm *FirehoseManager) DevBeginDrain() error {
 	fm.mu.RLock()
 	defer fm.mu.RUnlock()
-	if fm.dev == nil || fm.stopping {
+	if fm.dev == nil || fm.shutdown != nil {
 		return errors.New("Firehose development delivery is unavailable")
 	}
 	owner := fm.dev
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
-	if owner.aborted || owner.evidence != nil {
+	if owner.abort != nil || owner.evidence != nil {
 		return errors.Join(errors.New("Firehose development delivery is unavailable"), owner.evidence)
 	}
 	owner.forcing = true
@@ -145,13 +179,13 @@ func (fm *FirehoseManager) DevBeginDrain() error {
 func (fm *FirehoseManager) DevResume() error {
 	fm.mu.RLock()
 	defer fm.mu.RUnlock()
-	if fm.dev == nil || fm.stopping {
+	if fm.dev == nil || fm.shutdown != nil {
 		return errors.New("Firehose development delivery is unavailable")
 	}
 	owner := fm.dev
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
-	if owner.aborted || owner.evidence != nil || owner.leases != 0 {
+	if owner.abort != nil || owner.evidence != nil || owner.leases != 0 {
 		return errors.Join(errors.New("Firehose delivery ownership is not settled"), owner.evidence)
 	}
 	owner.forcing = false
@@ -171,7 +205,7 @@ func (fm *FirehoseManager) DevEvidence() error {
 	if owner.evidence != nil {
 		return owner.evidence
 	}
-	if owner.aborted {
+	if owner.abort != nil {
 		return errors.New("Firehose delivery owner was aborted")
 	}
 	return nil
@@ -189,7 +223,7 @@ func (fm *FirehoseManager) devForceLoop(owner *devDelivery) {
 		case <-ticker.C:
 		}
 		owner.mu.Lock()
-		forcing := owner.forcing && !owner.aborted
+		forcing := owner.forcing && owner.abort == nil
 		owner.mu.Unlock()
 		if !forcing || owner.forceContext.Err() != nil {
 			continue
@@ -202,7 +236,7 @@ func (fm *FirehoseManager) devForceLoop(owner *devDelivery) {
 		fm.mu.RUnlock()
 		for _, stream := range streams {
 			owner.mu.Lock()
-			forcing = owner.forcing && !owner.aborted
+			forcing = owner.forcing && owner.abort == nil
 			owner.mu.Unlock()
 			if !forcing || owner.forceContext.Err() != nil {
 				break
@@ -213,7 +247,7 @@ func (fm *FirehoseManager) devForceLoop(owner *devDelivery) {
 			if hasRecords {
 				// Includes failed DELETING streams whose native worker has joined.
 				// Transient errors retain the original object and its record leases.
-				_ = fm.flush(owner.forceContext, stream, flushOptions{forceBuffer: true})
+				_ = fm.flush(owner.forceContext, stream, flushDrain)
 			}
 		}
 	}
@@ -227,7 +261,7 @@ func (fm *FirehoseManager) devAttempt(ctx context.Context) (context.Context, fun
 		return ctx, func() {}, nil
 	}
 	owner.mu.Lock()
-	if owner.aborted {
+	if owner.abort != nil {
 		owner.mu.Unlock()
 		return ctx, nil, errors.New("Firehose delivery owner was aborted")
 	}
@@ -260,12 +294,7 @@ func (fm *FirehoseManager) devStopForce(ctx context.Context) error {
 		return nil
 	}
 	fm.dev.forceCancel()
-	select {
-	case <-fm.dev.forceDone:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return lifecycle.Wait(ctx, fm.dev.forceDone)
 }
 
 // DevAbortJoin irreversibly stops admission and cancels delivery owners. A wait
@@ -279,35 +308,27 @@ func (fm *FirehoseManager) DevAbortJoin(ctx context.Context) error {
 		return errors.New("Firehose development activity is not configured")
 	}
 	owner.mu.Lock()
-	if !owner.aborted {
-		owner.aborted = true
+	if owner.abort == nil {
+		owner.abort = lifecycle.NewCompletion()
 		owner.forcing = false
-		closeManager := !fm.stopping
-		fm.stopping = true
-		streams := make([]*DeliveryStream, 0, len(fm.streams))
-		for _, stream := range fm.streams {
-			stream.cancel()
-			streams = append(streams, stream)
+		// If abort stops admission it also owns the manager result. A prior
+		// shutdown keeps its own terminal result through this separate join.
+		if fm.shutdown == nil {
+			fm.shutdown = owner.abort
 		}
+		streams := fm.stopStreamsLocked()
 		owner.forceCancel()
 		owner.abortCancel()
 		owner.signalLocked()
-		go fm.devJoinAbort(owner, streams, closeManager)
+		owner.abort.Start(func() error { return fm.devJoinAbort(owner, streams) })
 	}
+	abort := owner.abort
 	owner.mu.Unlock()
 	fm.mu.Unlock()
-	select {
-	case <-owner.abortDone:
-		owner.mu.Lock()
-		result := owner.abortResult
-		owner.mu.Unlock()
-		return result
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return abort.Wait(ctx)
 }
 
-func (fm *FirehoseManager) devJoinAbort(owner *devDelivery, streams []*DeliveryStream, closeManager bool) {
+func (fm *FirehoseManager) devJoinAbort(owner *devDelivery, streams []*DeliveryStream) error {
 	for _, stream := range streams {
 		<-stream.done
 	}
@@ -320,7 +341,7 @@ func (fm *FirehoseManager) devJoinAbort(owner *devDelivery, streams []*DeliveryS
 		owner.mu.Lock()
 	}
 	owner.mu.Unlock()
-	var leases []*devRecordLease
+	var leases []*devactivity.Lease
 	for _, stream := range streams {
 		stream.mu.Lock()
 		for _, record := range stream.buffer {
@@ -341,19 +362,7 @@ func (fm *FirehoseManager) devJoinAbort(owner *devDelivery, streams []*DeliveryS
 	if len(leases) != 0 {
 		result = fmt.Errorf("Firehose aborted delivery of %d retained records after joining all attempts", len(leases))
 	}
-	for _, lease := range leases {
-		lease.finish(result)
-	}
-	fm.httpClient.CloseIdleConnections()
-	owner.mu.Lock()
-	owner.abortResult = result
-	owner.signalLocked()
-	owner.mu.Unlock()
-	if closeManager {
-		fm.mu.Lock()
-		fm.shutdownErr = result
-		close(fm.done)
-		fm.mu.Unlock()
-	}
-	close(owner.abortDone)
+	defer fm.httpClient.CloseIdleConnections()
+	finishDevLeases(leases, result)
+	return result
 }

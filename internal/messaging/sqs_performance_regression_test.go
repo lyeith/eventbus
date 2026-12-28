@@ -24,7 +24,7 @@ func queuePerformanceRegressionFixture(t *testing.T, broker *Broker, name string
 func queuePerformanceRegressionSend(t *testing.T, broker *Broker, queue *Queue, body, group string, delay int) QueueSendResult {
 	t.Helper()
 	input := QueueMessageInput{Body: body, MessageGroupID: group}
-	if group != "" && strings.HasSuffix(queue.Name, ".fifo") {
+	if group != "" && queue.fifo() {
 		input.MessageDeduplicationID = body
 	}
 	if delay != 0 {
@@ -109,63 +109,62 @@ func TestReceiveCompactionPreservesDelayedAndByteRejectedMessages(t *testing.T) 
 				selectedID, receipt = event.Records[0].MessageID, event.Records[0].ReceiptHandle
 				require.Equal(t, ready.MessageID, selectedID)
 			}
-			queue.mu.Lock()
-			var remaining []*Message
-			for _, message := range queue.messages {
-				remaining = append(remaining, cloneMessage(message))
-			}
-			var owned *Message
-			if message := queue.inFlight[receipt]; message != nil {
-				owned = cloneMessage(message)
-			}
-			queue.mu.Unlock()
-			require.NotNil(t, owned, "selected receipt must retain its original native owner")
-			require.Len(t, remaining, 3)
-			require.Equal(t, delayed.MessageID, remaining[0].ID)
-			require.Equal(t, tail.MessageID, remaining[2].ID)
+			nextID := large.MessageID
 			if mode == "native" {
-				require.Equal(t, ready.MessageID, remaining[1].ID)
-				require.Equal(t, strings.Repeat("x", 4096), owned.Body, "returned snapshots cannot mutate native ownership")
-			} else {
-				require.Equal(t, large.MessageID, remaining[1].ID)
+				nextID = ready.MessageID
 			}
-			for _, message := range remaining {
-				require.Zero(t, message.ReceiveCount)
-				require.Empty(t, message.ReceiptHandle)
-				require.True(t, message.FirstReceivedAt.IsZero())
-			}
+			withTestQueue(t, broker, queue, func(state *queueState) {
+				owned := state.inFlight[receipt]
+				require.NotNil(t, owned, "selected receipt must retain its original native owner")
+				if mode == "native" {
+					require.Equal(t, strings.Repeat("x", 4096), owned.Body, "returned snapshots cannot mutate native ownership")
+				}
+				require.Len(t, state.messages, 3)
+				require.Equal(t, delayed.MessageID, state.messages[0].ID)
+				require.Equal(t, nextID, state.messages[1].ID)
+				require.Equal(t, tail.MessageID, state.messages[2].ID)
+				for _, message := range state.messages {
+					require.Zero(t, message.ReceiveCount)
+					require.Empty(t, message.ReceiptHandle)
+					require.True(t, message.FirstReceivedAt.IsZero())
+				}
+			})
 			require.True(t, broker.DeleteMessage(queue, receipt))
 			messages, err := broker.ReceiveMessagesContext(context.Background(), queue, 10, 0)
 			require.NoError(t, err)
 			require.Len(t, messages, 2)
-			require.Equal(t, remaining[1].ID, messages[0].ID)
+			require.Equal(t, nextID, messages[0].ID)
 			require.Equal(t, tail.MessageID, messages[1].ID)
 			for _, message := range messages {
 				require.True(t, broker.DeleteMessage(queue, message.ReceiptHandle))
 			}
-			queue.mu.Lock()
-			remaining = nil
-			for _, message := range queue.messages {
-				remaining = append(remaining, cloneMessage(message))
-			}
-			queue.mu.Unlock()
-			require.Len(t, remaining, 1)
-			require.Equal(t, delayed.MessageID, remaining[0].ID)
-			require.Empty(t, remaining[0].ReceiptHandle)
-			require.Zero(t, remaining[0].ReceiveCount)
+			withTestQueue(t, broker, queue, func(state *queueState) {
+				require.Len(t, state.messages, 1)
+				require.Equal(t, delayed.MessageID, state.messages[0].ID)
+				require.Empty(t, state.messages[0].ReceiptHandle)
+				require.Zero(t, state.messages[0].ReceiveCount)
+			})
 		})
 	}
 }
 
-func TestStandardFairGroupCompactionPreservesDelayedFrontAndTenantOrder(t *testing.T) {
+func TestStandardFairGroupCompactionPreservesDelayedMessage(t *testing.T) {
 	broker := NewBroker("us-east-1", "123456789012", 0)
 	queue := queuePerformanceRegressionFixture(t, broker, "fair-compaction")
 	delayed := queuePerformanceRegressionSend(t, broker, queue, "A-delayed", "A", 60)
+	for range 30 {
+		queuePerformanceRegressionSend(t, broker, queue, "A-active", "A", 0)
+	}
+	for range 3 {
+		messages, err := broker.ReceiveMessagesContext(t.Context(), queue, 10, 0)
+		require.NoError(t, err)
+		require.Len(t, messages, 10)
+	}
 	var sent []QueueSendResult
-	for _, body := range []string{"A-ready", "B-ready", "A-tail", "C-ready"} {
+	for _, body := range []string{"A-tail", "B-ready", "C-ready"} {
 		sent = append(sent, queuePerformanceRegressionSend(t, broker, queue, body, body[:1], 0))
 	}
-	for _, index := range []int{0, 1, 3, 2} {
+	for _, index := range []int{1, 2, 0} {
 		messages, err := broker.ReceiveMessagesContext(context.Background(), queue, 1, 0)
 		require.NoError(t, err)
 		require.Len(t, messages, 1)
@@ -176,15 +175,11 @@ func TestStandardFairGroupCompactionPreservesDelayedFrontAndTenantOrder(t *testi
 	messages, err := broker.ReceiveMessagesContext(context.Background(), queue, 10, 0)
 	require.NoError(t, err)
 	require.Empty(t, messages)
-	queue.mu.Lock()
-	var remaining []*Message
-	for _, message := range queue.messages {
-		remaining = append(remaining, cloneMessage(message))
-	}
-	queue.mu.Unlock()
-	require.Len(t, remaining, 1)
-	require.Equal(t, delayed.MessageID, remaining[0].ID)
-	require.Zero(t, remaining[0].ReceiveCount)
+	withTestQueue(t, broker, queue, func(state *queueState) {
+		require.Len(t, state.messages, 1)
+		require.Equal(t, delayed.MessageID, state.messages[0].ID)
+		require.Zero(t, state.messages[0].ReceiveCount)
+	})
 }
 
 func TestFIFOTransferAppendsDestinationSequenceAfterExistingWaitingMessages(t *testing.T) {

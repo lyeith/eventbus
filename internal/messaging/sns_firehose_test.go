@@ -30,14 +30,14 @@ func TestSNSFirehosePortAppliesFiltersAndNativeRawOrEnvelope(t *testing.T) {
 			broker.SetFirehoseDelivery(delivery)
 			topic := broker.CreateTopic("native")
 			endpoint := "arn:aws:firehose:us-east-1:000000000000:deliverystream/native"
-			_, err := broker.subscribeSNS(topic.ARN, "firehose", endpoint, map[string]string{"SubscriptionRoleArn": "arn:aws:iam::000000000000:role/sns-firehose", "RawMessageDelivery": raw, "FilterPolicy": `{"kind":["accepted"]}`}, "")
+			_, err := broker.subscribeSNS(topic.arn, "firehose", endpoint, map[string]string{"SubscriptionRoleArn": "arn:aws:iam::000000000000:role/sns-firehose", "RawMessageDelivery": raw, "FilterPolicy": `{"kind":["accepted"]}`}, "")
 			require.NoError(t, err)
 			attrs := map[string]MessageAttribute{"kind": {DataType: "String", StringValue: "refused"}}
-			_, err = broker.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Message: `{"id":1}`, Attributes: attrs})
+			_, err = broker.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Message: `{"id":1}`, Attributes: attrs})
 			require.NoError(t, err)
 			require.Empty(t, delivery.records)
 			attrs["kind"] = MessageAttribute{DataType: "String", StringValue: "accepted"}
-			result, err := broker.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Message: `{"id":2}`, Attributes: attrs})
+			result, err := broker.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Message: `{"id":2}`, Attributes: attrs})
 			require.NoError(t, err)
 			require.Equal(t, endpoint, delivery.arn)
 			require.Len(t, delivery.records, 1)
@@ -48,7 +48,7 @@ func TestSNSFirehosePortAppliesFiltersAndNativeRawOrEnvelope(t *testing.T) {
 				require.NoError(t, json.Unmarshal(delivery.records[0], &envelope))
 				require.Equal(t, "Notification", envelope["Type"])
 				require.Equal(t, result.MessageID, envelope["MessageId"])
-				require.Equal(t, topic.ARN, envelope["TopicArn"])
+				require.Equal(t, topic.arn, envelope["TopicArn"])
 				require.Equal(t, `{"id":2}`, envelope["Message"])
 				require.Contains(t, envelope, "MessageAttributes")
 			}
@@ -64,9 +64,9 @@ func TestSNSFirehoseAdmissionFailureUsesExistingOutcomeCaptureAndRedrive(t *test
 	broker.SetSNSCapture(NewSNSCapture(&capture))
 	topic := broker.CreateTopic("native")
 	queue := broker.CreateQueue("deadletters", 0, 0)
-	_, err := broker.subscribeSNS(topic.ARN, "firehose", "arn:aws:firehose:us-east-1:000000000000:deliverystream/native", map[string]string{"SubscriptionRoleArn": "arn:aws:iam::000000000000:role/sns-firehose", "RawMessageDelivery": "true", "RedrivePolicy": `{"deadLetterTargetArn":"` + queue.ARN + `"}`}, "")
+	_, err := broker.subscribeSNS(topic.arn, "firehose", "arn:aws:firehose:us-east-1:000000000000:deliverystream/native", map[string]string{"SubscriptionRoleArn": "arn:aws:iam::000000000000:role/sns-firehose", "RawMessageDelivery": "true", "RedrivePolicy": `{"deadLetterTargetArn":"` + queue.arn + `"}`}, "")
 	require.NoError(t, err)
-	result, err := broker.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Message: "original"})
+	result, err := broker.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Message: "original"})
 	require.NoError(t, err)
 	require.NotEmpty(t, result.MessageID)
 	messages := broker.ReceiveMessages(queue, 1, 0)
@@ -85,14 +85,14 @@ func TestSNSFirehoseRejectsForeignMalformedEndpointsRolesAndFIFO(t *testing.T) {
 	topic := broker.CreateTopic("native")
 	role := "arn:aws:iam::000000000000:role/sns-firehose"
 	for _, endpoint := range []string{"arn:aws:firehose:us-west-2:000000000000:deliverystream/native", "arn:aws:firehose:us-east-1:111111111111:deliverystream/native", "arn:aws:firehose:us-east-1:000000000000:native", "arn:aws:firehose:us-east-1:000000000000:deliverystream/bad/name"} {
-		_, err := broker.subscribeSNS(topic.ARN, "firehose", endpoint, map[string]string{"SubscriptionRoleArn": role}, "")
+		_, err := broker.subscribeSNS(topic.arn, "firehose", endpoint, map[string]string{"SubscriptionRoleArn": role}, "")
 		require.Error(t, err)
 	}
 	for _, role := range []string{"", "arn:aws:iam::x:role/native", "arn:aws:iam::000000000000:user/native"} {
-		_, err := broker.subscribeSNS(topic.ARN, "firehose", "arn:aws:firehose:us-east-1:000000000000:deliverystream/native", map[string]string{"SubscriptionRoleArn": role}, "")
+		_, err := broker.subscribeSNS(topic.arn, "firehose", "arn:aws:firehose:us-east-1:000000000000:deliverystream/native", map[string]string{"SubscriptionRoleArn": role}, "")
 		require.Error(t, err)
 	}
 	fifo := broker.CreateTopic("native.fifo")
-	_, err := broker.subscribeSNS(fifo.ARN, "firehose", "arn:aws:firehose:us-east-1:000000000000:deliverystream/native", map[string]string{"SubscriptionRoleArn": role}, "")
+	_, err := broker.subscribeSNS(fifo.arn, "firehose", "arn:aws:firehose:us-east-1:000000000000:deliverystream/native", map[string]string{"SubscriptionRoleArn": role}, "")
 	require.Error(t, err)
 }

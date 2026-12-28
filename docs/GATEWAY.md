@@ -60,8 +60,12 @@ retained in native events under the API mapping rules above; incoming paths are
 not cleaned or redirected. A greedy parameter still requires a nonempty child
 path, so `/docs/{proxy+}` alone does not match `/docs/`. Dot segments and empty
 interior segments remain invalid, and greedy parameters must be terminal.
-Full method/path matches precede greedy matches, then `$default`; static segments
-precede named parameters within each class. The [AWS route reference](https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-develop-routes.html)
+Full matches precede greedy matches, followed by `$default`. Static segments
+precede named parameters within each class. For paths of equal specificity,
+an exact method wins over `ANY` regardless of declaration order. For example,
+`ANY /books/new` beats `GET /books/{id}` for `GET /books/new`, and
+`GET /books/{id}` beats `ANY /books/{name}` for `GET /books/42`.
+The [AWS route reference](https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-develop-routes.html)
 defines this precedence but does not specify trailing-slash equivalence. Literal
 slash matching is covered locally; a live AWS parity result is not claimed.
 
@@ -84,6 +88,9 @@ components still fail before invocation. Readiness uses the same boundary rule.
 HTTP_PROXY substitutions retain raw path-capture provenance, including renamed
 and greedy captures. Captured text cannot become another template placeholder.
 Explicit recipe-owned mappings keep their existing multi-segment behavior.
+The listener and upstream URI retain encoded separators even beside raw
+Unicode or braces. An escaped placeholder such as `%7Bid%7D` in a recipe
+binds the same way as `{id}`.
 Original query bytes pass through when no recipe query override is selected.
 
 AWS documents [decoded backend parameters and route precedence](https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-develop-routes.html)
@@ -96,7 +103,8 @@ Live AWS normalization parity remains unverified. Applications still own
 their component-boundary decisions.
 
 A native `$default` route is expressed as `route_key: $default`, `method: ANY`
-and `path: /{proxy+}`. The `$default` stage is supported independently.
+and `path: /{proxy+}`. This is a fallback with no path captures. It cannot
+supply `method.request.path.proxy`. The `$default` stage is independent.
 
 Authorizer and integration formats are independent. Omitting authorizer
 `payload_format_version` preserves the existing REST REQUEST event. Selecting
@@ -370,6 +378,12 @@ binary bytes. Only 2.0 applies response inference. FunctionError, malformed or
 oversized results produce 502, Invoke failure 500, timeout 504 and oversized
 input 413; they never produce a fabricated successful application response.
 
+Format 2.0 treats JSON without the exact `statusCode` key as application
+data. In an explicit envelope use the exact spelling of reserved fields.
+A case variant, a null header value or a null entry in a header or cookie
+list fails with 502 before any application headers are sent. Optional
+containers such as `headers` may still be null.
+
 For local execution-capacity failures, optional
 [private Lambda diagnostics](LAMBDA.md#private-invocation-diagnostics) identify
 the native 429 as `admission_error` on the exact `not_started` request.
@@ -381,6 +395,19 @@ HTTP_PROXY retains streaming and upgrades. `request_parameters` maps
 `method.request.path/header/querystring.NAME`, `context.authorizer.NAME`,
 `context.requestId`, `stageVariables.NAME` or a single-quoted literal. These
 mappings apply to HTTP_PROXY; AWS_PROXY receives its native event instead.
+
+Validation and startup compile the same routes. Every URI path placeholder
+needs a route capture or explicit mapping. Every path mapping must name a
+placeholder in the destination. Unknown sources, missing bindings, unused
+path mappings, dot segments and empty interior segments now fail at startup.
+Availability of dynamic values and validity of the expanded path are still
+checked on the request.
+
+The API and frontend share the gateway's transfer buffer pool. At most one
+cleared 32 KiB buffer is retained when idle. Concurrent transfers use their
+own buffers. Close stops new dials, cancels pending dials and joins socket
+cleanup once. A later close can retry outstanding retained-owner receipts
+without reopening the gateway.
 
 Top-level `remove_headers` edits the REQUEST-authorizer/integration view.
 IAM always verifies untouched incoming headers first. Integration

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/lyeith/eventbus/internal/devactivity"
+	"github.com/lyeith/eventbus/internal/lifecycle"
 )
 
 // SNSRetryOptions configures local observation and optional test timing. Zero
@@ -38,7 +39,7 @@ type snsDeliveryTask struct {
 	size     int
 	due      time.Time
 	attempts int
-	complete func(error)
+	lease    *devactivity.Lease
 }
 
 // The first send to a native destination may complete inline. Retries and
@@ -60,8 +61,7 @@ type snsRetryOwner struct {
 	running, sealed, discard bool
 	evidenceErr              error
 
-	closeOnce sync.Once
-	closeErr  error
+	closeOnce lifecycle.Once
 }
 
 func newSNSRetryOwner(b *Broker, options SNSRetryOptions) *snsRetryOwner {
@@ -117,19 +117,19 @@ func (b *Broker) SNSDeliveriesIdle() bool {
 // outstanding attempts and discards pending work before returning the error.
 func (b *Broker) CloseSNSDeliveries(ctx context.Context) error {
 	owner := b.snsRetryOwner()
-	owner.closeOnce.Do(func() {
+	return owner.closeOnce.Do(func() error {
 		owner.mu.Lock()
 		owner.sealed = true
 		owner.mu.Unlock()
-		owner.closeErr = owner.wait(ctx)
+		err := owner.wait(ctx)
 		if ctx.Err() != nil {
 			owner.cancel()
 			owner.discardPending()
-			owner.closeErr = errors.Join(owner.closeErr, owner.wait(context.Background()))
+			err = errors.Join(err, owner.wait(context.Background()))
 		}
 		owner.cancel()
+		return err
 	})
-	return owner.closeErr
 }
 
 // DevDiscardPendingSNSDeliveries discards pending attempts without interrupting
@@ -156,10 +156,8 @@ func (o *snsRetryOwner) wait(ctx context.Context) error {
 		}
 		idle := o.idle
 		o.mu.Unlock()
-		select {
-		case <-idle:
-		case <-ctx.Done():
-			return ctx.Err()
+		if err := lifecycle.Wait(ctx, idle); err != nil {
+			return err
 		}
 	}
 }
@@ -190,12 +188,12 @@ func (o *snsRetryOwner) reserve(tasks []*snsDeliveryTask) error {
 	o.mu.Unlock()
 	if o.options.Activity != nil {
 		for _, t := range tasks {
-			complete, err := o.options.Activity.BeginActivity("sns-delivery", t.result.MessageID)
-			if err != nil || complete == nil {
+			lease, err := o.options.Activity.BeginActivity("sns-delivery", t.result.MessageID)
+			if err != nil || lease == nil {
 				o.abandon(tasks)
 				return snsInternal("SNS delivery ownership admission is unavailable")
 			}
-			t.complete = complete
+			t.lease = lease
 		}
 	}
 	return nil
@@ -208,13 +206,16 @@ func (o *snsRetryOwner) abandon(tasks []*snsDeliveryTask) {
 }
 
 func (o *snsRetryOwner) finish(t *snsDeliveryTask, evidenceErr error, submitted bool) {
-	if t.complete != nil {
-		t.complete(evidenceErr)
-	}
+	// An observer cannot end the publisher or retry worker before the
+	// reservation and FIFO lane have passed to their next owner.
+	interrupted := t.lease.Join(evidenceErr)
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if evidenceErr != nil && o.evidenceErr == nil {
 		o.evidenceErr = evidenceErr
+	}
+	if interrupted != nil && !errors.Is(o.evidenceErr, interrupted) {
+		o.evidenceErr = errors.Join(o.evidenceErr, interrupted)
 	}
 	if submitted && t.key != (snsRetryKey{}) {
 		queued := o.lanes[t.key]

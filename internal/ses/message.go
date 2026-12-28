@@ -171,20 +171,25 @@ func (w *sesSizeWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-func sesCheckMessageSize(api string, email, content map[string]any, limit int64) *sesAPIError {
-	var counter sesSizeWriter
+func (w *sesSizeWriter) mixed() *multipart.Writer {
+	mixed := multipart.NewWriter(w)
+	_ = mixed.SetBoundary("eventbus-ses-mixed-boundary")
+	return mixed
+}
+
+func sesCheckMessageSize(email map[string]any, attachmentBytes sesSizeWriter, limit int64) *sesAPIError {
+	counter := attachmentBytes
 	// Count a MIME representation instead of the JSON/base64 transport. The
 	// fixed boundary keeps the result stable without retaining a second copy.
 	_, _ = fmt.Fprintf(&counter, "From: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\n", sesString(email["from"]), mime.QEncoding.Encode("UTF-8", sesString(email["subject"])))
 	for _, key := range []string{"ToAddresses", "CcAddresses", "BccAddresses"} {
 		_, _ = fmt.Fprintf(&counter, "%s: %s\r\n", key, strings.Join(sesStrings(sesObject(email["destination"])[key]), ", "))
 	}
-	for _, value := range sesAnyList(content["Headers"]) {
+	for _, value := range sesAnyList(email["headers"]) {
 		header := sesObject(value)
 		_, _ = fmt.Fprintf(&counter, "%s: %s\r\n", sesString(header["Name"]), sesString(header["Value"]))
 	}
-	mixed := multipart.NewWriter(&counter)
-	_ = mixed.SetBoundary("eventbus-ses-mixed-boundary")
+	mixed := counter.mixed()
 	_, _ = fmt.Fprintf(&counter, "Content-Type: multipart/mixed; boundary=%q\r\n\r\n", mixed.Boundary())
 	bodyHeader := textproto.MIMEHeader{"Content-Type": {"multipart/alternative; boundary=eventbus-ses-body-boundary"}}
 	bodyWriter, _ := mixed.CreatePart(bodyHeader)
@@ -200,57 +205,63 @@ func sesCheckMessageSize(api string, email, content map[string]any, limit int64)
 		}
 	}
 	_ = alternative.Close()
-	for _, value := range sesAnyList(content["Attachments"]) {
-		attachment := sesObject(value)
-		encodedData := sesString(attachment["RawContent"])
-		data := base64.NewDecoder(base64.StdEncoding, strings.NewReader(encodedData))
-		encoding := sesString(attachment["ContentTransferEncoding"])
-		if encoding == "" {
-			encoding = "SEVEN_BIT"
-		}
-		mediaType := sesString(attachment["ContentType"])
-		if mediaType == "" {
-			mediaType = mime.TypeByExtension(filepath.Ext(sesString(attachment["FileName"])))
-			if mediaType == "" {
-				mediaType = "application/octet-stream"
-			}
-		}
-		disposition := strings.ToLower(sesString(attachment["ContentDisposition"]))
-		if disposition == "" {
-			disposition = "attachment"
-		}
-		mimeEncoding := map[string]string{"SEVEN_BIT": "7bit", "BASE64": "base64", "QUOTED_PRINTABLE": "quoted-printable"}[encoding]
-		header := textproto.MIMEHeader{
-			"Content-Type":              {mediaType},
-			"Content-Disposition":       {mime.FormatMediaType(disposition, map[string]string{"filename": sesString(attachment["FileName"])})},
-			"Content-Transfer-Encoding": {mimeEncoding},
-		}
-		if id := sesString(attachment["ContentId"]); id != "" {
-			header.Set("Content-ID", "<"+id+">")
-		}
-		if description := sesString(attachment["ContentDescription"]); description != "" {
-			header.Set("Content-Description", description)
-		}
-		writer, _ := mixed.CreatePart(header)
-		switch encoding {
-		case "BASE64":
-			// MIME base64 is folded at 76 characters, unlike the JSON blob.
-			decodedSize, _ := io.Copy(io.Discard, data)
-			length := int64(base64.StdEncoding.EncodedLen(int(decodedSize)))
-			counter += sesSizeWriter(length + 2*((length+75)/76))
-		case "QUOTED_PRINTABLE":
-			encoded := quotedprintable.NewWriter(writer)
-			_, _ = io.Copy(encoded, data)
-			_ = encoded.Close()
-		default:
-			_, _ = io.Copy(writer, data)
-		}
-	}
 	_ = mixed.Close()
 	if int64(counter) > limit {
 		return &sesAPIError{Code: "MessageRejected", Message: fmt.Sprintf("Email message exceeds the maximum size of %d MiB after MIME encoding", limit/(1<<20)), Status: http.StatusBadRequest}
 	}
 	return nil
+}
+
+// Validate the transport blob and count the MIME payload in one pass.
+// The returned decoded length belongs in the capture, not the MIME quota.
+func (w *sesSizeWriter) attachmentBody(encoded, encoding string) (int64, error) {
+	data := base64.NewDecoder(base64.StdEncoding, strings.NewReader(encoded))
+	switch encoding {
+	case "BASE64":
+		decoded, err := io.Copy(io.Discard, data)
+		// MIME base64 folds at 76 characters.
+		length := int64(base64.StdEncoding.EncodedLen(int(decoded)))
+		*w += sesSizeWriter(length + 2*((length+75)/76))
+		return decoded, err
+	case "QUOTED_PRINTABLE":
+		writer := quotedprintable.NewWriter(w)
+		decoded, err := io.Copy(writer, data)
+		_ = writer.Close()
+		return decoded, err
+	default:
+		return io.Copy(w, data)
+	}
+}
+
+func sesAttachmentHeader(attachment map[string]any) textproto.MIMEHeader {
+	encoding := sesString(attachment["ContentTransferEncoding"])
+	if encoding == "" {
+		encoding = "SEVEN_BIT"
+	}
+	mediaType := sesString(attachment["ContentType"])
+	if mediaType == "" {
+		mediaType = mime.TypeByExtension(filepath.Ext(sesString(attachment["FileName"])))
+		if mediaType == "" {
+			mediaType = "application/octet-stream"
+		}
+	}
+	disposition := strings.ToLower(sesString(attachment["ContentDisposition"]))
+	if disposition == "" {
+		disposition = "attachment"
+	}
+	mimeEncoding := map[string]string{"SEVEN_BIT": "7bit", "BASE64": "base64", "QUOTED_PRINTABLE": "quoted-printable"}[encoding]
+	header := textproto.MIMEHeader{
+		"Content-Type":              {mediaType},
+		"Content-Disposition":       {mime.FormatMediaType(disposition, map[string]string{"filename": sesString(attachment["FileName"])})},
+		"Content-Transfer-Encoding": {mimeEncoding},
+	}
+	if id := sesString(attachment["ContentId"]); id != "" {
+		header.Set("Content-ID", "<"+id+">")
+	}
+	if description := sesString(attachment["ContentDescription"]); description != "" {
+		header.Set("Content-Description", description)
+	}
+	return header
 }
 
 func sesAnyList(value any) []any {

@@ -250,7 +250,9 @@ func newRetainedStackFixture(t *testing.T, python, node, s3Endpoint string) *ret
 		return &cognitotrigger.Entry{Handler: "triggers/" + name + "#handler", TimeoutSeconds: 5}
 	}
 	create := entry("retained_create.mjs")
-	create.Env = map[string]string{"STACK_ROOT": fixture.root, "STACK_CONTROL": controlURL, "SES_ENDPOINT_URL": callbackURL}
+	create.Env = sdkSESTriggerEnvironment(t.TempDir(), callbackURL)
+	create.Env["STACK_ROOT"] = fixture.root
+	create.Env["STACK_CONTROL"] = controlURL
 	fixture.triggers, err = app.NewCognitoTriggers(&cognitotrigger.Config{Node: node, DevActivity: fixture.owner,
 		Pools: map[string]cognitotrigger.Pool{fixture.pool: {DefineAuthChallenge: entry("define.mjs"), CreateAuthChallenge: create, VerifyAuthChallengeResponse: entry("verify.mjs")}}}, fixturePath("javascript"))
 	require.NoError(t, err)
@@ -271,8 +273,10 @@ func newRetainedStackFixture(t *testing.T, python, node, s3Endpoint string) *ret
 			devquiescence.WriteAdmissionError(w, r, err)
 			return
 		}
-		defer complete(nil)
-		aws.ServeHTTP(w, r)
+		complete.Run(func() error {
+			aws.ServeHTTP(w, r)
+			return nil
+		})
 	})
 	// Owned transport faults close the SDK connection after actual child
 	// admission, while the same native handler retains an independent context.

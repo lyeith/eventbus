@@ -17,6 +17,25 @@ import (
 	"time"
 )
 
+// Parents may read a marker or stop the child as soon as its path exists.
+// Publish the completed file by renaming a sibling in the fixture directory.
+func publishFixtureMarker(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path+".tmp", data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".tmp", path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const nodeMarkerSource = `import fs from 'node:fs';
+function publishMarker(path, value) {
+  fs.writeFileSync(path + '.tmp', JSON.stringify(value));
+  fs.renameSync(path + '.tmp', path);
+}
+`
+
 // TestRuntimeProcess is an application fixture running in the isolated child
 // environment. It speaks the Runtime API using only the Go standard library.
 func TestRuntimeProcess(t *testing.T) {
@@ -35,7 +54,7 @@ func TestRuntimeProcess(t *testing.T) {
 	}
 	if mode == "wait" {
 		if marker := os.Getenv("EVENTBUS_LAMBDA_TEST_PID"); marker != "" {
-			_ = os.WriteFile(marker, []byte(fmt.Sprint(os.Getpid())), 0600)
+			publishFixtureMarker(t, marker, []byte(fmt.Sprint(os.Getpid())))
 		}
 		for {
 			time.Sleep(time.Hour)
@@ -43,9 +62,7 @@ func TestRuntimeProcess(t *testing.T) {
 	}
 	initPoint, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "runtime": os.Getenv("AWS_LAMBDA_RUNTIME_API"), "request_id": os.Getenv("EVENTBUS_LAMBDA_REQUEST_ID")})
 	if marker := os.Getenv("EVENTBUS_LAMBDA_TEST_INIT_PID"); marker != "" {
-		if err := os.WriteFile(marker+".tmp", initPoint, 0600); err == nil {
-			_ = os.Rename(marker+".tmp", marker)
-		}
+		publishFixtureMarker(t, marker, initPoint)
 	}
 	if path := os.Getenv("EVENTBUS_LAMBDA_TEST_INIT_LOG"); path != "" {
 		file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
@@ -85,7 +102,7 @@ func TestRuntimeProcess(t *testing.T) {
 	id := response.Header.Get("Lambda-Runtime-Aws-Request-Id")
 	if mode == "post-next-wait" {
 		if marker := os.Getenv("EVENTBUS_LAMBDA_TEST_PID"); marker != "" {
-			_ = os.WriteFile(marker, []byte(fmt.Sprint(os.Getpid())), 0600)
+			publishFixtureMarker(t, marker, []byte(fmt.Sprint(os.Getpid())))
 		}
 		for {
 			time.Sleep(time.Hour)

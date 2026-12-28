@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lyeith/eventbus/internal/devactivity"
+	"github.com/lyeith/eventbus/internal/lifecycle"
 )
 
 const maxEventPayload = 1 << 20
@@ -40,7 +42,7 @@ type asyncTask struct {
 	input                     invocation
 	record                    AsyncRecord
 	readyAt                   time.Time
-	release                   func(error)
+	lease                     *devactivity.Lease
 	ownershipErr              error
 	workerCrashAttempt        int
 	workerCrashDecidedAttempt int
@@ -96,12 +98,11 @@ func (service *Service) admit(ctx context.Context, input InvokeInput, completion
 		service.mu.Unlock()
 		return Admission{}, invocationError(http.StatusTooManyRequests, "TooManyRequestsException", "Lambda async queue capacity is exhausted")
 	}
-	release, err := service.beginActivityLocked("lambda_async", requestID)
+	task.lease, err = service.beginActivityLocked("lambda_async", requestID)
 	if err != nil {
 		service.mu.Unlock()
 		return Admission{}, err
 	}
-	task.release = release
 	if policy, configured := service.eventInvokeConfigs[canonicalAsyncFunction(name)]; configured {
 		task.policy = policy.policy()
 	}
@@ -116,19 +117,16 @@ func (service *Service) admit(ctx context.Context, input InvokeInput, completion
 		if reserved {
 			// Propagate a borrowed writer's panic/Goexit without orphaning this
 			// unpublished reservation or treating interrupted evidence as healthy.
-			service.mu.Lock()
-			service.rollbackAsyncAdmissionLocked(task, errors.New("Lambda async admission capture was interrupted"))
-			service.mu.Unlock()
+			service.rollbackAsyncAdmission(task, errors.New("Lambda async admission capture was interrupted"))
 		}
 	}()
 	captureErr := service.asyncCapture.Append(task.record)
-	service.mu.Lock()
 	reserved = false
 	if captureErr != nil {
-		service.rollbackAsyncAdmissionLocked(task, captureErr)
-		service.mu.Unlock()
+		service.rollbackAsyncAdmission(task, captureErr)
 		return Admission{}, invocationError(http.StatusInternalServerError, "ServiceException", "Cannot capture Lambda async admission")
 	}
+	service.mu.Lock()
 	service.asyncTasks[requestID] = task
 	aborted := service.asyncAborted
 	if !aborted {
@@ -145,17 +143,18 @@ func (service *Service) admit(ctx context.Context, input InvokeInput, completion
 	return Admission{RequestID: requestID}, nil
 }
 
-// The caller owns mu and the unpublished reservation's transition.
-func (service *Service) rollbackAsyncAdmissionLocked(task *asyncTask, err error) {
+// The caller still owns the unpublished transition. A failed synchronous
+// release must unwind through the mutex before asyncAdmissions is joined.
+func (service *Service) rollbackAsyncAdmission(task *asyncTask, err error) {
+	service.mu.Lock()
+	defer service.mu.Unlock()
 	if service.asyncEvidenceErr == nil {
 		service.asyncEvidenceErr = err
 	}
 	service.asyncOutstanding--
 	service.wakeAsyncLocked()
-	if task.release != nil {
-		task.release(err)
-		task.release = nil
-	}
+	task.lease.Release(err, &service.asyncEvidenceErr)
+	task.lease = nil
 }
 
 func (service *Service) wakeAsyncLocked() {
@@ -249,9 +248,13 @@ func (service *Service) settleAsyncRecord(task *asyncTask, record AsyncRecord) {
 	service.asyncOutstanding--
 	service.appendAsyncHistoryLocked(task.record)
 	service.wakeAsyncLocked()
-	if task.release != nil {
-		task.release(errors.Join(task.ownershipErr, service.asyncEvidenceErr))
-		task.release = nil
+	if task.lease != nil {
+		// The worker or final drain still owns any remaining tasks.
+		cause := errors.Join(task.ownershipErr, service.asyncEvidenceErr)
+		if err := task.lease.Join(cause); err != nil && service.asyncEvidenceErr == nil {
+			service.asyncEvidenceErr = err
+		}
+		task.lease = nil
 	}
 }
 
@@ -498,33 +501,43 @@ func (service *Service) joinAsync() {
 	}
 }
 
-// DrainAsync quiesces Event admission while synchronous Execute/HTTP Invoke and
-// backing AWS listeners remain usable by accepted handlers. It joins all async
-// work and workers; Close later owns synchronous cleanup and sink closure.
-// A deadline cancels accepted async work only and retains a non-nil result.
-// Completed async ownership uncertainty remains a drain error across retries;
-// synchronous execution uncertainty belongs only to final Close.
+// DrainAsync fences Event admission while accepted handlers can still make
+// synchronous calls. Only the first drain may abort Events on its deadline.
+// A drain that starts after final Close joins the existing shutdown.
+// Synchronous ownership and sink closure belong to Close.
 func (service *Service) DrainAsync(ctx context.Context) error {
 	if service == nil {
 		return nil
 	}
-	service.mu.Lock()
-	if !service.asyncClosed {
-		service.asyncClosed = true
-		service.wakeAsyncLocked()
-	}
-	service.mu.Unlock()
-	select {
-	case <-service.asyncDrainDone:
-	case <-ctx.Done():
+	return service.asyncDrainOnce.Do(func() error {
+		service.mu.Lock()
+		if service.closed {
+			ctx = context.WithoutCancel(ctx)
+		} else if !service.asyncClosed {
+			service.closeAsyncAdmissionLocked()
+		}
+		service.mu.Unlock()
+		return service.waitAsyncDrain(ctx)
+	})
+}
+
+// A pending-discard policy can change even after admission was fenced.
+// Wake workers on that transition too, including those waiting for retries.
+func (service *Service) closeAsyncAdmissionLocked() {
+	service.asyncClosed = true
+	service.wakeAsyncLocked()
+}
+
+// The drain and final Close have independent budgets. Either may abort work
+// still owned by joinAsync, which publishes completion under the same lock.
+func (service *Service) waitAsyncDrain(ctx context.Context) error {
+	if err := lifecycle.Wait(ctx, service.asyncDrainDone); err != nil {
 		service.mu.Lock()
 		select {
 		case <-service.asyncDrainDone:
-			service.mu.Unlock()
-			return service.asyncDrainError()
 		default:
+			service.abortAsyncLocked(err)
 		}
-		service.abortAsyncLocked(ctx.Err())
 		service.mu.Unlock()
 		<-service.asyncDrainDone
 	}
@@ -534,6 +547,10 @@ func (service *Service) DrainAsync(ctx context.Context) error {
 func (service *Service) asyncDrainError() error {
 	service.mu.Lock()
 	defer service.mu.Unlock()
+	return service.asyncDrainErrorLocked()
+}
+
+func (service *Service) asyncDrainErrorLocked() error {
 	return errors.Join(service.asyncAbortErr, service.asyncEvidenceErr, service.asyncOwnershipErr)
 }
 
@@ -545,7 +562,6 @@ func (service *Service) abortAsyncLocked(reason error) {
 		return
 	}
 	service.captureDevAsyncDrainLocked()
-	service.asyncClosed = true
 	service.asyncAborted = true
 	service.asyncAbortErr = reason
 	service.asyncCancel(errServiceCancellation)
@@ -554,7 +570,7 @@ func (service *Service) abortAsyncLocked(reason error) {
 			owner.cancel()
 		}
 	}
-	service.wakeAsyncLocked()
+	service.closeAsyncAdmissionLocked()
 }
 
 // AsyncIdle snapshots the same ownership count used for queue capacity. Native
@@ -576,15 +592,15 @@ func (service *Service) WaitAsyncIdle(ctx context.Context) error {
 	}
 	for {
 		service.mu.Lock()
-		idle, wake := service.asyncOutstanding == 0, service.asyncWake
-		service.mu.Unlock()
-		if idle {
-			return service.asyncDrainError()
+		if service.asyncOutstanding == 0 {
+			err := service.asyncDrainErrorLocked()
+			service.mu.Unlock()
+			return err
 		}
-		select {
-		case <-wake:
-		case <-ctx.Done():
-			return ctx.Err()
+		wake := service.asyncWake
+		service.mu.Unlock()
+		if err := lifecycle.Wait(ctx, wake); err != nil {
+			return err
 		}
 	}
 }

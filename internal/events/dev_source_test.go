@@ -3,11 +3,13 @@ package events
 import (
 	"context"
 	"errors"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/lyeith/eventbus/internal/devactivity"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type sourceFence struct {
@@ -22,7 +24,7 @@ type sourceFence struct {
 func newSource() *sourceFence {
 	return &sourceFence{changed: make(chan struct{}), entered: make(chan string, 20), released: make(chan error, 20)}
 }
-func (f *sourceFence) BeginSource(kind, id string) (func(error), <-chan struct{}, error) {
+func (f *sourceFence) BeginSource(kind, id string) (*devactivity.Lease, <-chan struct{}, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.entered <- kind + ":" + id
@@ -30,7 +32,12 @@ func (f *sourceFence) BeginSource(kind, id string) (func(error), <-chan struct{}
 		return nil, f.changed, errors.New("intake fenced")
 	}
 	f.count++
-	return func(err error) { f.mu.Lock(); f.count--; f.mu.Unlock(); f.released <- err }, f.changed, nil
+	return devactivity.NewLease(func(err error) {
+		f.mu.Lock()
+		f.count--
+		f.mu.Unlock()
+		f.released <- err
+	}), f.changed, nil
 }
 func (f *sourceFence) set(open bool) {
 	f.mu.Lock()

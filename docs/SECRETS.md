@@ -75,9 +75,10 @@ Canceled requests are refused before admission mutates rotation state.
 
 Shutdown calls rotation `Drain` while Lambda execution and the AWS listener are
 available. Healthy accepted workflows complete before Lambda/HTTP draining.
-A drain deadline cancels and joins owned work, returning a retained error; completed
-healthy draining takes precedence over an already-canceled later caller. Resource
-`Close` follows draining. Local worker limits, retry timing and observers belong
+The first `Drain` or `Close` sets the deadline for accepted work. Expiry
+cancels and joins the remaining callbacks and retains the error. Later calls
+join the same result and cannot shorten a running drain. Resource `Close`
+releases the coordinator after draining. Local worker limits, retry timing and observers belong
 to `dev_rotation.go`; native operations/state remain in service core.
 
 ## Agent verification

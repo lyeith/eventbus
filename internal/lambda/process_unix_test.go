@@ -29,10 +29,9 @@ func TestNodeDescendantsStoppedAfterSuccessAndCancellation(t *testing.T) {
 			directory := t.TempDir()
 			writeFixture(t, directory, "children.mjs", `
 import {spawn} from 'node:child_process';
-import fs from 'node:fs';
-export async function handler(event) {
+`+nodeMarkerSource+`export async function handler(event) {
   const child = spawn(process.execPath, ['-e', 'setInterval(()=>{}, 1000)'], {stdio:'inherit'});
-  fs.writeFileSync(process.env.PID_FILE, String(child.pid));
+  publishMarker(process.env.PID_FILE, child.pid);
   if (event.hang) await new Promise(()=>{});
   return {child:child.pid};
 }

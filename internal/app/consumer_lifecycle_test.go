@@ -55,7 +55,7 @@ func TestConsumerOwnershipFailureRetainsAppStoreAndCaptureAfterActualJoin(t *tes
 			}
 		}
 	})
-	manager.Start(ctx, []consumer.ConsumerEntry{{Name: "owned", Type: "go", Queue: queue.Name, DeadLetterQueue: dlq.Name, MaxReceiveCount: 1, Handler: handler, BatchSize: 1, TimeoutSeconds: 10, Env: map[string]string{"CHILDREN_FILE": marker}}})
+	manager.Start(ctx, []consumer.ConsumerEntry{{Name: "owned", Type: "go", Queue: queue.Name(), DeadLetterQueue: dlq.Name(), MaxReceiveCount: 1, Handler: handler, BatchSize: 1, TimeoutSeconds: 10, Env: map[string]string{"CHILDREN_FILE": marker}}})
 	joined, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
 	require.ErrorIs(t, manager.Wait(joined), exec.ErrWaitDelay)
@@ -118,7 +118,7 @@ func TestConsumerDeadlineFirstAppCloseRetainsLateOutputUncertainty(t *testing.T)
 		defer stop()
 		_ = manager.Wait(joined)
 	})
-	manager.Start(ctx, []consumer.ConsumerEntry{{Name: "deadline-cutoff", Queue: queue.Name, Type: "go", Handler: handler, BatchSize: 1, TimeoutSeconds: 10, MaxReceiveCount: 3, Env: map[string]string{"PID_FILE": marker}}})
+	manager.Start(ctx, []consumer.ConsumerEntry{{Name: "deadline-cutoff", Queue: queue.Name(), Type: "go", Handler: handler, BatchSize: 1, TimeoutSeconds: 10, MaxReceiveCount: 3, Env: map[string]string{"PID_FILE": marker}}})
 	var pid int
 	require.Eventually(t, func() bool {
 		data, err := os.ReadFile(marker)

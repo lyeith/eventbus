@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sync"
 
 	"github.com/lyeith/eventbus/internal/cognito"
 	"github.com/lyeith/eventbus/internal/consumer"
 	"github.com/lyeith/eventbus/internal/firehose"
+	"github.com/lyeith/eventbus/internal/lifecycle"
 )
 
 type contextCloser interface {
@@ -53,18 +53,15 @@ type eventBusLifecycle struct {
 	cancel        context.CancelFunc
 	requeueDone   <-chan struct{}
 	sessionsDone  <-chan struct{}
-	quiesceOnce   sync.Once
-	quiesceErr    error
-	once          sync.Once
-	err           error
+	quiesceOnce   lifecycle.Once
+	closeOnce     lifecycle.Once
 }
 
 func (owned *eventBusLifecycle) Close(ctx context.Context) error {
 	if owned == nil {
 		return nil
 	}
-	owned.once.Do(func() { owned.err = owned.close(ctx) })
-	return owned.err
+	return owned.closeOnce.Do(func() error { return owned.close(ctx) })
 }
 
 // Quiesce stops sources of background work and joins their SDK callbacks while
@@ -74,8 +71,7 @@ func (owned *eventBusLifecycle) Quiesce(ctx context.Context) error {
 	if owned == nil {
 		return nil
 	}
-	owned.quiesceOnce.Do(func() { owned.quiesceErr = owned.quiesce(ctx) })
-	return owned.quiesceErr
+	return owned.quiesceOnce.Do(func() error { return owned.quiesce(ctx) })
 }
 
 func (owned *eventBusLifecycle) quiesce(ctx context.Context) error {
@@ -92,10 +88,8 @@ func (owned *eventBusLifecycle) quiesce(ctx context.Context) error {
 		if worker.done == nil {
 			continue
 		}
-		select {
-		case <-worker.done:
-		case <-ctx.Done():
-			failures = append(failures, fmt.Errorf("join %s; stores retained: %w", worker.name, ctx.Err()))
+		if err := lifecycle.Wait(ctx, worker.done); err != nil {
+			failures = append(failures, fmt.Errorf("join %s; stores retained: %w", worker.name, err))
 		}
 	}
 	if owned.consumers != nil {

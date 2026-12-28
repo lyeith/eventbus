@@ -86,9 +86,9 @@ func TestSNSSubscribeAgainAnswersAsSNSDoes(t *testing.T) {
 	queue := broker.CreateQueue("resubscribe-queue", 0, 0)
 	subscribe := func(filterPolicy string) (*sns.SubscribeOutput, error) {
 		return snsClient.Subscribe(ctx, &sns.SubscribeInput{
-			TopicArn:   aws.String(topic.ARN),
+			TopicArn:   aws.String(topic.arn),
 			Protocol:   aws.String("sqs"),
-			Endpoint:   aws.String(queue.ARN),
+			Endpoint:   aws.String(queue.arn),
 			Attributes: map[string]string{"FilterPolicy": filterPolicy},
 		})
 	}

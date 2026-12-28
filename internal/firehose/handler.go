@@ -2,6 +2,7 @@ package firehose
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -62,6 +63,10 @@ func (handler *Handler) handleCreateDeliveryStream(w http.ResponseWriter, r *htt
 		return
 	}
 	stream, err := handler.firehose.CreateConfiguredStream(r.Context(), config)
+	if errors.Is(err, errStreamDeleting) {
+		awsprotocol.JSON11.Error(w, http.StatusBadRequest, "ResourceInUseException", err.Error())
+		return
+	}
 	if err != nil {
 		awsprotocol.JSON11.Error(w, http.StatusBadRequest, "InvalidArgumentException", err.Error())
 		return
@@ -78,11 +83,12 @@ func (handler *Handler) handleDeleteDeliveryStream(w http.ResponseWriter, r *htt
 	if !ok {
 		return
 	}
-	if handler.firehose.GetStream(name) == nil {
+	err := handler.firehose.DeleteStream(r.Context(), name)
+	if errors.Is(err, errStreamNotFound) {
 		awsprotocol.JSON11.Error(w, http.StatusBadRequest, "ResourceNotFoundException", "Stream not found: "+name)
 		return
 	}
-	if err := handler.firehose.DeleteStream(r.Context(), name); err != nil {
+	if err != nil {
 		awsprotocol.JSON11.Error(w, http.StatusInternalServerError, "ServiceUnavailableException", err.Error())
 		return
 	}

@@ -106,7 +106,7 @@ exports.handler = async (event, context) => {
 				gateMu.Lock()
 				burstAuthorizer = edge.authorizers["auth"]
 				gateMu.Unlock()
-				edge.routes[0].proxy.Transport = performanceGatewayTransport(func(request *http.Request) (*http.Response, error) {
+				edge.proxy.Transport = performanceGatewayTransport(func(request *http.Request) (*http.Response, error) {
 					if request.Body != nil {
 						_ = request.Body.Close()
 					}

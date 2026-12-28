@@ -3,7 +3,6 @@ package messaging
 import (
 	"encoding/json"
 	"io"
-	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -18,7 +17,7 @@ import (
 const snsArchiveMaxBytes = 64 * 1024 * 1024
 const snsArchiveMetadataBytes = 512
 
-// Topic.publishMu owns the archive, its byte accounting, and publication order.
+// The topic registration owns the archive, its byte accounting, and publication order.
 type snsArchivedPublication struct {
 	Input       SNSPublishInput
 	Result      SNSPublishResult
@@ -126,7 +125,7 @@ func snsReplayPolicy(raw string) (time.Time, time.Time, error) {
 	return start.UTC(), end.UTC(), nil
 }
 
-func snsPruneArchive(topic *Topic, days int, now time.Time) {
+func snsPruneArchive(topic *topicState, days int, now time.Time) {
 	if days <= 0 {
 		topic.archive = nil
 		topic.archiveBytes = 0
@@ -156,7 +155,7 @@ func snsArchiveSize(input SNSPublishInput) int {
 	return len(encoded) + snsArchiveMetadataBytes
 }
 
-func snsPrepareArchive(topic *Topic, input SNSPublishInput, retention int, now time.Time) error {
+func snsPrepareArchive(topic *topicState, input SNSPublishInput, retention int, now time.Time) error {
 	snsPruneArchive(topic, retention, now)
 	if retention <= 0 {
 		return nil
@@ -168,26 +167,23 @@ func snsPrepareArchive(topic *Topic, input SNSPublishInput, retention int, now t
 	return nil
 }
 
-func snsCommitArchive(topic *Topic, input SNSPublishInput, result SNSPublishResult, now time.Time) {
+func snsCommitArchive(topic *topicState, input SNSPublishInput, result SNSPublishResult, now time.Time) {
 	input.Attributes = cloneMessageAttributes(input.Attributes)
 	publication := snsArchivedPublication{Input: input, Result: result, PublishedAt: now.UTC(), Size: snsArchiveSize(input)}
 	topic.archive = append(topic.archive, publication)
 	topic.archiveBytes += publication.Size
 }
 
-// snsReplay runs under publishMu and controlMu, with Topic.mu released. All
+// Replay runs under the selected topic registration. All
 // replay intent is captured before queue delivery. Subscription state is owned
 // by the caller, which commits ReplayPolicy/ReplayState only after success.
-func (b *Broker) snsReplay(topic *Topic, subscription *Subscription, policy, operation, requestID string) error {
+func (b *Broker) snsReplay(topic *topicState, subscription *Subscription, policy, operation, requestID string) error {
 	start, end, err := snsReplayPolicy(policy)
 	if err != nil {
 		return err
 	}
-	topic.mu.RLock()
 	fifo := topic.Attributes["FifoTopic"] == "true"
 	archivePolicy := topic.Attributes["ArchivePolicy"]
-	topicAttributes := maps.Clone(topic.Attributes)
-	topic.mu.RUnlock()
 	if !fifo {
 		return snsInvalid("ReplayPolicy requires a FIFO topic")
 	}
@@ -197,7 +193,6 @@ func (b *Broker) snsReplay(topic *Topic, subscription *Subscription, policy, ope
 	}
 	now := time.Now().UTC()
 	snsPruneArchive(topic, retention, now)
-	subscription = cloneSNSSubscription(subscription)
 	var tasks []*snsDeliveryTask
 	deliveries := make([]SNSCaptureDelivery, 0)
 	records := make([]SNSCaptureRecord, 0)
@@ -205,7 +200,7 @@ func (b *Broker) snsReplay(topic *Topic, subscription *Subscription, policy, ope
 		if publication.PublishedAt.Before(start) || !end.IsZero() && publication.PublishedAt.After(end) || publication.PublishedAt.After(now) {
 			continue
 		}
-		plans, plannedDeliveries := b.snsPlanDeliveries(publication.Input, publication.Result, []*Subscription{subscription}, topicAttributes, publication.PublishedAt, true)
+		plans, plannedDeliveries := b.snsPlanDeliveries(publication.Input, publication.Result, []*Subscription{subscription}, topic.Attributes["DeliveryPolicy"], publication.PublishedAt, true)
 		for index := range plannedDeliveries {
 			plannedDeliveries[index].MessageID = publication.Result.MessageID
 		}
@@ -230,7 +225,7 @@ func (b *Broker) snsReplay(topic *Topic, subscription *Subscription, policy, ope
 			return err
 		}
 	}
-	if err := b.CaptureSNS(SNSCaptureRecord{Operation: "Replay", RequestID: requestID, TargetARN: topic.ARN, Deliveries: deliveries, Details: details}); err != nil {
+	if err := b.CaptureSNS(SNSCaptureRecord{Operation: "Replay", RequestID: requestID, TargetARN: topic.arn, Deliveries: deliveries, Details: details}); err != nil {
 		if owner != nil {
 			owner.abandon(tasks)
 		}

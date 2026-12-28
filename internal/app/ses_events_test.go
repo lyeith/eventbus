@@ -23,27 +23,27 @@ func TestSESEventPublisherUsesNativeSNSFanout(t *testing.T) {
 	broker.SetSNSCapture(capture)
 	topic := broker.CreateTopic("email-events")
 	queue := broker.CreateQueue("email-events", 0, 0)
-	_, err = broker.Subscribe(topic.ARN, "sqs", queue.ARN, nil)
+	_, err = broker.Subscribe(topic.ARN(), "sqs", queue.ARN(), nil)
 	require.NoError(t, err)
 	publisher := sesSNSPublisher{broker}
-	require.NoError(t, publisher.ValidateTopic(topic.ARN))
-	require.Error(t, publisher.ValidateTopic(topic.ARN+"-missing"))
+	require.NoError(t, publisher.ValidateTopic(topic.ARN()))
+	require.Error(t, publisher.ValidateTopic(topic.ARN()+"-missing"))
 	fifo := broker.CreateTopic("email-events.fifo")
-	require.Error(t, publisher.ValidateTopic(fifo.ARN))
+	require.Error(t, publisher.ValidateTopic(fifo.ARN()))
 
 	message := `{"eventType":"Send","mail":{"messageId":"actual-ses-id"}}`
-	require.NoError(t, publisher.PublishEvent(t.Context(), topic.ARN, message, "actual-ses-request"))
+	require.NoError(t, publisher.PublishEvent(t.Context(), topic.ARN(), message, "actual-ses-request"))
 	messages := broker.ReceiveMessages(queue, 1, 0)
 	require.Len(t, messages, 1)
 	var envelope struct{ Type, TopicArn, Message string }
 	require.NoError(t, json.Unmarshal([]byte(messages[0].Body), &envelope))
 	require.Equal(t, "Notification", envelope.Type)
-	require.Equal(t, topic.ARN, envelope.TopicArn)
+	require.Equal(t, topic.ARN(), envelope.TopicArn)
 	require.Equal(t, message, envelope.Message)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	require.ErrorIs(t, publisher.PublishEvent(ctx, topic.ARN, message, "canceled"), context.Canceled)
+	require.ErrorIs(t, publisher.PublishEvent(ctx, topic.ARN(), message, "canceled"), context.Canceled)
 	require.Empty(t, broker.ReceiveMessages(queue, 1, 0))
 }
 

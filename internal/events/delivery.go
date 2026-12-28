@@ -1,15 +1,18 @@
 package events
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lyeith/eventbus/internal/devactivity"
 )
 
 type scheduledEvent struct {
@@ -68,7 +71,7 @@ func (s *Service) runLoop(name string, item *entry) {
 		if !s.wait(s.ctx, due.Sub(s.dev.Clock.Now()), signal) {
 			continue
 		}
-		complete, allowed := s.beginSource(s.ctx, signal, name)
+		source, allowed := s.beginSource(s.ctx, signal, name)
 		if !allowed {
 			continue
 		}
@@ -78,17 +81,13 @@ func (s *Service) runLoop(name string, item *entry) {
 		s.mu.Lock()
 		if s.entries[name] != item || s.closing || item.rule.State != "ENABLED" || !item.next.Equal(due) {
 			s.mu.Unlock()
-			if complete != nil {
-				s.releaseSource(complete, nil)
-			}
+			s.releaseSource(source, nil)
 			continue
 		}
 		if s.pending >= s.dev.MaxPending {
 			capacityChanged := s.capacityChanged
 			s.mu.Unlock()
-			if complete != nil {
-				s.releaseSource(complete, nil)
-			}
+			s.releaseSource(source, nil)
 			// Capacity delays an occurrence instead of silently discarding it.
 			// No source lifetime is retained while dormant behind this bound.
 			select {
@@ -103,7 +102,7 @@ func (s *Service) runLoop(name string, item *entry) {
 		s.pending++
 		s.wg.Add(1)
 		s.mu.Unlock()
-		go s.deliver(name, item, complete)
+		go s.deliver(name, item, source)
 	}
 }
 func (s *Service) advanceLocked(item *entry, due time.Time) {
@@ -118,13 +117,50 @@ func (s *Service) advanceLocked(item *entry, due time.Time) {
 
 type targetFailure interface{ Retryable() bool }
 type targetDelivery struct {
-	target  Target
-	payload []byte
-	outcome Outcome
-	failure error
+	arn         string
+	payload     []byte
+	maxAttempts int
+	deadline    time.Time
+	outcome     Outcome
+	failure     error
 }
 
-func (s *Service) deliver(name string, item *entry, complete func(error)) {
+func newTargetDelivery(target Target, ruleARN, eventID string, received time.Time) targetDelivery {
+	retries, age := 185, 86400
+	if policy := target.RetryPolicy; policy != nil {
+		if policy.MaximumRetryAttempts != nil {
+			retries = *policy.MaximumRetryAttempts
+		}
+		if policy.MaximumEventAgeInSeconds != nil {
+			age = *policy.MaximumEventAgeInSeconds
+		}
+	}
+	return targetDelivery{
+		arn: target.Arn, maxAttempts: 1 + retries, deadline: received.Add(time.Duration(age) * time.Second),
+		outcome: Outcome{RuleARN: ruleARN, EventID: eventID, TargetID: target.Id, Status: "failed"},
+	}
+}
+
+// Each attempt owns its bytes. Keep the original transformation private
+// while another attempt is possible, then transfer it on the final call.
+func (delivery *targetDelivery) admit(ctx context.Context, invoker TargetInvoker) {
+	delivery.outcome.Attempts++
+	payload := delivery.payload
+	if delivery.outcome.Attempts < delivery.maxAttempts {
+		payload = bytes.Clone(payload)
+	} else {
+		delivery.payload = nil
+	}
+	delivery.failure = invoker.AdmitTarget(ctx, delivery.arn, payload)
+	if delivery.failure == nil {
+		delivery.payload = nil
+		delivery.outcome.Status, delivery.outcome.Code = "accepted", ""
+	} else {
+		delivery.outcome.Code = "TargetAdmissionFailed"
+	}
+}
+
+func (s *Service) deliver(name string, item *entry, source *devactivity.Lease) {
 	defer s.wg.Done()
 	finished := false
 	var ownershipErr error
@@ -142,9 +178,7 @@ func (s *Service) deliver(name string, item *entry, complete func(error)) {
 		s.mu.Unlock()
 		// All native publication is complete before the source lease is released.
 		// Keep the waitgroup until release returns, so Close joins this finalizer.
-		if complete != nil {
-			s.releaseSource(complete, ownershipErr)
-		}
+		s.releaseSource(source, ownershipErr)
 	}()
 	// Accepted EventBridge occurrences and retries are not canceled by later rule
 	// mutations or service intake shutdown. Lambda owns accepted handler lifetime.
@@ -163,9 +197,12 @@ func (s *Service) deliver(name string, item *entry, complete func(error)) {
 		return
 	}
 	rule := item.rule
+	// PutTargets publishes detached values and replaces whole targets.
+	// The gate covers transformation and first admission. Retries keep
+	// only the resolved policy, destination and transformed bytes.
 	targets := make([]Target, 0, len(item.targets))
 	for _, target := range item.targets {
-		targets = append(targets, cloneTarget(target))
+		targets = append(targets, target)
 	}
 	s.mu.Unlock()
 	sort.Slice(targets, func(i, j int) bool { return targets[i].Id < targets[j].Id })
@@ -174,20 +211,13 @@ func (s *Service) deliver(name string, item *entry, complete func(error)) {
 	event, _ := json.Marshal(scheduledEvent{"0", eventID, "Scheduled Event", "aws.events", s.account, now.Format(time.RFC3339), s.region, []string{rule.Arn}, map[string]any{}})
 	deliveries := make([]targetDelivery, 0, len(targets))
 	for _, target := range targets {
-		delivery := targetDelivery{target: target, outcome: Outcome{RuleARN: rule.Arn, EventID: eventID, TargetID: target.Id, Status: "failed"}}
+		delivery := newTargetDelivery(target, rule.Arn, eventID, now)
 		payload, err := transformTarget(target, event, rule.Arn, rule.Name, now)
 		if err != nil {
 			delivery.outcome.Code = "InvalidTargetInput"
-			deliveries = append(deliveries, delivery)
-			continue
-		}
-		delivery.payload = payload
-		delivery.outcome.Attempts = 1
-		delivery.failure = s.invoker.AdmitTarget(ctx, target.Arn, payload)
-		if delivery.failure == nil {
-			delivery.outcome.Status = "accepted"
 		} else {
-			delivery.outcome.Code = "TargetAdmissionFailed"
+			delivery.payload = payload
+			delivery.admit(ctx, s.invoker)
 		}
 		deliveries = append(deliveries, delivery)
 	}
@@ -207,9 +237,7 @@ func (s *Service) deliver(name string, item *entry, complete func(error)) {
 					interrupted <- errors.New("EventBridge target delivery ownership interrupted")
 				}
 			}()
-			if delivery.failure != nil {
-				s.retry(ctx, now, delivery)
-			}
+			s.retry(ctx, delivery)
 			if s.dev.Observe != nil {
 				s.dev.Observe(delivery.outcome)
 			}
@@ -223,17 +251,8 @@ func (s *Service) deliver(name string, item *entry, complete func(error)) {
 	}
 	finished = true
 }
-func (s *Service) retry(ctx context.Context, received time.Time, delivery *targetDelivery) {
-	attempts, age := 185, 86400
-	if policy := delivery.target.RetryPolicy; policy != nil {
-		if policy.MaximumRetryAttempts != nil {
-			attempts = *policy.MaximumRetryAttempts
-		}
-		if policy.MaximumEventAgeInSeconds != nil {
-			age = *policy.MaximumEventAgeInSeconds
-		}
-	}
-	for retry := 0; retry < attempts; retry++ {
+func (s *Service) retry(ctx context.Context, delivery *targetDelivery) {
+	for delivery.failure != nil && delivery.outcome.Attempts < delivery.maxAttempts {
 		if ctx.Err() != nil {
 			delivery.outcome.Status, delivery.outcome.Code = "canceled", "TargetAdmissionCanceled"
 			return
@@ -242,10 +261,11 @@ func (s *Service) retry(ctx context.Context, received time.Time, delivery *targe
 		if errors.As(delivery.failure, &failure) && !failure.Retryable() {
 			return
 		}
+		retry := delivery.outcome.Attempts - 1
 		delay := min(time.Second*time.Duration(1<<min(retry, 8)), 5*time.Minute)
 		// EventBridge uses exponential backoff and jitter for retryable API delivery.
 		delay = time.Duration(rand.Int64N(int64(delay/2)+1)) + delay/2
-		remaining := received.Add(time.Duration(age) * time.Second).Sub(s.dev.Clock.Now())
+		remaining := delivery.deadline.Sub(s.dev.Clock.Now())
 		if remaining <= 0 {
 			delivery.outcome.Code = "EventAgeExceeded"
 			return
@@ -254,69 +274,51 @@ func (s *Service) retry(ctx context.Context, received time.Time, delivery *targe
 			delivery.outcome.Status, delivery.outcome.Code = "canceled", "TargetAdmissionCanceled"
 			return
 		}
-		if !s.dev.Clock.Now().Before(received.Add(time.Duration(age) * time.Second)) {
+		if !s.dev.Clock.Now().Before(delivery.deadline) {
 			delivery.outcome.Code = "EventAgeExceeded"
 			return
 		}
-		delivery.outcome.Attempts++
-		delivery.failure = s.invoker.AdmitTarget(ctx, delivery.target.Arn, delivery.payload)
-		if delivery.failure == nil {
-			delivery.outcome.Status, delivery.outcome.Code = "accepted", ""
-			return
-		}
+		delivery.admit(ctx, s.invoker)
 	}
 }
 func (s *Service) recordEvidence(err error) {
 	s.mu.Lock()
-	s.evidenceErr = errors.Join(s.evidenceErr, err)
+	if !errors.Is(s.evidenceErr, err) {
+		s.evidenceErr = errors.Join(s.evidenceErr, err)
+	}
 	s.mu.Unlock()
 }
 
-// Close fences recurring intake and joins every existing target admission/retry.
-// Lambda must drain accepted asynchronous executions after this owner closes.
+// The first caller stops intake and owns the retry drain budget. A follower
+// must never abort a delivery. Lambda drains accepted work after this join.
 func (s *Service) Close(ctx context.Context) error {
-	s.mu.Lock()
-	if !s.closing {
+	return s.closeOnce.Do(func() error {
+		s.mu.Lock()
 		s.closing = true
 		s.cancel()
-		go func() { s.wg.Wait(); s.deliveryCancel(); close(s.done) }()
-	}
-	s.mu.Unlock()
-	select {
-	case <-s.done:
-	case <-ctx.Done():
-		s.mu.Lock()
-		select {
-		case <-s.done:
-		default:
-			if s.closeErr == nil {
-				s.closeErr = fmtCloseError(ctx.Err())
-				s.evidenceErr = errors.Join(s.evidenceErr, s.closeErr)
-			}
-			// Permanent shutdown budget expiry aborts unaccepted API retry waits.
-			// Real callbacks still join; already accepted events remain Lambda-owned.
-			s.deliveryCancel()
-		}
 		s.mu.Unlock()
-		<-s.done
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return errors.Join(s.closeErr, s.evidenceErr)
-}
-func fmtCloseError(err error) error {
-	return errors.Join(errors.New("join EventBridge target admissions"), err)
+
+		// Existing retries drain until the governing budget expires. Make
+		// expiry observable even while a real callback is still returning.
+		joined := make(chan struct{})
+		go func() { s.wg.Wait(); close(joined) }()
+		select {
+		case <-joined:
+		case <-ctx.Done():
+		}
+		if err := ctx.Err(); err != nil {
+			s.recordEvidence(fmt.Errorf("join EventBridge target admissions: %w", err))
+		}
+		s.deliveryCancel()
+		<-joined
+		return s.DevEvidence()
+	})
 }
 
-// Release callback failures remain sticky, while the outer waitgroup still
-// joins the callback even if it exits its goroutine without returning.
-func (s *Service) releaseSource(complete func(error), ownershipErr error) {
-	returned := false
-	defer func() {
-		if recover() != nil || !returned {
-			s.recordEvidence(errors.New("EventBridge source release ownership interrupted"))
-		}
-	}()
-	complete(ownershipErr)
-	returned = true
+// Releases also run in the recurring intake loop when an occurrence loses
+// admission. An interrupted release must not terminate that loop.
+func (s *Service) releaseSource(source *devactivity.Lease, ownershipErr error) {
+	if err := source.Join(ownershipErr); err != nil {
+		s.recordEvidence(err)
+	}
 }

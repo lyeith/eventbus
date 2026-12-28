@@ -138,6 +138,12 @@ Owner shutdown uses the same join barrier before closing Lambda or queue state.
 The first Close call's context governs the terminal shutdown result, which is
 published after cleanup joins and returned consistently to every concurrent caller.
 
+In retained mode each poll and each mapping registration has a release
+that must finish. If the poll release is interrupted, the mapping stops
+polling. A failed release is visible in `DevEvidence` and shutdown even
+when the optional delivery log is off. This leaves completed native receipt
+decisions intact.
+
 ## Explicit limits
 
 - Records excluded by the cumulative 6 MiB payload budget stay visible and

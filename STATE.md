@@ -1,14 +1,55 @@
 # EventBus state
 
-Canonical SSD checkout /home/spite/Projects/eventbus, main.
+The working checkout is on the laptop at `/Volumes/Work/davidwong/eventbus-ml`, on `main`.
 
-[v0.24.0](https://github.com/lyeith/eventbus/releases/tag/v0.24.0) is public and
-latest. Source a86d91b72042ec3b61c0db893108a7dc56cda991 passed CI 47984341343.
-The public darwin-arm64 download matches SHA256SUMS. v0.24.0 adds Cognito managed
-login (OIDC discovery, authorization code with PKCE, token, userInfo, revoke,
-logout); see docs/COGNITO.md. Temporary release resources are removed.
+[v0.27.0](https://github.com/lyeith/eventbus/releases/tag/v0.27.0) was published
+on 2026-12-28 from 08f2d2b. It adds emailed sign-in codes, custom email
+senders, authentication method claims and sender-specific KMS support.
 
-Local delivery coverage:
+On 28 December, Plans Next used v0.27.0 on the laptop and v0.26.0 on SSD.
+The older plans-shared stack on SSD used v0.14.1. Those installations are
+separate from the working tree. The changes below target v0.28.0.
+
+The [29 December review](docs/PPA.md#gateway-and-service-ownership-review)
+extended the ownership work to the [gateway](docs/GATEWAY.md), scheduled
+targets, SSM and shutdown. Gateway startup rejects unbound or unused path
+mappings. The listener keeps escaped path components through HTTP and
+Lambda forwarding. Malformed explicit Lambda envelopes return 502.
+
+[Shared cleanup](docs/ARCHITECTURE.md#common-patterns-and-their-owners)
+separates one final result from a caller's wait. Lambda reloads and warm
+budget updates share worker retirement. EventBridge and Scheduler detach
+target inputs before calling integrations. SSM keeps 100 revisions without
+copying the history on each overwrite.
+
+The internal [retained observer](docs/RETAINED-OWNER.md#what-the-barrier-joins)
+now returns a typed lease. It releases once, including across concurrent
+callers. Failed completion is visible to the fixture barrier. The AWS request
+and response formats are unchanged by this internal interface migration.
+
+SQS queues and SNS topics use [one registration mechanism](docs/ARCHITECTURE.md#resource-ownership).
+Stale handles cannot operate on a replacement. Standard SNS requests select
+routes once and release the topic for app callbacks. FIFO retains ordered
+admission. A stopping Firehose stream keeps its name through a failed delete.
+EventBridge rule creation and updates share the same cancellation check.
+
+Invitation changes check delivery support for every requested medium
+before creating an account or replacing its temporary password.
+
+SES changes share template validation and reuse bulk defaults. Lambda
+delivery resolves its destination once per attempt. [Measurements](docs/PPA.md#ses-templates-and-lambda-destinations-28-december-2026).
+
+Local consumers now receive their handler budget at lease issuance. Expired
+receipts cannot renew or move work. See [the review](docs/PPA.md).
+
+Standard SQS scheduling uses active and recent lease usage. FIFO SNS sends
+its group ID only to FIFO SQS. Expiry, attempt replay and queue transfers
+use the original delivery identity. [Review and costs](docs/PPA.md#registration-and-retirement).
+The messaging guide describes the behavior and the backlog records the remaining
+SQS and SNS parity gaps. Plans audit and notification publishers need to opt
+in with `MessageGroupId`.
+
+## Local delivery coverage
 - SQS mapping Create/Get/List/Update/Delete and tags; filter-based removal,
   partial batch responses, 0–300s batching windows and batches up to 10,000.
   Exact 6 MiB admission, FIFO group bounds, original receipts and mapping/queue

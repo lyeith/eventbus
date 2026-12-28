@@ -3,6 +3,7 @@ package consumer
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -85,6 +86,32 @@ func TestLoadConsumerConfigRejectsSourceAsDeadLetterQueue(t *testing.T) {
 	_, err := LoadConsumerConfig(path)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "must differ")
+}
+
+func TestConsumerDeadLetterQueueType(t *testing.T) {
+	for _, tc := range []struct{ name, source, configured, want string }{
+		{"FIFO default", "orders.fifo", "", "orders-dlq.fifo"},
+		{"FIFO explicit", "orders.fifo", "failed.fifo", "failed.fifo"},
+		{"standard to FIFO", "orders", "failed.fifo", ""},
+		{"FIFO to standard", "orders.fifo", "failed", ""},
+		{"invalid source", "orders.fifo.fifo", "", ""},
+		{"invalid destination", "orders.fifo", "failed.fifo-dlq", ""},
+		{"longest standard default", strings.Repeat("q", 76), "", strings.Repeat("q", 76) + "-dlq"},
+		{"long source with explicit name", strings.Repeat("q", 80), "failed", "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "consumers.yaml")
+			data := "consumers:\n  - name: orders\n    handler: app.run\n    queue: " + tc.source + "\n    dead_letter_queue: " + tc.configured + "\n"
+			require.NoError(t, os.WriteFile(path, []byte(data), 0600))
+			cfg, err := LoadConsumerConfig(path)
+			if tc.want == "" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.Consumers[0].DeadLetterQueue)
+		})
+	}
 }
 
 func TestLoadConsumerConfigGoType(t *testing.T) {

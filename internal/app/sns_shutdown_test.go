@@ -161,7 +161,7 @@ func TestEventBusSNSShutdownJoinsAcceptedRuntimeAndChildBeforeCaptureClose(t *te
 		Functions: map[string]lambdaservice.Function{"sns-shutdown": {
 			Runtime: "provided", Command: []string{executable, "-test.run=^TestSNSLifecycleProvidedProcess$"}, Timeout: 15 * time.Second,
 			Environment: map[string]string{"EVENTBUS_SNS_LIFECYCLE_RUNTIME": "1", "SNS_LIFECYCLE_ENDPOINT": endpoint,
-				"SNS_LIFECYCLE_GATE": endpoint + "/__sns/gate", "SNS_LIFECYCLE_SIDE_EFFECT_TOPIC": sideEffect.ARN},
+				"SNS_LIFECYCLE_GATE": endpoint + "/__sns/gate", "SNS_LIFECYCLE_SIDE_EFFECT_TOPIC": sideEffect.ARN()},
 		}}, DevAsync: &lambdaservice.DevAsyncConfig{Workers: 1, Capacity: 2, RetryDelays: []time.Duration{0, 0}, LogPath: filepath.Join(directory, "lambda.jsonl")},
 	}, directory)
 	require.NoError(t, err)
@@ -173,7 +173,7 @@ func TestEventBusSNSShutdownJoinsAcceptedRuntimeAndChildBeforeCaptureClose(t *te
 		}
 	})
 	broker.SetLambdaDelivery(snsLambdaInvoker{runtime: functions})
-	_, err = broker.Subscribe(topic.ARN, "lambda", "arn:aws:lambda:us-east-1:000000000000:function:sns-shutdown", nil)
+	_, err = broker.Subscribe(topic.ARN(), "lambda", "arn:aws:lambda:us-east-1:000000000000:function:sns-shutdown", nil)
 	require.NoError(t, err)
 	var phase, captureClosed, capturedDuringDrain, joinedBeforeCaptureClose atomic.Bool
 	var processIDs [2]int
@@ -218,7 +218,7 @@ func TestEventBusSNSShutdownJoinsAcceptedRuntimeAndChildBeforeCaptureClose(t *te
 		}
 		serving.Close()
 	})
-	published, err := snsLifecycleSDK(endpoint, serving.Client()).Publish(t.Context(), &sns.PublishInput{TopicArn: aws.String(topic.ARN), Message: aws.String("accepted-before-shutdown")})
+	published, err := snsLifecycleSDK(endpoint, serving.Client()).Publish(t.Context(), &sns.PublishInput{TopicArn: aws.String(topic.ARN()), Message: aws.String("accepted-before-shutdown")})
 	require.NoError(t, err)
 	select {
 	case processIDs = <-gated:
@@ -269,7 +269,7 @@ func TestEventBusSNSShutdownJoinsAcceptedRuntimeAndChildBeforeCaptureClose(t *te
 			require.Equal(t, terminal[0].RequestID, record.Deliveries[0].InvocationRequestID)
 			admitted = true
 		}
-		if record.Operation == "Publish" && record.TargetARN == sideEffect.ARN && record.Message == "completed-"+aws.ToString(published.MessageId) {
+		if record.Operation == "Publish" && record.TargetARN == sideEffect.ARN() && record.Message == "completed-"+aws.ToString(published.MessageId) {
 			sideEffectCaptured = true
 		}
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lyeith/eventbus/internal/devactivity"
 )
 
 type State string
@@ -160,16 +161,13 @@ func (c *Coordinator) finishWorkLocked(id uint64, evidenceErr error) {
 	c.wakeLocked()
 }
 
-func (c *Coordinator) beginWorkLocked(kind, requestID string) func(error) {
+func (c *Coordinator) beginWorkLocked(kind, requestID string) *devactivity.Lease {
 	id := c.addWorkLocked(kind, requestID)
-	var once sync.Once
-	return func(evidenceErr error) {
-		once.Do(func() {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			c.finishWorkLocked(id, evidenceErr)
-		})
-	}
+	return devactivity.NewLease(func(evidenceErr error) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.finishWorkLocked(id, evidenceErr)
+	})
 }
 
 func (c *Coordinator) admissionErrorLocked() error {
@@ -193,7 +191,7 @@ func (c *Coordinator) descendantsAllowedLocked() bool {
 // BeginSource admits a new autonomous root only in the healthy open epoch.
 // Success changed closes only when intake is fenced. Refusal returns the current
 // all-work change signal atomically, so callers can park without losing wakes.
-func (c *Coordinator) BeginSource(kind, requestID string) (func(error), <-chan struct{}, error) {
+func (c *Coordinator) BeginSource(kind, requestID string) (*devactivity.Lease, <-chan struct{}, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.used = true
@@ -207,7 +205,7 @@ func (c *Coordinator) BeginSource(kind, requestID string) (func(error), <-chan s
 // owner. Retries retain the same lease. Completion denotes ownership/evidence,
 // never ordinary business success or failure. Transition hooks alone cannot
 // admit unrelated descendants.
-func (c *Coordinator) BeginActivity(kind, requestID string) (func(error), error) {
+func (c *Coordinator) BeginActivity(kind, requestID string) (*devactivity.Lease, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.used = true
@@ -221,7 +219,7 @@ func (c *Coordinator) BeginActivity(kind, requestID string) (func(error), error)
 // Its received CleanupOnly envelope may already be counted. Sources stay fenced;
 // descendants are admitted until joined, then an explicit Quiesce re-establishes
 // the held evidence barrier before fixture attestation or Resume.
-func (c *Coordinator) BeginCleanup(expectedGeneration uint64, kind, requestID string) (func(error), error) {
+func (c *Coordinator) BeginCleanup(expectedGeneration uint64, kind, requestID string) (*devactivity.Lease, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.used = true

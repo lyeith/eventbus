@@ -2,9 +2,14 @@
 // change. Accepted retries keep their original source lifetime until joined.
 package scheduler
 
-import "context"
+import (
+	"context"
+	"errors"
 
-func (s *Service) beginSource(ctx context.Context, name string) (func(error), bool) {
+	"github.com/lyeith/eventbus/internal/devactivity"
+)
+
+func (s *Service) beginSource(ctx context.Context, name string) (*devactivity.Lease, bool) {
 	if s.dev.Source == nil {
 		return nil, ctx.Err() == nil
 	}
@@ -12,9 +17,13 @@ func (s *Service) beginSource(ctx context.Context, name string) (func(error), bo
 		if ctx.Err() != nil {
 			return nil, false
 		}
-		complete, changed, err := s.dev.Source.BeginSource("scheduler.dispatch", name)
-		if err == nil && complete != nil {
-			return complete, true
+		lease, changed, err := s.dev.Source.BeginSource("scheduler.dispatch", name)
+		if err == nil {
+			if lease == nil {
+				s.recordEvidence(errors.New("Scheduler source admission returned no completion"))
+				return nil, false
+			}
+			return lease, true
 		}
 		// Refusal and its notification were captured atomically by the source
 		// owner. Resume between this call and the select cannot lose the wakeup.
@@ -26,4 +35,20 @@ func (s *Service) beginSource(ctx context.Context, name string) (func(error), bo
 			return nil, false
 		}
 	}
+}
+
+func (s *Service) recordEvidence(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.evidenceErr == nil {
+		s.evidenceErr = err
+	}
+}
+
+// DevEvidence preserves the first uncertain lifetime independently of
+// ordinary target rejection, including when the schedule is auto-deleted.
+func (s *Service) DevEvidence() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.evidenceErr
 }

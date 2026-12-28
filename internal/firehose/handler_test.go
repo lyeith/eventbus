@@ -2,8 +2,8 @@ package firehose
 
 import (
 	"context"
+	"net/http"
 	"testing"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/firehose"
@@ -53,6 +53,46 @@ func TestFirehoseCreateDeliveryStreamIdempotent(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, *r1.DeliveryStreamARN, *r2.DeliveryStreamARN)
+}
+
+func TestFirehoseCreateWhileDeleteRetainsRecords(t *testing.T) {
+	_, client, manager := setupTestServerWithFirehose(t)
+	input := &firehose.CreateDeliveryStreamInput{
+		DeliveryStreamName: aws.String("retry-delete"),
+		ExtendedS3DestinationConfiguration: &fhtypes.ExtendedS3DestinationConfiguration{
+			RoleARN:   aws.String("arn:aws:iam::000000000000:role/test"),
+			BucketARN: aws.String("arn:aws:s3:::test-bucket"),
+		},
+	}
+	// Fail the final PUT once. A retry must flush the original stream before reuse.
+	transport := manager.httpClient.Transport
+	manager.httpClient.Transport = firehoseTestTransport(func(req *http.Request) (*http.Response, error) {
+		_ = req.Body.Close()
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+	})
+	_, err := client.CreateDeliveryStream(t.Context(), input)
+	require.NoError(t, err)
+	stream := manager.GetStream(*input.DeliveryStreamName)
+	_, err = manager.PutRecord(stream, []byte("original"))
+	require.NoError(t, err)
+	err = manager.DeleteStream(t.Context(), stream.Name)
+	manager.httpClient.Transport = transport
+	require.Error(t, err)
+
+	_, err = client.CreateDeliveryStream(t.Context(), input)
+	var inUse *fhtypes.ResourceInUseException
+	require.ErrorAs(t, err, &inUse)
+	snapshot, found := manager.Snapshot(stream.Name)
+	require.True(t, found)
+	require.Equal(t, "DELETING", snapshot.Status)
+	require.Equal(t, 1, snapshot.BufferedRecords)
+	_, err = client.DeleteDeliveryStream(t.Context(), &firehose.DeleteDeliveryStreamInput{DeliveryStreamName: input.DeliveryStreamName})
+	require.NoError(t, err)
+	_, err = client.CreateDeliveryStream(t.Context(), input)
+	require.NoError(t, err)
+	require.NotSame(t, stream, manager.GetStream(stream.Name))
+	_, err = manager.PutRecord(stream, []byte("stale"))
+	require.Error(t, err)
 }
 
 func TestFirehoseDescribeDeliveryStream(t *testing.T) {
@@ -111,6 +151,12 @@ func TestFirehoseDeleteDeliveryStream(t *testing.T) {
 		DeliveryStreamName: aws.String("delete-stream"),
 	})
 	require.NoError(t, err)
+
+	_, err = fhClient.DeleteDeliveryStream(ctx, &firehose.DeleteDeliveryStreamInput{
+		DeliveryStreamName: aws.String("delete-stream"),
+	})
+	var missing *fhtypes.ResourceNotFoundException
+	require.ErrorAs(t, err, &missing)
 
 	// Describe should fail
 	_, err = fhClient.DescribeDeliveryStream(ctx, &firehose.DescribeDeliveryStreamInput{
@@ -192,9 +238,10 @@ func TestFirehosePutRecordToNonexistent(t *testing.T) {
 }
 
 func TestFirehoseFlushToS3(t *testing.T) {
-	ts, fhClient, fm := setupTestServerWithFirehose(t)
-	ctx := context.Background()
-	_ = ts
+	_, fhClient, fm := setupTestServerWithFirehose(t)
+	ctx := t.Context()
+	activity := &firehoseTestActivity{}
+	require.NoError(t, fm.SetDevActivity(activity))
 
 	// Create stream with very short buffer interval for testing
 	_, err := fhClient.CreateDeliveryStream(ctx, &firehose.CreateDeliveryStreamInput{
@@ -221,13 +268,14 @@ func TestFirehoseFlushToS3(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Wait for flush (1s interval + some margin)
-	time.Sleep(2 * time.Second)
-
-	// Verify the S3 mock received the data
-	ds := fm.GetStream("flush-stream")
-	ds.mu.Lock()
-	bufferLen := len(ds.buffer)
-	ds.mu.Unlock()
-	assert.Equal(t, 0, bufferLen, "Buffer should be empty after flush")
+	// The stream ticker starts before the record arrives. Wait for the
+	// normal delivery completion, which follows the destination response.
+	awaitFirehoseSettled(t, fm, activity)
+	_, completed, dirty := activity.counts()
+	require.Equal(t, 1, completed)
+	require.Zero(t, dirty)
+	snapshot, found := fm.Snapshot("flush-stream")
+	require.True(t, found)
+	require.Zero(t, snapshot.BufferedRecords)
+	require.Zero(t, snapshot.PendingObjects)
 }

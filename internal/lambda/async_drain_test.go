@@ -28,6 +28,36 @@ func waitAsyncAdmissionClosed(t *testing.T, service *Service) {
 	t.Fatal("async admission did not stop")
 }
 
+type idleWaitContext struct {
+	context.Context
+	finish func()
+}
+
+func (ctx idleWaitContext) Done() <-chan struct{} {
+	ctx.finish()
+	return ctx.Context.Done()
+}
+
+func TestWaitAsyncIdleReportsCompletedFailureOnCancellation(t *testing.T) {
+	failure := errors.New("terminal evidence unavailable")
+	for range 32 {
+		service := &Service{asyncOutstanding: 1, asyncWake: make(chan struct{})}
+		ctx, cancel := context.WithCancel(t.Context())
+		err := service.WaitAsyncIdle(idleWaitContext{ctx, func() {
+			service.mu.Lock()
+			service.asyncOutstanding = 0
+			service.asyncEvidenceErr = failure
+			service.wakeAsyncLocked()
+			service.mu.Unlock()
+			cancel()
+		}})
+		cancel()
+		if !errors.Is(err, failure) {
+			t.Fatalf("completed failure replaced by %v", err)
+		}
+	}
+}
+
 func TestDrainAsyncPreservesSynchronousNestedInvoke(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("Node unavailable")

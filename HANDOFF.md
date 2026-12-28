@@ -1,60 +1,78 @@
 # Handoff
 
-Released v0.24.0 on 2026-12-08:
-https://github.com/lyeith/eventbus/releases/tag/v0.24.0
-Exact tag source a86d91b72042ec3b61c0db893108a7dc56cda991.
-https://github.com/lyeith/eventbus/actions/runs/47984341343
+## 2026-12-29 release candidate v0.28.0
 
-Changes:
-- 0354430 shares the password, grant and token-minting checks.
-- fa5a30f adds managed login OAuth 2.0 and OIDC endpoints.
-- 59149ed proves managed login with go-oidc and x/oauth2.
-- a86d91b documents coverage and gaps.
+The laptop checkout is `/Volumes/Work/davidwong/eventbus-ml`. Local main,
+GitHub main and [v0.27.0](https://github.com/lyeith/eventbus/releases/tag/v0.27.0)
+were at 08f2d2b. The changes below target v0.28.0. The separate Linux
+receive proof remains on `sp3/504-receive-boundary-v014-20261107` (16a7e41).
 
-Known flake: TestConsumerOwnershipFailureFencesAllPollersAndJoinsActualCleanup
-failed once in a full local `go test -race ./...` on a loaded laptop (5 s
-cleanup wait) and passed 5/5 alone; CI passed.
+On 28 December the laptop's Plans Next binary matched its v0.27.0 release pin.
+On SSD, Plans Next ran v0.26.0 (5fb54ed), and the running plans-shared
+Linux binary matched the v0.14.1 release checksum. There was no EventBus
+checkout under SSD's `~/Projects`. No stack was restarted or upgraded.
 
-## Earlier: v0.23.0
-Released v0.23.0 on 2026-11-25:
-https://github.com/lyeith/eventbus/releases/tag/v0.23.0
-Exact tag source 2a8b22bc2334590b22e4bf977719beebc2ea3604.
-https://github.com/lyeith/eventbus/actions/runs/45557958852
+## Design and verification
 
-Changes:
-- 2ed625b adds SQS mapping List, Update and tags, released here.
-- aefc67d adds compiled Lambda filter criteria and windowed batch selection.
-  Messaging deletes filtered records and preserves pre-admitted payloads,
-  original leases, FIFO group caps and handler timeout headroom. Update keeps
-  the original bound source and joins the prior generation.
-- 35a5863 adds SNS retries and local webhooks through the existing SNS
-  publication/capture owner, plus Lambda async policy and terminal destinations
-  through the existing Lambda worker. App composes local fixture HTTP/S and
-  destination adapters plus SNS/Lambda shutdown. Shared signed S3 PUT transport
-  retains Firehose behavior and supplies Lambda failure object writes.
-- 2a8b22b registers the S3 transport in the architecture guard. The draft was
-  rebuilt and verified from this final commit before publication.
+[Resource ownership](docs/ARCHITECTURE.md#resource-ownership) distinguishes
+a name lookup, work bound to one registration and already admitted work.
+[The review](docs/PPA.md#registration-and-retirement) records the failures,
+design choices, guards, limitations and measurements.
 
-Verification:
-- Full CI Go race/vet, frozen SDKs and Express/Swagger passed.
-- Combined local SDK batch, partial failure, SNS webhook/async, and filter
-  proofs are in /tmp/eventbus-v023-local-sdk.log and
-  /tmp/eventbus-v023-filter-sdk.log. The first filter run had a fixture PASS
-  marker mismatch, fixed before the final run. Scoped race/vet and final
-  compatibility corrections also passed.
-- Actual packaged Linux amd64 CLI passed real boto3 HTTP/S confirmations,
-  stable retry IDs, effective policy, raw delivery, DLQ, Lambda async
-  configuration/destinations and pending retry drain.
-  /tmp/eventbus-v023-final-linux-package.log.
-- Shared signed S3 path tested with VersityGW and boto3.
-  /tmp/eventbus-s3delivery-versity-race.log.
-- macOS arm64 service/gateway help passed on native hardware. Remaining
-  two targets passed cross-build/format checks. All eight embed the clean
-  source revision and CGO disabled. All nine public assets were downloaded
-  and checked against the built manifest.
-  /tmp/eventbus-v023-final-artifact-audit.log and
-  /tmp/eventbus-v023-public-verification.log.
+- SQS and SNS share owner checks and retirement. Queue transfers check
+  both registrations and eligibility while holding the ordered pair.
+- Standard SNS publication snapshots routes once, rechecks at capture
+  and releases the topic for integrations. FIFO keeps ordered submission.
+  Restoration checks current subscription rules. A capture sink must never
+  reenter the broker.
+- A failed Firehose delete retains the stream until retry. EventBridge rule
+  writes recheck cancellation after waiting for the current rule.
+- [Messaging](docs/MESSAGING.md) describes fair queues, visibility, lease
+  settlement and FIFO replay. [Backlog](docs/BACKLOG.md#remaining-sqs-and-sns-behavior)
+  tracks parity gaps. Plans publishers opt in using `MessageGroupId`.
+- [The review](docs/PPA.md) also covers Cognito invitation contacts, shared
+  SES validation and bulk rendering, and Lambda destination resolution.
+- [Gateway and service review](docs/PPA.md#gateway-and-service-ownership-review)
+  records the route ordering, escaped path, Lambda envelope and socket
+  lifetime fixes. Check existing recipes for unbound or unused path mappings
+  before upgrading. Invalid mappings are rejected at startup.
+- [Lifecycle](internal/lifecycle/join.go) shares one-shot results and bounded
+  waiting. Keep retryable receipt and stream cleanup independent. Lambda
+  reload and warm tuning now join retirement through the worker pool.
+- Scheduler checks time and token replay again after target validation.
+  EventBridge keeps retry input private. SSM bounds history by revision.
+- Internal activity and source observers return [a lease](internal/devactivity/ports.go).
+  Run HTTP envelopes through it. Use inline release for caller-owned work
+  or join when the worker must continue after an interrupted callback.
 
-Owned release outputs, downloads, worktree, temporary .venv and test processes
-removed. Host log retention applies. No live stack or cloud resources changed.
-See docs/BACKLOG.md for the local boundary and managed AWS exclusions.
+On 28 December the Go race suite, default and tagged vet, Linux amd64
+cross-build and all 36 local SDK scenarios passed. The review records
+the SNS fanout, contention, filtering and FIFO performance fixtures.
+
+On 29 December the race suite passed all 28 packages with tests. Default
+and tagged vet passed, as did tagged compilation on macOS arm64 and Linux
+amd64. All 36 local SDK scenarios passed under the race detector, including
+boto3 1.40.61 and 1.39.4 and the recurring EventBridge minute schedule.
+Express/Swagger passed through both gateway payload formats. Native RustFS
+verified six retained records across a 503, recovery to zero and final drain.
+Both CLIs built for all four release targets and all eight checksums matched.
+The packaged macOS arm64 pair exercised route precedence, recipe rejection,
+SSM version eviction and graceful shutdown on loopback. No live AWS tests
+ran. Removed temporary SDK environments, build outputs and storage fixtures.
+Logs use host temporary storage.
+
+## Previous releases
+
+- [v0.24.0](https://github.com/lyeith/eventbus/releases/tag/v0.24.0)
+  (a86d91b, [CI](https://github.com/lyeith/eventbus/actions/runs/47984341343))
+  added managed login OAuth 2.0, OIDC and native relying-party verification.
+  `TestConsumerOwnershipFailureFencesAllPollersAndJoinsActualCleanup` once
+  exceeded its five-second cleanup wait on a loaded laptop. It passed five
+  isolated runs and CI.
+- [v0.23.0](https://github.com/lyeith/eventbus/releases/tag/v0.23.0)
+  (2a8b22b, [CI](https://github.com/lyeith/eventbus/actions/runs/45557958852))
+  added SQS mapping CRUD and tags, filtering, windowed batches, SNS retries,
+  HTTP/S confirmations and Lambda async destinations. The release checked
+  the packaged Linux CLI, shared S3 transport and all nine public assets.
+  [The earlier handoff](https://github.com/lyeith/eventbus/blob/08f2d2b/HANDOFF.md)
+  has the release verification details.

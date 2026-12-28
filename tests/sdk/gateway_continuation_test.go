@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/lyeith/eventbus/internal/cognito"
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/lyeith/eventbus/internal/devquiescence"
 	"github.com/lyeith/eventbus/internal/gateway"
 	"github.com/lyeith/eventbus/internal/lambda"
@@ -353,7 +354,7 @@ func TestRetainedGatewayAuthenticatedNativeContinuations(t *testing.T) {
 		}
 		return snapshot
 	}
-	runChain := func(chain, endpoint string, shutdown bool, cleanupComplete func(error)) devquiescence.Snapshot {
+	runChain := func(chain, endpoint string, shutdown bool, cleanup *devactivity.Lease) devquiescence.Snapshot {
 		call := asyncRequest(endpoint, fmt.Sprintf(`{"chain":%q}`, chain))
 		waitRow("caller-started", chain)
 		if shutdown {
@@ -404,9 +405,7 @@ func TestRetainedGatewayAuthenticatedNativeContinuations(t *testing.T) {
 		require.NoError(t, json.Unmarshal(native.body, &result))
 		require.Equal(t, chain, result.Chain)
 		require.True(t, result.Completed)
-		if cleanupComplete != nil {
-			cleanupComplete(nil)
-		}
+		require.NoError(t, cleanup.Join(nil))
 		return assertBarrier(barrier, shutdown)
 	}
 	unowned := request(continuation.URL+"/app/work?fixture=owned", `{"chain":"forbidden","marker":"native-payload"}`, auth.Token, nil)
@@ -419,7 +418,7 @@ func TestRetainedGatewayAuthenticatedNativeContinuations(t *testing.T) {
 	// acceptance proof; this fixture owns only native HTTP/JWT composition.
 	completeCleanup, err := owner.BeginCleanup(held.Generation, "cleanup.fixture", "SDK-native-cleanup")
 	require.NoError(t, err)
-	t.Cleanup(func() { completeCleanup(nil) })
+	t.Cleanup(func() { require.NoError(t, completeCleanup.Join(nil)) })
 	cleanupHeld := runChain("cleanup", callbackURL+"/2015-03-31/functions/continuation-cleanup:live/invocations", false, completeCleanup)
 	require.Equal(t, held.Generation, cleanupHeld.Generation)
 	refused := request(continuation.URL+"/app/work?fixture=owned", `{"chain":"forbidden","marker":"native-payload"}`, auth.Token, nil)

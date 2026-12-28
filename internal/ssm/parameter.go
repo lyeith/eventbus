@@ -16,7 +16,33 @@ func newParameterError(code, message string) error {
 }
 
 func validateParameterName(name string) (string, error) {
-	name = strings.TrimSpace(name)
+	return validateHierarchy(strings.TrimSpace(name))
+}
+
+// A path allows root and one trailing separator. The remaining levels
+// follow the same rules as a parameter name.
+func validateParameterPath(path string) (string, error) {
+	path = strings.TrimSpace(path)
+	if path == "/" {
+		return path, nil
+	}
+	if !strings.HasPrefix(path, "/") {
+		return "", newParameterError("ValidationException", "Path must begin with /")
+	}
+	return validateHierarchy(strings.TrimSuffix(path, "/"))
+}
+
+// Fixture queries also accept an empty root and ignore trailing slashes.
+// The native adapter requires an explicit path and validates each level.
+func fixturePath(path string) string {
+	path = strings.TrimRight(strings.TrimSpace(path), "/")
+	if path == "" {
+		return "/"
+	}
+	return path
+}
+
+func validateHierarchy(name string) (string, error) {
 	if len(name) == 0 || len(name) > 1011 {
 		return "", newParameterError("ValidationException", "Name must contain 1 to 1011 characters")
 	}
@@ -26,16 +52,16 @@ func validateParameterName(name string) (string, error) {
 			return "", newParameterError("ValidationException", "Name contains an invalid character")
 		}
 	}
-	hierarchy := strings.TrimPrefix(name, "/")
-	if hierarchy == "" || strings.HasSuffix(hierarchy, "/") || strings.Contains(hierarchy, "//") {
+	if strings.HasSuffix(name, "/") || strings.Contains(name, "//") {
 		return "", newParameterError("ValidationException", "Name must identify a parameter, not an empty hierarchy level")
 	}
-	if len(strings.Split(hierarchy, "/")) > 15 {
+	if strings.Count(strings.TrimPrefix(name, "/"), "/") >= 15 {
 		return "", newParameterError("HierarchyLevelLimitExceededException", "A parameter hierarchy can contain at most 15 levels")
 	}
 	return name, nil
 }
 
+// Split the wire selector only. The store validates names for all callers.
 func parameterSelector(input string) (name string, version int64, selector string, err error) {
 	input = strings.TrimSpace(input)
 	if strings.HasPrefix(input, "arn:") {
@@ -54,8 +80,7 @@ func parameterSelector(input string) (name string, version int64, selector strin
 			return "", 0, "", newParameterError("ValidationException", "Only positive numeric version selectors are supported; labels are not supported")
 		}
 	}
-	name, err = validateParameterName(name)
-	return name, version, selector, err
+	return name, version, selector, nil
 }
 
 func parameterErrorCode(err error) (string, string) {

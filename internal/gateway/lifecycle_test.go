@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,39 @@ import (
 
 func publicFixture(backend string) Config {
 	return Config{Routes: []RouteConfig{{Path: "/{proxy+}", Method: "ANY", Integration: IntegrationConfig{Type: "HTTP_PROXY", URI: backend + "/{proxy}"}}}}
+}
+
+func TestProxyResponseBuffersArePrivateAndReusedAcrossHandlers(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, strings.Repeat(r.URL.Path, 8192))
+	}))
+	defer backend.Close()
+	cfg := publicFixture(backend.URL)
+	cfg.Routes[0].Path = "/api/{proxy+}"
+	gateway := newTestGateway(t, cfg, Options{FrontendProxy: backend.URL + "/ui"})
+	for path, want := range map[string]string{"/api/service": "/service", "/assets/file": "/ui/assets/file"} {
+		w := httptest.NewRecorder()
+		gateway.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != 200 || w.Body.String() != strings.Repeat(want, 8192) {
+			t.Fatalf("incorrect response for %s, status %d length %d", path, w.Code, w.Body.Len())
+		}
+	}
+	api, frontend := gateway.proxy.BufferPool, gateway.frontend.(*httputil.ReverseProxy).BufferPool
+	if api == nil || frontend == nil {
+		t.Fatal("unpooled HTTP response copies")
+	}
+	first, second := api.Get(), frontend.Get()
+	first[0] = 42
+	if second[0] != 0 {
+		t.Fatal("overlapping responses shared bytes")
+	}
+	api.Put(first)
+	next := frontend.Get()
+	if &first[0] != &next[0] || next[0] != 0 {
+		t.Fatal("returned buffer was not cleared and reused")
+	}
+	frontend.Put(second)
+	frontend.Put(next)
 }
 
 func TestConnectionHeadersCannotSpoofForwardingOrDeleteMintedHeaders(t *testing.T) {
@@ -161,7 +195,7 @@ func TestFrontendSPAFallbackAndConfigStrictness(t *testing.T) {
 }
 
 func TestIntegrationURIWithoutPathTargetsRoot(t *testing.T) {
-	target, _, err := compileTestIntegration(t, IntegrationConfig{Type: "HTTP_PROXY", URI: "http://backend"}).mapRequest(mappingInput{request: httptest.NewRequest("GET", "/source", nil)})
+	target, _, err := compileTestIntegration(t, "/source", IntegrationConfig{Type: "HTTP_PROXY", URI: "http://backend"}).mapRequest(mappingInput{request: httptest.NewRequest("GET", "/source", nil)})
 	if err != nil || target.Path != "/" {
 		t.Fatalf("root integration: target=%v err=%v", target, err)
 	}

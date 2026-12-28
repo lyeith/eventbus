@@ -97,9 +97,14 @@ consumers:
       AWS_REGION: us-east-1
 ```
 
-Create the source queue, its DLQ (default `<queue>-dlq`) and SNS subscription
-through the SDK. Without a provisioned DLQ, failures keep retrying. Send
-directly with SQS `SendMessage`/`SendMessageBatch`, or publish through SNS.
+Create the source queue, its dead-letter queue (DLQ) and SNS subscription
+through the SDK. A standard queue named `orders` defaults to `orders-dlq`.
+The FIFO equivalent `orders.fifo` defaults to `orders-dlq.fifo`. An explicit
+`dead_letter_queue` must be a different valid queue name of the same type.
+If the generated name exceeds 80 characters, set a shorter name explicitly.
+Without a usable, provisioned DLQ, failed records keep retrying.
+
+Send directly with SQS `SendMessage`/`SendMessageBatch`, or publish through SNS.
 `Records` preserve custom/system attributes, checksums, queue ARN and region.
 Direct sends and raw SNS subscriptions put the application message in `body`;
 otherwise parse the SNS JSON envelope to read its `Message`. Go handlers read this event from stdin. Python handlers use
@@ -108,8 +113,8 @@ otherwise parse the SNS JSON envelope to read its `Message`. Go handlers read th
 SDK endpoints, credentials and app configuration through `env`, even if those
 variables are exported in the parent shell.
 
-Defaults: batch size 1, timeout 60 seconds, five receives before dead-lettering,
-DLQ name `<queue>-dlq`. Handlers can return
+By default, the consumer takes one record, allows 60 seconds for the handler
+and tries the DLQ after five receives. Handlers can return
 `{"batchItemFailures":[{"itemIdentifier":"<message-id>"}]}` to retry selected
 records. Go handlers write one JSON result to stdout (`{}` accepts the whole
 batch); Python handlers return the result object. Send diagnostic logs to stderr.

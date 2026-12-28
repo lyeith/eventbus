@@ -13,9 +13,13 @@ import (
 	"testing"
 )
 
-func compileTestIntegration(t *testing.T, config IntegrationConfig) *compiledIntegration {
+func compileTestIntegration(t *testing.T, path string, config IntegrationConfig) *compiledIntegration {
 	t.Helper()
-	plan, err := compileIntegration(config)
+	template, err := parseTemplate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := compileIntegration(config, template)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +42,7 @@ func TestCompiledIntegrationPreservesSourcesPrecedenceAndOwnedOutput(t *testing.
 			"integration.request.querystring.z-copy":  "method.request.querystring.shadow",
 		},
 	}
-	plan := compileTestIntegration(t, cfg)
+	plan := compileTestIntegration(t, "/{proxy+}", cfg)
 	request := httptest.NewRequest("GET", "/source?shadow=caller1&shadow=caller2&tag=caller&keep=yes", nil)
 	request.Header["X-Source"] = []string{"one", "two"}
 	request.Header.Set("Authorization", "private")
@@ -79,7 +83,7 @@ func TestCompiledIntegrationPreservesSourcesPrecedenceAndOwnedOutput(t *testing.
 }
 
 func TestCompiledIntegrationPreservesSequentialRepeatedPlaceholders(t *testing.T) {
-	plan := compileTestIntegration(t, IntegrationConfig{URI: "http://backend/{first}/{second}/{first}"})
+	plan := compileTestIntegration(t, "/{first}/{second}", IntegrationConfig{URI: "http://backend/{first}/{second}/{first}"})
 	target, _, err := plan.mapRequest(mappingInput{request: httptest.NewRequest("GET", "/", nil), parameters: map[string]string{"first": "a{second}", "second": "b"}})
 	if err != nil || target.Path != "/ab/b/ab" {
 		t.Fatalf("sequential placeholder semantics changed: target=%v err=%v", target, err)
@@ -89,13 +93,13 @@ func TestCompiledIntegrationPreservesSequentialRepeatedPlaceholders(t *testing.T
 func TestCompiledIntegrationStillRejectsMissingOrUnsafeSources(t *testing.T) {
 	for _, source := range []string{"method.request.path.missing", "method.request.header.X-Missing", "method.request.querystring.missing", "context.authorizer.missing", "context.authorizer.principalId", "stageVariables.missing"} {
 		t.Run(source, func(t *testing.T) {
-			plan := compileTestIntegration(t, IntegrationConfig{URI: "http://backend", RequestParameters: map[string]string{"integration.request.header.X-Mapped": source}})
+			plan := compileTestIntegration(t, "/{missing}", IntegrationConfig{URI: "http://backend", RequestParameters: map[string]string{"integration.request.header.X-Mapped": source}})
 			if _, _, err := plan.mapRequest(mappingInput{request: httptest.NewRequest("GET", "/", nil)}); err == nil {
 				t.Fatal("absent source became an empty mapped header")
 			}
 		})
 	}
-	plan := compileTestIntegration(t, IntegrationConfig{URI: "http://backend", RequestParameters: map[string]string{"integration.request.header.X-Mapped": "context.authorizer.value"}})
+	plan := compileTestIntegration(t, "/{missing}", IntegrationConfig{URI: "http://backend", RequestParameters: map[string]string{"integration.request.header.X-Mapped": "context.authorizer.value"}})
 	for _, value := range []string{"value\r\nInjected: true", "value\x00"} {
 		if _, _, err := plan.mapRequest(mappingInput{request: httptest.NewRequest("GET", "/", nil), authorizer: authorizerResponse{Context: map[string]string{"value": value}}}); err == nil {
 			t.Fatal("unsafe header source accepted")

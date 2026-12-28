@@ -41,9 +41,7 @@ func performanceRouteGateway(t *testing.T, routes []RouteConfig, base string) *G
 			"X-Performance-Target": []string{request.URL.Path},
 		}, Body: http.NoBody, Request: request}, nil
 	})
-	for index := range gateway.routes {
-		gateway.routes[index].proxy.Transport = transport
-	}
+	gateway.proxy.Transport = transport
 	return gateway
 }
 
@@ -221,7 +219,7 @@ func (owner *performanceCacheOwner) event(token, suffix string) requestEvent {
 	if token != "" {
 		request.Header.Set("Authorization", token)
 	}
-	return newRequestEvent(owner.gateway.config, owner.gateway.routes[0].config, request, map[string]string{"proxy": suffix}, "performance-request")
+	return testRequestEvent(owner.gateway.config, owner.gateway.routes[0].config, request, map[string]string{"proxy": suffix}, "performance-request")
 }
 
 // Prefill through real authorize/admission, not a copied cache-key classifier.

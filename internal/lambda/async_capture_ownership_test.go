@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lyeith/eventbus/internal/localexec"
@@ -353,6 +354,125 @@ func TestAsyncPendingAdmissionRemainsOwnedAcrossClose(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLambdaShutdownBudgetOwnership(t *testing.T) {
+	type phase = func(*Service, context.Context) error
+	for _, tc := range []struct {
+		name          string
+		first, next   phase
+		canceledFirst bool
+		wantAbort     bool
+	}{
+		{"close-follower", (*Service).Close, (*Service).Close, false, false},
+		{"drain-follower", (*Service).DrainAsync, (*Service).DrainAsync, false, false},
+		{"drain-after-close", (*Service).Close, (*Service).DrainAsync, false, false},
+		{"forced-close-during-drain", (*Service).DrainAsync, (*Service).Close, false, true},
+		{"canceled-close-owner", (*Service).Close, (*Service).Close, true, true},
+		{"canceled-drain-owner", (*Service).DrainAsync, (*Service).DrainAsync, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writer := newAsyncOwnershipCapture("queued", "event")
+			service := asyncOwnershipService(t, map[string]Function{"event": providedFunction(t, "echo")}, t.TempDir(), nil, writer, 1, 1)
+			admission := startAsyncOwnershipAdmission(service, "event")
+			blocked := awaitAsyncOwnership(t, writer.entered, "queued capture")
+
+			expired, cancel := context.WithCancel(t.Context())
+			cancel()
+			first, next := t.Context(), expired
+			if tc.canceledFirst {
+				first, next = next, first
+			}
+			const peers = 8
+			results := make(chan error, peers+1)
+			go func() { results <- tc.first(service, first) }()
+			waitAsyncAdmissionClosed(t, service)
+			entered := make(chan struct{})
+			for range peers {
+				go func() {
+					entered <- struct{}{}
+					results <- tc.next(service, next)
+				}()
+			}
+			for range peers {
+				awaitAsyncOwnership(t, entered, "shutdown follower")
+			}
+			var want error
+			if tc.wantAbort {
+				want = context.Canceled
+				awaitAsyncOwnership(t, service.asyncContext.Done(), "permanent abort")
+			}
+			if len(results) != 0 {
+				t.Fatal("shutdown returned before queued capture joined")
+			}
+			writer.open()
+			if accepted := awaitAsyncOwnership(t, admission, "admission"); accepted.err != nil || accepted.admission.RequestID != blocked.RequestID {
+				t.Fatalf("admission lost during shutdown: %+v", accepted)
+			}
+			for range peers + 1 {
+				if err := awaitAsyncOwnership(t, results, "joined shutdown"); !errors.Is(err, want) {
+					t.Fatalf("shutdown returned %v, want %v", err, want)
+				}
+			}
+			if err := service.Close(t.Context()); !errors.Is(err, want) {
+				t.Fatalf("repeated close returned %v, want %v", err, want)
+			}
+			summary := service.DevAsyncDrainSummary()
+			if tc.wantAbort {
+				assertAsyncOwnershipCapture(t, writer, blocked.RequestID, "queued", "canceled")
+				if summary.PendingAdmissions != 1 {
+					t.Fatalf("lost pending admission at abort: %+v", summary)
+				}
+			} else {
+				assertAsyncOwnershipCapture(t, writer, blocked.RequestID, "queued", "running", "succeeded")
+				if !summary.CapturedAt.IsZero() {
+					t.Fatalf("follower invented an abort: %+v", summary)
+				}
+			}
+		})
+	}
+}
+
+func TestCloseBudgetCannotRewriteCompletedAsyncDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		releasing, release := make(chan struct{}), make(chan struct{})
+		observer := &activityRecorder{onRelease: func(error) {
+			close(releasing)
+			<-release
+		}}
+		service := newActivityService(t, map[string]Function{"event": providedFunction(t, "echo")}, t.TempDir(), observer, nil, nil)
+		if err := service.DrainAsync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		refused := errors.New("synchronous admission capture refused")
+		started, finish := make(chan struct{}), make(chan struct{})
+		go func() {
+			_, _ = service.ExecuteObserved(t.Context(), InvokeInput{FunctionName: "event", Payload: []byte("{}")}, func(InvocationMetadata) error {
+				close(started)
+				<-finish
+				return refused
+			})
+		}()
+		<-started
+		expired, cancel := context.WithCancel(t.Context())
+		cancel()
+		closed := make(chan error, 1)
+		go func() { closed <- service.Close(expired) }()
+		synctest.Wait()
+		close(finish)
+		<-releasing
+		synctest.Wait()
+		if len(closed) != 0 {
+			t.Error("final close returned before synchronous release joined")
+		}
+		close(release)
+		if err := <-closed; !errors.Is(err, context.Canceled) || !errors.Is(err, refused) {
+			t.Fatalf("lost final close budget or synchronous evidence: %v", err)
+		}
+		if err := service.DrainAsync(t.Context()); err != nil || !service.DevAsyncDrainSummary().CapturedAt.IsZero() {
+			t.Fatalf("final cleanup retroactively aborted a successful async drain: %v", err)
+		}
+	})
 }
 
 func TestAsyncBlockedTerminalCaptureCannotDelayAnotherChildCancellation(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"sort"
 	"strconv"
@@ -74,35 +75,22 @@ func (s *Handler) queueForURL(raw string) (*Queue, *sqsError) {
 	if len(parts) != 2 || parts[1] == "" || (parts[0] != "queue" && parts[0] != s.broker.accountID) {
 		return nil, newSQSError("InvalidAddress", "QueueUrl must identify a queue in this account")
 	}
-	if !queueNamePattern.MatchString(parts[1]) || len(parts[1]) > 80 {
+	if _, _, valid := SplitQueueName(parts[1]); !valid {
 		return nil, newSQSError("InvalidAddress", "QueueUrl is invalid")
 	}
 
-	q := s.broker.GetQueue(queueNameFromURL(raw))
+	// Resolve once. Each operation locks that exact registration when
+	// accessing mutable state, including after a concurrent replacement.
+	q := s.broker.GetQueue(parts[1])
 	if q == nil {
-		return nil, newSQSError("QueueDoesNotExist", "The specified queue does not exist")
-	}
-	q.mu.Lock()
-	deleted := q.deleted
-	q.mu.Unlock()
-	if deleted {
 		return nil, newSQSError("QueueDoesNotExist", "The specified queue does not exist")
 	}
 	return q, nil
 }
-func cloneStringMap(values map[string]string) map[string]string {
-	result := make(map[string]string, len(values))
-	for name, value := range values {
-		result[name] = value
-	}
-	return result
-}
+
 func (b *Broker) createSQSQueue(name string, attrs, tags map[string]string) (*Queue, *sqsError) {
-	base := name
-	if strings.HasSuffix(name, ".fifo") {
-		base = strings.TrimSuffix(name, ".fifo")
-	}
-	if len(name) < 1 || len(name) > 80 || !queueNamePattern.MatchString(base) {
+	_, suffix, valid := SplitQueueName(name)
+	if !valid {
 		return nil, newSQSError("InvalidParameterValue", "QueueName must be 1 to 80 characters using letters, numbers, hyphens, and underscores")
 	}
 	if err := validateQueueAttributes(attrs, true); err != nil {
@@ -111,23 +99,12 @@ func (b *Broker) createSQSQueue(name string, attrs, tags map[string]string) (*Qu
 	if err := validateSQSQueueTags(tags); err != nil {
 		return nil, err
 	}
-	merged := defaultQueueAttributes()
-	for key, value := range attrs {
-		merged[key] = value
-	}
-	if (merged["FifoQueue"] == "true") != strings.HasSuffix(name, ".fifo") {
+	if (attrs["FifoQueue"] == "true") != (suffix != "") {
 		return nil, newSQSError("InvalidParameterValue", "FifoQueue must match the .fifo queue suffix")
 	}
-	if merged["FifoQueue"] == "true" {
-		if _, ok := merged["ContentBasedDeduplication"]; !ok {
-			merged["ContentBasedDeduplication"] = "false"
-		}
-		if merged["DeduplicationScope"] == "" {
-			merged["DeduplicationScope"] = "queue"
-		}
-		if merged["FifoThroughputLimit"] == "" {
-			merged["FifoThroughputLimit"] = "perQueue"
-		}
+	merged := defaultQueueAttributes(name)
+	for key, value := range attrs {
+		merged[key] = value
 	}
 	if merged["KmsMasterKeyId"] != "" {
 		if _, explicit := attrs["SqsManagedSseEnabled"]; !explicit {
@@ -147,29 +124,27 @@ func (b *Broker) createSQSQueue(name string, attrs, tags map[string]string) (*Qu
 		b.mu.Lock()
 		existing := b.queues[name]
 		if existing == nil {
-			if deleted, ok := b.sqsStateLocked().DeletedQueues[name]; ok && time.Since(deleted) < 60*time.Second {
+			now := time.Now()
+			b.queueCooldowns.prune(now)
+			if _, cooling := b.queueCooldowns.get(name, now); cooling {
 				b.mu.Unlock()
 				return nil, newSQSError("QueueDeletedRecently", "Wait 60 seconds after deleting a queue before recreating it")
 			}
-			q := newQueue(b, name, merged, cloneStringMap(tags))
-			b.queues[name] = q
-			b.arnIndex[q.ARN] = q
+			q := b.registerQueueLocked(name, merged, maps.Clone(tags), 0, 0)
 			b.mu.Unlock()
 			return q, nil
 		}
 		b.mu.Unlock()
-		existing.mu.Lock()
-		if existing.deleted {
-			existing.mu.Unlock()
+		state := b.lockQueue(existing)
+		if state == nil {
 			continue
 		}
+		defer state.unlock()
 		for key, value := range attrs {
-			if existing.Attributes[key] != value {
-				existing.mu.Unlock()
+			if state.attributes[key] != value {
 				return nil, newSQSError("QueueNameExists", "A queue with this name already exists with different attributes")
 			}
 		}
-		existing.mu.Unlock()
 		return existing, nil
 	}
 }
@@ -182,16 +157,18 @@ func (b *Broker) validateQueueRedrive(name string, attrs map[string]string) *sqs
 	if err != nil {
 		return err
 	}
-	destination := b.GetQueueByARN(policy.DeadLetterTargetARN)
-	if destination == nil || destination.Name == name {
+	destination := b.lockQueue(b.GetQueueByARN(policy.DeadLetterTargetARN))
+	if destination == nil {
 		return newSQSError("InvalidParameterValue", "RedrivePolicy must reference an existing, different queue")
 	}
-	destination.mu.Lock()
-	defer destination.mu.Unlock()
-	if destination.deleted || destination.fifoLocked() != (attrs["FifoQueue"] == "true") {
+	defer destination.unlock()
+	if destination.name == name {
+		return newSQSError("InvalidParameterValue", "RedrivePolicy must reference an existing, different queue")
+	}
+	if destination.fifo() != (attrs["FifoQueue"] == "true") {
 		return newSQSError("InvalidParameterValue", "The dead-letter queue must have the same queue type")
 	}
-	if raw := destination.Attributes["RedriveAllowPolicy"]; raw != "" {
+	if raw := destination.attributes["RedriveAllowPolicy"]; raw != "" {
 		var allowed struct {
 			Permission string   `json:"redrivePermission"`
 			Sources    []string `json:"sourceQueueArns"`
@@ -221,10 +198,13 @@ func (s *Handler) setQueueAttributes(q *Queue, attrs map[string]string) *sqsErro
 		return err
 	}
 	for {
-		q.mu.Lock()
-		snapshot := cloneStringMap(q.Attributes)
-		q.mu.Unlock()
-		merged := cloneStringMap(snapshot)
+		state := s.broker.lockQueue(q)
+		if state == nil {
+			return newSQSError("QueueDoesNotExist", "The specified queue does not exist")
+		}
+		snapshot := maps.Clone(state.attributes)
+		state.unlock()
+		merged := maps.Clone(snapshot)
 		for name, value := range attrs {
 			if value == "" && (name == "RedrivePolicy" || name == "RedriveAllowPolicy" || name == "Policy" || name == "KmsMasterKeyId") {
 				delete(merged, name)
@@ -240,55 +220,46 @@ func (s *Handler) setQueueAttributes(q *Queue, attrs map[string]string) *sqsErro
 		if err := validateQueueCombination(merged); err != nil {
 			return err
 		}
-		if err := s.broker.validateQueueRedrive(q.Name, merged); err != nil {
+		if err := s.broker.validateQueueRedrive(q.name, merged); err != nil {
 			return err
 		}
-		q.mu.Lock()
-		if q.deleted {
-			q.mu.Unlock()
+		// Redrive validation can lock another queue. Revalidate the same
+		// source handle and snapshot before committing the changes.
+		state = s.broker.lockQueue(q)
+		if state == nil {
 			return newSQSError("QueueDoesNotExist", "The specified queue does not exist")
 		}
-		if !equalSQSAttributes(snapshot, q.Attributes) {
-			q.mu.Unlock()
+		if !maps.Equal(snapshot, state.attributes) {
+			state.unlock()
 			continue
 		}
-		q.Attributes = merged
-		if _, changed := attrs["DelaySeconds"]; changed && q.fifoLocked() {
+		state.attributes = merged
+		if _, changed := attrs["DelaySeconds"]; changed && q.fifo() {
 			delay, _ := strconv.Atoi(merged["DelaySeconds"])
-			for _, message := range q.messages {
+			for _, message := range state.messages {
 				if message.FirstReceivedAt.IsZero() {
 					message.VisibleAt = message.SentTimestamp.Add(time.Duration(delay) * time.Second)
 				}
 			}
 		}
-		q.LastModifiedTimestamp = time.Now()
-		applyQueueDurationsLocked(q)
-		notifyQueueLocked(q)
-		q.mu.Unlock()
+		state.modifiedAt = time.Now()
+		applyQueueDurationsLocked(state)
+		notifyQueueLocked(state)
+		state.unlock()
 		return nil
 	}
-}
-func equalSQSAttributes(left, right map[string]string) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for name, value := range left {
-		if other, ok := right[name]; !ok || other != value {
-			return false
-		}
-	}
-	return true
 }
 
 var sqsReadableAttributes = map[string]bool{"Policy": true, "VisibilityTimeout": true, "MaximumMessageSize": true, "MessageRetentionPeriod": true, "ApproximateNumberOfMessages": true, "ApproximateNumberOfMessagesNotVisible": true, "CreatedTimestamp": true, "LastModifiedTimestamp": true, "QueueArn": true, "ApproximateNumberOfMessagesDelayed": true, "DelaySeconds": true, "ReceiveMessageWaitTimeSeconds": true, "RedrivePolicy": true, "FifoQueue": true, "ContentBasedDeduplication": true, "KmsMasterKeyId": true, "KmsDataKeyReusePeriodSeconds": true, "DeduplicationScope": true, "FifoThroughputLimit": true, "RedriveAllowPolicy": true, "SqsManagedSseEnabled": true}
 
-func (s *Handler) queueAttributes(q *Queue) map[string]string {
+func (s *Handler) queueAttributes(handle *Queue) (map[string]string, *sqsError) {
+	q, _ := s.broker.lockMaintainedQueue(handle, time.Now())
+	if q == nil {
+		return nil, newSQSError("QueueDoesNotExist", "The specified queue does not exist")
+	}
+	defer q.unlock()
 	now := time.Now()
-	s.broker.redriveExpiredSQS(q, now)
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	pruneQueueLocked(q, now)
-	values := cloneStringMap(q.Attributes)
+	values := maps.Clone(q.attributes)
 	visible, delayed := 0, 0
 	for _, msg := range q.messages {
 		if now.Before(msg.VisibleAt) {
@@ -297,21 +268,27 @@ func (s *Handler) queueAttributes(q *Queue) map[string]string {
 			visible++
 		}
 	}
-	values["QueueArn"] = q.ARN
-	values["CreatedTimestamp"] = strconv.FormatInt(q.CreatedTimestamp.Unix(), 10)
-	values["LastModifiedTimestamp"] = strconv.FormatInt(q.LastModifiedTimestamp.Unix(), 10)
+	values["QueueArn"] = q.arn
+	values["CreatedTimestamp"] = strconv.FormatInt(q.createdAt.Unix(), 10)
+	values["LastModifiedTimestamp"] = strconv.FormatInt(q.modifiedAt.Unix(), 10)
 	values["ApproximateNumberOfMessages"] = strconv.Itoa(visible)
 	values["ApproximateNumberOfMessagesNotVisible"] = strconv.Itoa(len(q.inFlight))
 	values["ApproximateNumberOfMessagesDelayed"] = strconv.Itoa(delayed)
-	return values
+	return values, nil
 }
+
+// Borrow wire bytes until queue admission. Copying onto nil would erase the
+// distinction between an absent and an explicitly empty BinaryValue.
 func attributeMap(values map[string]sqsMessageAttribute) (map[string]MessageAttribute, *sqsError) {
+	if len(values) == 0 {
+		return nil, nil
+	}
 	result := make(map[string]MessageAttribute, len(values))
 	for name, value := range values {
 		if len(value.StringListValues) > 0 || len(value.BinaryListValues) > 0 {
 			return nil, newSQSError("InvalidParameterValue", "List message attribute values are reserved and unsupported by SQS")
 		}
-		result[name] = MessageAttribute{DataType: value.DataType, StringValue: value.StringValue, BinaryValue: append([]byte(nil), value.BinaryValue...)}
+		result[name] = MessageAttribute{DataType: value.DataType, StringValue: value.StringValue, BinaryValue: value.BinaryValue}
 	}
 	return result, nil
 }
@@ -350,7 +327,7 @@ func (s *Handler) executeSQS(ctx context.Context, action string, input sqsReques
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"QueueUrl": q.URL}, nil
+		return map[string]any{"QueueUrl": q.url}, nil
 	case "GetQueueUrl":
 		if input.QueueName == "" {
 			return nil, newSQSError("MissingParameter", "QueueName is required")
@@ -359,12 +336,12 @@ func (s *Handler) executeSQS(ctx context.Context, action string, input sqsReques
 		if q == nil || (input.QueueOwnerAWSAccountID != "" && input.QueueOwnerAWSAccountID != s.broker.accountID) {
 			return nil, newSQSError("QueueDoesNotExist", "The specified queue does not exist")
 		}
-		return map[string]any{"QueueUrl": q.URL}, nil
+		return map[string]any{"QueueUrl": q.url}, nil
 	case "ListQueues":
 		var urls []string
 		for _, q := range s.broker.ListQueues() {
-			if strings.HasPrefix(q.Name, input.QueueNamePrefix) {
-				urls = append(urls, q.URL)
+			if strings.HasPrefix(q.name, input.QueueNamePrefix) {
+				urls = append(urls, q.url)
 			}
 		}
 		page, next, err := paginateSQSStrings(urls, input.MaxResults, input.NextToken, "queues:"+input.QueueNamePrefix)
@@ -390,30 +367,29 @@ func (s *Handler) executeSQS(ctx context.Context, action string, input sqsReques
 	}
 	switch action {
 	case "DeleteQueue":
-		if !s.broker.DeleteQueue(q.Name) {
+		if !s.broker.DeleteQueue(q) {
 			return nil, newSQSError("QueueDoesNotExist", "The specified queue does not exist")
 		}
 		return map[string]any{}, nil
 	case "PurgeQueue":
-		q.mu.Lock()
-		defer q.mu.Unlock()
-		if q.deleted {
+		state := s.broker.lockQueue(q)
+		if state == nil {
 			return nil, newSQSError("QueueDoesNotExist", "The specified queue does not exist")
 		}
-		if !q.LastPurgeTimestamp.IsZero() && time.Since(q.LastPurgeTimestamp) < 60*time.Second {
+		defer state.unlock()
+		now := time.Now()
+		if !state.purgedAt.IsZero() && now.Sub(state.purgedAt) < 60*time.Second {
 			return nil, newSQSError("PurgeQueueInProgress", "Only one PurgeQueue request is allowed every 60 seconds")
 		}
-		releaseAllDevSQSCustodyLocked(q)
-		q.messages = nil
-		q.inFlight = make(map[string]*Message)
-		q.attempts = make(map[string]sqsReceiveAttempt)
-		q.LastPurgeTimestamp = time.Now()
-		notifyQueueLocked(q)
+		purgeSQSQueueLocked(state, now)
 		return map[string]any{}, nil
 	case "SetQueueAttributes":
 		return map[string]any{}, s.setQueueAttributes(q, input.Attributes)
 	case "GetQueueAttributes":
-		values := s.queueAttributes(q)
+		values, failure := s.queueAttributes(q)
+		if failure != nil {
+			return nil, failure
+		}
 		selected := make(map[string]string)
 		for _, name := range input.AttributeNames {
 			if name == "All" {
@@ -462,23 +438,7 @@ func (s *Handler) changeSQSVisibility(q *Queue, handle string, seconds *int) *sq
 	if *seconds < 0 || *seconds > 43200 {
 		return newSQSError("InvalidParameterValue", "VisibilityTimeout must be between 0 and 43200")
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	now := time.Now()
-	if q.deleted {
-		return newSQSError("QueueDoesNotExist", "The specified queue does not exist")
-	}
-	message := q.inFlight[handle]
-	if message == nil || !now.Before(message.VisibleAt) {
-		return newSQSError("ReceiptHandleIsInvalid", "The receipt handle is invalid or expired")
-	}
-	if now.Add(time.Duration(*seconds) * time.Second).After(message.ReceivedAt.Add(12 * time.Hour)) {
-		return newSQSError("InvalidParameterValue", "VisibilityTimeout exceeds the maximum time left")
-	}
-	message.VisibleAt = now.Add(time.Duration(*seconds) * time.Second)
-	invalidateReceiveAttemptsLocked(q, handle)
-	notifyQueueLocked(q)
-	return nil
+	return s.broker.changeVisibility(q, handle, time.Duration(*seconds)*time.Second)
 }
 func (s *Handler) executeSQSBatch(q *Queue, action string, entries []sqsBatchEntry) (map[string]any, *sqsError) {
 	if len(entries) == 0 {
@@ -551,12 +511,16 @@ func (s *Handler) receiveSQSResponse(ctx context.Context, q *Queue, input sqsReq
 	if max < 1 || max > 10 {
 		return nil, newSQSError("InvalidParameterValue", "MaxNumberOfMessages must be between 1 and 10")
 	}
-	q.mu.Lock()
-	wait, _ := strconv.Atoi(q.Attributes["ReceiveMessageWaitTimeSeconds"])
-	fifo := q.fifoLocked()
-	q.mu.Unlock()
+	var wait int
 	if input.WaitTimeSeconds != nil {
 		wait = *input.WaitTimeSeconds
+	} else {
+		state := s.broker.lockQueue(q)
+		if state == nil {
+			return nil, newSQSError("QueueDoesNotExist", "The specified queue does not exist")
+		}
+		wait, _ = strconv.Atoi(state.attributes["ReceiveMessageWaitTimeSeconds"])
+		state.unlock()
 	}
 	if wait < 0 || wait > 20 {
 		return nil, newSQSError("InvalidParameterValue", "WaitTimeSeconds must be between 0 and 20")
@@ -569,7 +533,7 @@ func (s *Handler) receiveSQSResponse(ctx context.Context, q *Queue, input sqsReq
 		value := time.Duration(*input.VisibilityTimeout) * time.Second
 		visibility = &value
 	}
-	if input.ReceiveRequestAttemptID != "" && (!fifo || (len(input.ReceiveRequestAttemptID) > 128 || !validSQSIdentifier(input.ReceiveRequestAttemptID))) {
+	if input.ReceiveRequestAttemptID != "" && (!q.fifo() || len(input.ReceiveRequestAttemptID) > 128 || !validSQSIdentifier(input.ReceiveRequestAttemptID)) {
 		return nil, newSQSError("InvalidParameterValue", "ReceiveRequestAttemptId requires a FIFO queue and at most 128 visible characters")
 	}
 	systemNames := append(append([]string(nil), input.AttributeNames...), input.MessageSystemAttributeNames...)
@@ -599,7 +563,7 @@ func (s *Handler) receiveSQSResponse(ctx context.Context, q *Queue, input sqsReq
 		for name, value := range msg.Attributes {
 			for _, pattern := range input.MessageAttributeNames {
 				if pattern == "All" || pattern == ".*" || pattern == name || (strings.HasSuffix(pattern, ".*") && strings.HasPrefix(name, strings.TrimSuffix(pattern, "*"))) {
-					attrs[name] = sqsMessageAttribute{DataType: value.DataType, StringValue: value.StringValue, BinaryValue: append([]byte(nil), value.BinaryValue...)}
+					attrs[name] = sqsMessageAttribute{DataType: value.DataType, StringValue: value.StringValue, BinaryValue: value.BinaryValue}
 					break
 				}
 			}

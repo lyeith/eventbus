@@ -28,8 +28,8 @@ var (
 )
 
 type SSMStore struct {
-	parameters map[string][]storedParameter // immutable versions, oldest first
-	names      []string                     // raw names, sorted; updated with parameters under mu
+	parameters map[string]parameterHistory
+	names      []string // raw names, sorted; updated with parameters under mu
 	mu         sync.RWMutex
 	sealer     cipher.AEAD
 	cursorKey  [32]byte
@@ -38,6 +38,47 @@ type SSMStore struct {
 type storedParameter struct {
 	parameter   SSMParameter
 	sealedValue []byte // plaintext is absent for SecureString
+}
+
+const retainedVersions = 100
+
+// Versions are consecutive from 1. Grow only as a name is overwritten,
+// then replace the oldest slot in place. The store lock protects all slots.
+type parameterHistory struct {
+	versions []storedParameter
+	current  int
+}
+
+func versionSlot(version int64) int {
+	return int((version - 1) % retainedVersions)
+}
+
+func (h *parameterHistory) add(value storedParameter) {
+	h.current = versionSlot(value.parameter.Version)
+	if len(h.versions) < retainedVersions {
+		h.versions = append(h.versions, value)
+	} else {
+		h.versions[h.current] = value
+	}
+}
+
+// Only nonempty histories are installed in the store.
+func (h parameterHistory) latest() storedParameter {
+	return h.versions[h.current]
+}
+
+func (h parameterHistory) selectVersion(version int64) (storedParameter, error) {
+	if version == 0 {
+		return h.latest(), nil
+	}
+	if version > 0 {
+		slot := versionSlot(version)
+		// A reused slot belongs to exactly one retained version.
+		if slot < len(h.versions) && h.versions[slot].parameter.Version == version {
+			return h.versions[slot], nil
+		}
+	}
+	return storedParameter{}, errParameterVersionNotFound
 }
 
 type SSMParameter struct {
@@ -65,7 +106,7 @@ func NewSSMStore() *SSMStore {
 	if err != nil {
 		panic(err)
 	}
-	store := &SSMStore{parameters: make(map[string][]storedParameter), sealer: sealer}
+	store := &SSMStore{parameters: make(map[string]parameterHistory), sealer: sealer}
 	if _, err := rand.Read(store.cursorKey[:]); err != nil {
 		panic(err)
 	}
@@ -77,55 +118,62 @@ func (s *SSMStore) PutParameter(name, value, paramType string, overwrite bool) e
 	return err
 }
 
-// PutParameterValue returns the exact written version under the same lock,
-// rather than rereading a version that a concurrent overwrite may replace.
+// PutParameterValue returns a detached snapshot of the exact written version.
 func (s *SSMStore) PutParameterValue(parameter SSMParameter, overwrite bool) (*SSMParameter, error) {
-	return s.putParameterValue(parameter, overwrite, &parameter.Description)
-}
-
-func (s *SSMStore) putParameterValue(parameter SSMParameter, overwrite bool, description *string) (*SSMParameter, error) {
-	name, err := validateParameterName(parameter.Name)
+	result, err := s.putParameterValue(parameter, overwrite, &parameter.Description)
 	if err != nil {
 		return nil, err
+	}
+	return &result, nil
+}
+
+func (s *SSMStore) putParameterValue(parameter SSMParameter, overwrite bool, description *string) (SSMParameter, error) {
+	name, err := validateParameterName(parameter.Name)
+	if err != nil {
+		return SSMParameter{}, err
 	}
 	parameter.Name = name
 	first, _, _ := strings.Cut(strings.TrimPrefix(name, "/"), "/")
 	first = strings.ToLower(first)
 	if strings.HasPrefix(first, "aws") || strings.HasPrefix(first, "ssm") {
-		return nil, newParameterError("ValidationException", "Names cannot begin with aws or ssm")
+		return SSMParameter{}, newParameterError("ValidationException", "Names cannot begin with aws or ssm")
 	}
 	if description != nil && utf8.RuneCountInString(*description) > 1024 {
-		return nil, newParameterError("ValidationException", "Description can contain at most 1024 characters")
+		return SSMParameter{}, newParameterError("ValidationException", "Description can contain at most 1024 characters")
 	}
 	if len(parameter.Value) == 0 || len(parameter.Value) > 4096 {
-		return nil, newParameterError("ValidationException", "Standard parameter Value must contain 1 to 4096 UTF-8 bytes")
+		return SSMParameter{}, newParameterError("ValidationException", "Standard parameter Value must contain 1 to 4096 UTF-8 bytes")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	history := s.parameters[name]
-	if len(history) > 0 && !overwrite {
-		return nil, errParameterAlreadyExists
+	history, exists := s.parameters[name]
+	if exists && !overwrite {
+		return SSMParameter{}, errParameterAlreadyExists
+	}
+	var previous SSMParameter
+	if exists {
+		previous = history.latest().parameter
 	}
 	if parameter.Type == "" {
 		parameter.Type = "String"
-		if len(history) > 0 {
-			parameter.Type = history[len(history)-1].parameter.Type
+		if exists {
+			parameter.Type = previous.Type
 		}
 	}
 	switch parameter.Type {
 	case "String", "StringList", "SecureString":
 	default:
-		return nil, newParameterError("UnsupportedParameterType", "Type must be String, StringList, or SecureString")
+		return SSMParameter{}, newParameterError("UnsupportedParameterType", "Type must be String, StringList, or SecureString")
 	}
-	if len(history) > 0 && parameter.Type != history[len(history)-1].parameter.Type {
-		return nil, errHierarchyTypeMismatch
+	if exists && parameter.Type != previous.Type {
+		return SSMParameter{}, errHierarchyTypeMismatch
 	}
 	if parameter.Type == "StringList" {
 		parts := strings.Split(parameter.Value, ",")
 		for i := range parts {
 			parts[i] = strings.TrimSpace(parts[i])
 			if parts[i] == "" {
-				return nil, newParameterError("ValidationException", "StringList items must be non-empty")
+				return SSMParameter{}, newParameterError("ValidationException", "StringList items must be non-empty")
 			}
 		}
 		parameter.Value = strings.Join(parts, ",")
@@ -134,36 +182,27 @@ func (s *SSMStore) putParameterValue(parameter SSMParameter, overwrite bool, des
 		parameter.DataType = "text"
 	}
 	if parameter.DataType != "text" {
-		return nil, newParameterError("ValidationException", "Only the text DataType is supported")
+		return SSMParameter{}, newParameterError("ValidationException", "Only the text DataType is supported")
 	}
 	if description != nil {
 		parameter.Description = *description
-	} else if len(history) > 0 {
-		parameter.Description = history[len(history)-1].parameter.Description
+	} else {
+		parameter.Description = previous.Description
 	}
-	parameter.Version = 1
-	if len(history) > 0 {
-		parameter.Version = history[len(history)-1].parameter.Version + 1
-	}
+	parameter.Version = previous.Version + 1
 	parameter.LastModifiedDate = time.Now().UTC()
 	stored := storedParameter{parameter: parameter}
 	if parameter.Type == "SecureString" {
 		stored.sealedValue = s.sealer.Seal(nil, nil, []byte(parameter.Value), parameterAAD(parameter))
 		stored.parameter.Value = ""
 	}
-	history = append(history, stored)
-	if len(history) > 100 {
-		// Parameter Store retains the latest 100 versions. Labels are not
-		// supported, so no oldest-version label can prevent this deletion.
-		history = append([]storedParameter(nil), history[len(history)-100:]...)
-	}
-	if len(s.parameters[name]) == 0 {
+	history.add(stored)
+	if !exists {
 		index := sort.SearchStrings(s.names, name)
 		s.names = slices.Insert(s.names, index, name)
 	}
 	s.parameters[name] = history
-	result := parameter // independent public value snapshot, never cipher material
-	return &result, nil
+	return parameter, nil
 }
 
 // GetParameter retains the internal plaintext snapshot contract for fixtures.
@@ -172,24 +211,19 @@ func (s *SSMStore) GetParameter(name string) (*SSMParameter, error) {
 }
 
 func (s *SSMStore) GetParameterValue(name string, version int64, withDecryption bool) (*SSMParameter, error) {
+	name, err := validateParameterName(name)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	history := s.parameters[name]
-	if len(history) == 0 {
+	history, exists := s.parameters[name]
+	if !exists {
 		return nil, errParameterNotFound
 	}
-	selected := history[len(history)-1]
-	if version != 0 {
-		found := false
-		for _, value := range history {
-			if value.parameter.Version == version {
-				selected, found = value, true
-				break
-			}
-		}
-		if !found {
-			return nil, errParameterVersionNotFound
-		}
+	selected, err := history.selectVersion(version)
+	if err != nil {
+		return nil, err
 	}
 	return s.snapshot(selected, withDecryption)
 }
@@ -214,30 +248,31 @@ func (s *SSMStore) snapshot(stored storedParameter, withDecryption bool) (*SSMPa
 	return &result, nil
 }
 
-func canonicalPath(path string) string {
-	path = strings.TrimRight(path, "/")
-	if path == "" {
-		return "/"
-	}
-	return path
-}
-
 // GetParametersByPath retains the internal recursive plaintext snapshot API.
-// Native reads use ListParametersByPath for recursive selection and pagination.
+// Native reads use listParametersByPath for recursive selection and pagination.
 func (s *SSMStore) GetParametersByPath(path string) []*SSMParameter {
+	path = fixturePath(path)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	names := s.pathNames(path, true, "", 0)
-	result := make([]*SSMParameter, 0, len(names))
-	for _, name := range names {
-		history := s.parameters[name]
-		parameter, err := s.snapshot(history[len(history)-1], true)
-		if err != nil {
-			panic(err)
-		} // private in-memory invariant; native API reports errors
-		result = append(result, parameter)
+	result, err := s.latestSnapshots(names, true)
+	if err != nil {
+		panic(err) // Internal fixture invariant. Native reads report errors.
 	}
 	return result
+}
+
+// Hold the same read lock from name selection through the last snapshot.
+func (s *SSMStore) latestSnapshots(names []string, withDecryption bool) ([]*SSMParameter, error) {
+	result := make([]*SSMParameter, 0, len(names))
+	for _, name := range names {
+		parameter, err := s.snapshot(s.parameters[name].latest(), withDecryption)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, parameter)
+	}
+	return result, nil
 }
 
 type parameterNameRange struct {
@@ -249,7 +284,6 @@ type parameterNameRange struct {
 // names share hierarchy semantics but retain their original lexical order.
 // Callers hold mu for both the index and the associated stored versions.
 func (s *SSMStore) pathNameRanges(path string) []parameterNameRange {
-	path = canonicalPath(path)
 	if path == "/" {
 		return []parameterNameRange{{start: 0, end: len(s.names)}}
 	}
@@ -327,10 +361,13 @@ type parameterCursor struct {
 }
 
 func (s *SSMStore) ListParametersByPath(path string, recursive, withDecryption bool, maxResults int, nextToken string) ([]*SSMParameter, string, error) {
+	return s.listParametersByPath(fixturePath(path), recursive, withDecryption, maxResults, nextToken)
+}
+
+func (s *SSMStore) listParametersByPath(path string, recursive, withDecryption bool, maxResults int, nextToken string) ([]*SSMParameter, string, error) {
 	if maxResults < 1 || maxResults > 10 {
 		return nil, "", newParameterError("ValidationException", "MaxResults must be between 1 and 10")
 	}
-	path = canonicalPath(path)
 	cursor := parameterCursor{Path: path, Recursive: recursive, WithDecryption: withDecryption}
 	if nextToken != "" {
 		if len(nextToken) > 4096 {
@@ -356,14 +393,9 @@ func (s *SSMStore) ListParametersByPath(path string, recursive, withDecryption b
 	defer s.mu.RUnlock()
 	names := s.pathNames(path, recursive, cursor.LastName, maxResults+1)
 	end := min(maxResults, len(names))
-	parameters := make([]*SSMParameter, 0, end)
-	for _, name := range names[:end] {
-		history := s.parameters[name]
-		parameter, err := s.snapshot(history[len(history)-1], withDecryption)
-		if err != nil {
-			return nil, "", err
-		}
-		parameters = append(parameters, parameter)
+	parameters, err := s.latestSnapshots(names[:end], withDecryption)
+	if err != nil {
+		return nil, "", err
 	}
 	token := ""
 	if end < len(names) {
@@ -384,13 +416,21 @@ func (s *SSMStore) DeleteParameter(name string) {
 }
 
 func (s *SSMStore) DeleteParameterIfExists(name string) bool {
+	return s.deleteParameter(name) == nil
+}
+
+func (s *SSMStore) deleteParameter(name string) error {
+	name, err := validateParameterName(name)
+	if err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.parameters[name]; !exists {
-		return false
+		return errParameterNotFound
 	}
 	delete(s.parameters, name)
 	index := sort.SearchStrings(s.names, name)
 	s.names = slices.Delete(s.names, index, index+1)
-	return true
+	return nil
 }

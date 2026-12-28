@@ -136,19 +136,24 @@ func run(ctx context.Context, cfg config) (resultErr error) {
 	var functions *lambdaservice.Service
 	var mappings *eventsource.Service
 	var rules *events.Service
+	var schedules *scheduler.Service
 	var retained *devquiescence.Coordinator
 	var retainedActivity devactivity.Activity
 	var retainedSource devactivity.Source
 	if cfg.retainedCallbackPort != 0 {
 		retained = devquiescence.NewWithOptions(devquiescence.Options{
-			Checks: []func() error{snsCapture.Err, capture.Err, notifications.Err, firehoseManager.DevEvidence,
+			Checks: []func() error{snsCapture.Err, capture.Err, notifications.Err, firehoseManager.DevEvidence, broker.DevEvidence,
 				func() error { return devInvocationEvidence(functions, mappings) },
 				func() error { return triggers.DevEvidence() },
 				func() error {
-					if rules != nil {
-						return rules.DevEvidence()
+					var evidence error
+					if schedules != nil {
+						evidence = schedules.DevEvidence()
 					}
-					return nil
+					if rules != nil {
+						evidence = errors.Join(evidence, rules.DevEvidence())
+					}
+					return evidence
 				},
 			},
 			DrainHooks: []devquiescence.DrainHook{
@@ -293,7 +298,7 @@ func run(ctx context.Context, cfg config) (resultErr error) {
 			groups[i] = strings.TrimSpace(groups[i])
 		}
 	}
-	schedules, err := scheduler.New(scheduler.Options{Region: cfg.region, AccountID: cfg.accountID, Dev: scheduler.DevOptions{
+	schedules, err = scheduler.New(scheduler.Options{Region: cfg.region, AccountID: cfg.accountID, Dev: scheduler.DevOptions{
 		Groups: groups, ExactSeconds: cfg.schedulerExactSeconds, Source: retainedSource,
 		Observe: func(outcome scheduler.Outcome) {
 			log.Info().Str("schedule_arn", outcome.ScheduleARN).Str("status", outcome.Status).Str("code", outcome.Code).Int("attempts", outcome.Attempts).Msg("Scheduler target admission completed")

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+
+	"github.com/lyeith/eventbus/internal/lifecycle"
 )
 
 type warmWorkerPhase uint8
@@ -172,49 +174,80 @@ func (pool *warmWorkers) retire(worker *warmWorker) error {
 		}
 	}
 	pool.mu.Unlock()
-	err := worker.close()
-	pool.mu.Lock()
-	if _, present := pool.workers[worker]; present {
-		delete(pool.workers, worker)
-		pool.closeErr = errors.Join(pool.closeErr, err)
-	}
-	pool.mu.Unlock()
+	var err error
+	returned := false
+	defer func() {
+		if !returned {
+			// A panic or Goexit already sealed the failed close result.
+			// Publish it before propagating the interruption, even if no
+			// reload or tuning caller is waiting to rejoin this worker.
+			err = worker.close()
+		}
+		pool.mu.Lock()
+		if _, present := pool.workers[worker]; present {
+			delete(pool.workers, worker)
+			if err != nil {
+				pool.closeErr = errors.Join(pool.closeErr, err)
+			}
+		}
+		pool.mu.Unlock()
+	}()
+	err = worker.close()
+	returned = true
 	return err
+}
+
+// A worker signals retirement before the pool publishes removal. Finish that
+// publication even for completed peers later in the list after cancellation.
+// Only cleanup failures count against the owner's evidence.
+func (pool *warmWorkers) joinRetiredWorkers(ctx context.Context, workers []*warmWorker) (cleanupErr, waitErr error) {
+	for _, worker := range workers {
+		if err := lifecycle.Wait(ctx, worker.retired); err != nil {
+			waitErr = err
+			continue
+		}
+		if err := pool.retire(worker); err != nil {
+			cleanupErr = errors.Join(cleanupErr, err)
+		}
+	}
+	return cleanupErr, waitErr
+}
+
+// Only the transition from idle starts a background owner. Existing
+// retirements keep their own caller, including synchronous LRU eviction.
+func (pool *warmWorkers) retireIdleLocked(worker *warmWorker) {
+	if state, present := pool.workers[worker]; !present || state.phase != warmIdle {
+		return
+	}
+	pool.workers[worker] = warmWorkerState{phase: warmRetiringIdle}
+	go func() {
+		// retire publishes interrupted cleanup before unwinding. Only this
+		// detached goroutine has no caller to receive a propagated panic.
+		defer func() { _ = recover() }()
+		_ = pool.retire(worker)
+	}()
 }
 
 func (pool *warmWorkers) retireGeneration(generation *functionGeneration) []*warmWorker {
 	pool.mu.Lock()
+	defer pool.mu.Unlock()
 	generation.retired = true
-	var workers, idle []*warmWorker
-	for worker, state := range pool.workers {
+	var workers []*warmWorker
+	for worker := range pool.workers {
 		if worker.entry.generation == generation {
 			workers = append(workers, worker)
-			if state.phase == warmIdle {
-				pool.workers[worker] = warmWorkerState{phase: warmRetiringIdle}
-				idle = append(idle, worker)
-			}
+			pool.retireIdleLocked(worker)
 		}
-	}
-	pool.mu.Unlock()
-	for _, worker := range idle {
-		go pool.retire(worker)
 	}
 	return workers
 }
 
 func (pool *warmWorkers) beginDrain() {
 	pool.mu.Lock()
+	defer pool.mu.Unlock()
 	pool.draining = true
-	var idle []*warmWorker
-	for worker, state := range pool.workers {
-		if state.phase == warmIdle {
-			pool.workers[worker] = warmWorkerState{phase: warmRetiringIdle}
-			idle = append(idle, worker)
-		}
-	}
-	pool.mu.Unlock()
-	for _, worker := range idle {
-		go pool.retire(worker)
+	for worker := range pool.workers {
+		pool.retireIdleLocked(worker)
 	}
 }
 

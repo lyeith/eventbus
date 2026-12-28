@@ -37,13 +37,14 @@ func TestSQSLambdaEncodedBatchIsExactAndDetachedFromQueueAndRecords(t *testing.T
 	require.Equal(t, "1", dispatched.Records[0].Attributes["ApproximateReceiveCount"])
 	require.Equal(t, []byte{0, 1, 255}, dispatched.Records[0].MessageAttributes["binary"].BinaryValue)
 	require.Equal(t, "line\n<>&", *dispatched.Records[0].MessageAttributes["string"].StringValue)
-	queue.mu.Lock()
-	original := cloneMessage(queue.inFlight[first.ReceiptHandle])
-	queue.mu.Unlock()
-	require.Equal(t, "one\n<>&", original.Body)
-	require.Equal(t, 1, original.ReceiveCount)
-	require.Equal(t, []byte{0, 1, 255}, original.Attributes["binary"].BinaryValue)
-	require.Equal(t, "line\n<>&", original.Attributes["string"].StringValue)
+	withTestQueue(t, broker, queue, func(state *queueState) {
+		original := state.inFlight[first.ReceiptHandle]
+		require.NotNil(t, original)
+		require.Equal(t, "one\n<>&", original.Body)
+		require.Equal(t, 1, original.ReceiveCount)
+		require.Equal(t, []byte{0, 1, 255}, original.Attributes["binary"].BinaryValue)
+		require.Equal(t, "line\n<>&", original.Attributes["string"].StringValue)
+	})
 	for _, record := range dispatched.Records {
 		settled, err := broker.AcknowledgeSQSLambdaReceiptContext(t.Context(), queue, record.ReceiptHandle)
 		require.NoError(t, err)

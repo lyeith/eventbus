@@ -95,7 +95,7 @@ type lambdaAuthorizer struct {
 	now     func() time.Time
 }
 
-func newRequestEvent(cfg Config, route RouteConfig, r *http.Request, parameters map[string]string, requestID string) requestEvent {
+func newRequestEvent(cfg Config, route RouteConfig, r *http.Request, path requestPath, parameters map[string]string, requestID string) requestEvent {
 	multiHeaders := make(map[string][]string, len(r.Header))
 	headers := make(map[string]string, len(r.Header))
 	for name, values := range r.Header {
@@ -122,16 +122,14 @@ func newRequestEvent(cfg Config, route RouteConfig, r *http.Request, parameters 
 	if err != nil {
 		sourceIP = r.RemoteAddr
 	}
-	routedPath, parts, _ := requestRoutePath(cfg.BasePath, r.URL)
-	rawPath := rawAPIPath(cfg.BasePath, r.URL.EscapedPath())
-	arn := "arn:aws:execute-api:" + cfg.Region + ":" + cfg.AccountID + ":" + cfg.APIID + "/" + cfg.Stage + "/" + r.Method + "/" + strings.TrimPrefix(routePathIdentity(parts), "/")
+	arn := "arn:aws:execute-api:" + cfg.Region + ":" + cfg.AccountID + ":" + cfg.APIID + "/" + cfg.Stage + "/" + r.Method + "/" + strings.TrimPrefix(routePathIdentity(path.parts), "/")
 	contextPath := "/" + cfg.Stage + r.URL.Path
 	if cfg.Stage == "$default" {
 		contextPath = r.URL.Path
 	}
 	now := time.Now().UTC()
 	return requestEvent{
-		apiPath: routedPath, routeKey: route.RouteKey, rawPath: rawPath, rawQueryString: r.URL.RawQuery,
+		apiPath: path.decoded(), routeKey: route.RouteKey, rawPath: path.raw, rawQueryString: r.URL.RawQuery,
 		Type: "REQUEST", MethodARN: arn, Resource: route.Path, Path: r.URL.Path, HTTPMethod: r.Method,
 		Headers: headers, MultiValueHeaders: multiHeaders, QueryStringParameters: singleQuery, MultiValueQueryStringParameters: query,
 		PathParameters: parameters, StageVariables: cfg.StageVariables,

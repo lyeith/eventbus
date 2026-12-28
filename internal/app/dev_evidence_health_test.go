@@ -41,7 +41,7 @@ func TestDevInvocationEvidenceMakesCaptureFailureStrictWithoutClosingOwners(t *t
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = mappings.Close(context.Background()) })
 	batchSize := 1
-	_, err = mappings.Create(t.Context(), eventsource.CreateInput{EventSourceARN: queue.ARN, FunctionName: "arn:aws:lambda:us-east-1:000000000000:function:health", BatchSize: &batchSize})
+	_, err = mappings.Create(t.Context(), eventsource.CreateInput{EventSourceARN: queue.ARN(), FunctionName: "arn:aws:lambda:us-east-1:000000000000:function:health", BatchSize: &batchSize})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return errors.Is(devInvocationEvidence(functions, mappings), captureFailure) }, time.Second, time.Millisecond)
 	// This coordinator receives no activity observer; only the production health

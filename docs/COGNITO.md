@@ -167,7 +167,10 @@ AdminSetUserPassword(Permanent=true) confirms them; Permanent=false starts anoth
 temporary-password cycle. RESEND replaces the temporary password while retaining
 username/sub, creation time, attributes and enabled state. SUPPRESS emits no
 invitation. Otherwise DesiredDeliveryMediums selects EMAIL/SMS, defaulting to SMS;
-the corresponding contact is required.
+the corresponding contact is required. EventBus checks every selected medium
+before creating the account or replacing a password. A custom email sender
+covers EMAIL only. SMS still requires a notification sink. A failure during
+actual delivery can occur after the account change.
 
 Native Cognito messages use the typed NotificationSink port, with local
 [dev_notifications.go](../internal/cognito/dev_notifications.go) JSONL capture.

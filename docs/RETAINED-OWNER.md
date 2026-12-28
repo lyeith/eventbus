@@ -210,6 +210,14 @@ resources or application fixtures absent.
 Firehose keeps providers alive and never uses irreversible Shutdown for resumable
 controls. SQS requeue and Cognito session maintenance may still run.
 
+The internal observer ports return a [typed lease](../internal/devactivity/ports.go).
+Releasing it twice cannot decrement the work count twice. A handler or
+release that exits without returning leaves failed ownership evidence.
+The broker retains that evidence even after queue deletion. Scheduler
+retains it beyond schedule deletion. A delivery failure with a known retry
+owner still counts as pending work. A failed ownership check prevents the
+barrier from declaring fixtures safe.
+
 Gateway leases have no expiry. Lost acquire/release acknowledgments are reconciled
 idempotently; a missing reply never proves a root stopped. A candidate freezes
 its cached owner generation at envelope entry before RPC and touches no app resources

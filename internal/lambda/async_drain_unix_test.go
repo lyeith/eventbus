@@ -22,8 +22,7 @@ func TestDrainAsyncDeadlineJoinsOnlyAsyncProcesses(t *testing.T) {
 	}
 	directory := t.TempDir()
 	asyncMarker, syncMarker := filepath.Join(directory, "async-pids"), filepath.Join(directory, "sync-pid")
-	writeFixture(t, directory, "hang.mjs", `import {spawn} from 'node:child_process'; import fs from 'node:fs';
-export async function handler(event) { const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'inherit'}); fs.writeFileSync(process.env.PIDS,JSON.stringify([process.pid,child.pid])); await new Promise(()=>{}); }`)
+	writeFixture(t, directory, "hang.mjs", hangingNodeWithDescendant)
 	synchronous := providedFunction(t, "wait")
 	synchronous.Timeout = time.Minute
 	synchronous.Environment["EVENTBUS_LAMBDA_TEST_PID"] = syncMarker

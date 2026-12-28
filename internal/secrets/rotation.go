@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"sync"
 	"time"
+
+	"github.com/lyeith/eventbus/internal/lifecycle"
 )
 
 // RotationInvoker is owned by Secrets. App composition supplies the registered
@@ -38,17 +40,16 @@ type RotationService struct {
 	cancel              context.CancelFunc
 	mu                  sync.Mutex
 	closed              bool
-	drainErr            error
+	drainOnce           lifecycle.Once
 	active              map[string]*rotationJob
 	pending, concurrent chan struct{}
 	inflight            sync.WaitGroup
-	done                chan struct{}
 }
 
 func NewRotationService(store *SecretsStore, invoker RotationInvoker, options RotationOptions) *RotationService {
 	options = normalizeRotationOptions(options)
 	ctx, cancel := context.WithCancel(context.Background())
-	return &RotationService{store: store, invoker: invoker, options: options, context: ctx, cancel: cancel, active: map[string]*rotationJob{}, pending: make(chan struct{}, options.MaxPending), concurrent: make(chan struct{}, options.MaxConcurrent), done: make(chan struct{})}
+	return &RotationService{store: store, invoker: invoker, options: options, context: ctx, cancel: cancel, active: map[string]*rotationJob{}, pending: make(chan struct{}, options.MaxPending), concurrent: make(chan struct{}, options.MaxConcurrent)}
 }
 
 var rotationFunctionARN = regexp.MustCompile(`^arn:(aws|aws-cn|aws-us-gov):lambda:[A-Za-z0-9-]+:[0-9]{12}:function:[A-Za-z0-9_-]{1,64}(:[A-Za-z0-9_$-]{1,128})?$`)
@@ -332,39 +333,28 @@ func (ss *SecretsStore) cancelRotation(id string) (*Secret, error) {
 }
 
 // Drain stops new rotation admission and joins accepted workflows while their
-// Lambda owner and AWS HTTP listener remain available. A deadline aborts and
-// joins owned execution before returning; subsequent drains retain that error.
+// Lambda owner and AWS HTTP listener remain available. Only the first Drain
+// or Close can abort execution. Every caller waits for the same joined result.
 func (service *RotationService) Drain(ctx context.Context) error {
 	if service == nil {
 		return nil
 	}
-	service.mu.Lock()
-	first := !service.closed
-	service.closed = true
-	service.mu.Unlock()
-	if first {
-		go func() { service.inflight.Wait(); close(service.done) }()
-	}
-	select {
-	case <-service.done:
-	case <-ctx.Done():
+	return service.drainOnce.Do(func() error {
 		service.mu.Lock()
-		// A previously completed healthy drain wins over an already-canceled
-		// caller. Both channels can be ready on repeated Drain/Close calls.
-		select {
-		case <-service.done:
-		default:
-			if service.drainErr == nil {
-				service.drainErr = ctx.Err()
-			}
-			service.cancel()
-		}
+		service.closed = true
 		service.mu.Unlock()
-		<-service.done
-	}
-	service.mu.Lock()
-	defer service.mu.Unlock()
-	return service.drainErr
+
+		joined := make(chan struct{})
+		go func() { service.inflight.Wait(); close(joined) }()
+		select {
+		case <-joined:
+		case <-ctx.Done():
+			service.cancel()
+			<-joined
+		}
+		// Cancellation and completion may both be ready when the owner wakes.
+		return ctx.Err()
+	})
 }
 
 // Close releases the coordinator context only after graceful completion or a

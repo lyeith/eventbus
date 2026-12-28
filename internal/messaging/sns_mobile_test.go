@@ -321,7 +321,7 @@ func TestSNSMobileValidation(t *testing.T) {
 func TestSNSMobileEventCaptureFailureDoesNotMutateEndpoint(t *testing.T) {
 	broker := NewBroker("", "", 4100)
 	topic := broker.CreateTopic("mobile-events")
-	application := mobileTestApplication(t, broker, "events", map[string]string{"EventEndpointCreated": topic.ARN, "EventEndpointUpdated": topic.ARN, "EventEndpointDeleted": topic.ARN})
+	application := mobileTestApplication(t, broker, "events", map[string]string{"EventEndpointCreated": topic.arn, "EventEndpointUpdated": topic.arn, "EventEndpointDeleted": topic.arn})
 	broker.SetSNSCapture(NewSNSCapture(mobileFailWriter{}))
 	_, err := broker.mobileCreateEndpoint(application, "token", nil, nil)
 	mobileTestErrorCode(t, err, "InternalError")
@@ -354,10 +354,10 @@ func TestSNSMobileApplicationEventsFanOutToSQS(t *testing.T) {
 	broker.SetSNSCapture(NewSNSCapture(&capture))
 	topic := broker.CreateTopic("mobile-events")
 	queue := broker.CreateQueue("mobile-events", 0, 0)
-	if _, err := broker.Subscribe(topic.ARN, "sqs", queue.ARN, nil); err != nil {
+	if _, err := broker.Subscribe(topic.arn, "sqs", queue.arn, nil); err != nil {
 		t.Fatal(err)
 	}
-	application := mobileTestApplication(t, broker, "fanout", map[string]string{"EventEndpointCreated": topic.ARN, "EventEndpointUpdated": topic.ARN, "EventEndpointDeleted": topic.ARN})
+	application := mobileTestApplication(t, broker, "fanout", map[string]string{"EventEndpointCreated": topic.arn, "EventEndpointUpdated": topic.arn, "EventEndpointDeleted": topic.arn})
 	endpoint := mobileTestEndpoint(t, broker, application, "token")
 	if duplicate := mobileTestEndpoint(t, broker, application, "token"); duplicate != endpoint {
 		t.Fatal("duplicate endpoint")
@@ -398,8 +398,8 @@ func TestSNSMobileEventFanoutFailureDoesNotUndoPrimaryState(t *testing.T) {
 	var capture bytes.Buffer
 	broker.SetSNSCapture(NewSNSCapture(&capture))
 	topic := broker.CreateTopic("disappearing-events")
-	application := mobileTestApplication(t, broker, "failedfanout", map[string]string{"EventEndpointCreated": topic.ARN})
-	broker.DeleteTopic(topic.ARN)
+	application := mobileTestApplication(t, broker, "failedfanout", map[string]string{"EventEndpointCreated": topic.arn})
+	broker.deleteTopic(topic)
 	endpoint := mobileTestEndpoint(t, broker, application, "token")
 	if _, err := broker.mobileGetEndpointAttributes(endpoint); err != nil {
 		t.Fatal(err)

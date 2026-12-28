@@ -16,7 +16,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/lyeith/eventbus/internal/awsprotocol"
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/lyeith/eventbus/internal/devcapture"
+	"github.com/lyeith/eventbus/internal/lifecycle"
 	"github.com/lyeith/eventbus/internal/localexec"
 )
 
@@ -51,12 +53,10 @@ type Service struct {
 	processCleanup func(*exec.Cmd) error
 	mu             sync.Mutex
 	closed         bool
-	aborted        bool
 	next           uint64
 	active         map[uint64]invocationOwner
 	inflight       sync.WaitGroup
-	done           chan struct{}
-	closeErr       error
+	closeOnce      lifecycle.Once
 	// Async transitions take asyncTransitionMu before mu. Capture I/O may
 	// hold only the transition mutex; admission fences/cancellation use mu.
 	asyncTransitionMu                                  sync.Mutex
@@ -92,6 +92,7 @@ type Service struct {
 	devAsyncDrainSummary                               *DevAsyncDrainSummary
 	asyncClosed, asyncAborted                          bool
 	asyncAbortErr                                      error
+	asyncDrainOnce                                     lifecycle.Once
 	asyncDrainDone                                     chan struct{}
 }
 type invocationOwner struct {
@@ -126,7 +127,7 @@ func NewService(config *Config, workDir string) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	service := &Service{functions: make(map[string]executableFunction), initTimeout: initialInitTimeout, devActivity: config.DevActivity, processCleanup: localexec.Cleanup, active: make(map[uint64]invocationOwner), done: make(chan struct{})}
+	service := &Service{functions: make(map[string]executableFunction), initTimeout: initialInitTimeout, devActivity: config.DevActivity, processCleanup: localexec.Cleanup, active: make(map[uint64]invocationOwner)}
 	service.root = root
 	service.asyncIdentity = config.AsyncIdentity
 	if service.asyncIdentity.Region == "" {
@@ -384,13 +385,13 @@ func (service *Service) invokeOwned(parent context.Context, entry executableFunc
 		input.deadline = deadline
 	}
 	service.mu.Lock()
-	if service.closed && !asynchronous || service.aborted || asynchronous && service.asyncAborted {
+	if service.closed && !asynchronous || asynchronous && service.asyncAborted {
 		service.mu.Unlock()
 		return invocationResult{}, errClosed
 	}
-	var release func(error)
+	var lease *devactivity.Lease
 	if !asynchronous {
-		release, err = service.beginActivityLocked("lambda_invoke", input.requestID)
+		lease, err = service.beginActivityLocked("lambda_invoke", input.requestID)
 		if err != nil {
 			service.mu.Unlock()
 			return invocationResult{}, err
@@ -406,6 +407,7 @@ func (service *Service) invokeOwned(parent context.Context, entry executableFunc
 	service.active[id] = invocationOwner{cancel: cancel, asynchronous: asynchronous, metadata: invocationMetadata(entry, input), pythonStacks: input.pythonStacks, workerCrash: input.workerCrash}
 	service.inflight.Add(1)
 	service.mu.Unlock()
+	defer service.inflight.Done()
 	var completion diagnosticCompletion
 	var phase *runtimePhase
 	defer func() { phase.stop() }()
@@ -424,15 +426,9 @@ func (service *Service) invokeOwned(parent context.Context, entry executableFunc
 				result.ownershipErr = errors.Join(result.ownershipErr, errors.New("Lambda invocation diagnostic completion was interrupted"))
 			}
 			service.mu.Lock()
-			if result.ownershipErr != nil && service.invocationEvidenceErr == nil {
-				service.invocationEvidenceErr = result.ownershipErr
-			}
+			defer service.mu.Unlock()
 			delete(service.active, id)
-			service.inflight.Done()
-			if release != nil {
-				release(result.ownershipErr)
-			}
-			service.mu.Unlock()
+			service.finishInvocationLocked(lease, result.ownershipErr)
 		}()
 		result.admitted = true
 		if result.completionScope == "" {
@@ -615,79 +611,42 @@ func (service *Service) invokeOwned(parent context.Context, entry executableFunc
 	return result, nil
 }
 
-// Close stops admission, cancels synchronous invocations, and drains accepted
-// Events. A deadline aborts queued/running Events, records cancellation, and
-// joins all process cleanup before returning the deadline error. A later Close
-// retains that error: canceled accepted work is never called a healthy drain.
-// Joined private ownership/capture uncertainty also remains a strict close error,
-// independent of ordinary native handler failures and retry decisions.
+// Close stops admission and cancels synchronous invocations. The first Close
+// owns the final budget and may abort outstanding Events even during DrainAsync.
+// All callers join process and capture cleanup and receive the same result.
 func (service *Service) Close(ctx context.Context) error {
 	if service == nil {
 		return nil
 	}
-	service.mu.Lock()
-	first := !service.closed
-	if first {
+	return service.closeOnce.Do(func() error {
+		service.mu.Lock()
 		service.closed = true
-		service.asyncClosed = true
+		service.closeAsyncAdmissionLocked()
 		for _, owner := range service.active {
 			if !owner.asynchronous {
 				owner.cancel()
 			}
 		}
-		service.wakeAsyncLocked()
-	}
-	service.mu.Unlock()
-	if first {
-		go func() {
-			<-service.asyncDrainDone
-			service.inflight.Wait()
-			workerErr := service.closeWarmWorkers()
-			service.asyncCancel(errServiceCancellation)
-			captureErr := service.asyncCapture.Close()
-			if service.diagnosticCapture != nil {
-				// Serialize terminal health with completed closure. No invocation
-				// can still append after inflight joined, and Lambda.mu stays free.
-				service.diagnosticMu.Lock()
-				service.diagnosticCloseErr = service.diagnosticCapture.Close()
-				service.diagnosticClosed = true
-				captureErr = errors.Join(captureErr, service.diagnosticCloseErr)
-				service.diagnosticMu.Unlock()
-			}
-			service.mu.Lock()
-			service.closeErr = errors.Join(service.closeErr, service.asyncAbortErr, service.asyncEvidenceErr, service.asyncOwnershipErr, service.invocationEvidenceErr, workerErr, captureErr)
-			close(service.done)
-			service.mu.Unlock()
-		}()
-	}
-	select {
-	case <-service.done:
-		service.mu.Lock()
-		err := service.closeErr
 		service.mu.Unlock()
-		return err
-	case <-ctx.Done():
-		service.mu.Lock()
-		select {
-		case <-service.done:
-			err := service.closeErr
-			service.mu.Unlock()
-			return err
-		default:
+
+		asyncErr := service.waitAsyncDrain(ctx)
+		service.inflight.Wait()
+		workerErr := service.closeWarmWorkers()
+		service.asyncCancel(errServiceCancellation)
+		captureErr := service.asyncCapture.Close()
+		if service.diagnosticCapture != nil {
+			// Serialize terminal health with completed closure. No invocation
+			// can still append after inflight joined, and Lambda.mu stays free.
+			service.diagnosticMu.Lock()
+			service.diagnosticCloseErr = service.diagnosticCapture.Close()
+			service.diagnosticClosed = true
+			captureErr = errors.Join(captureErr, service.diagnosticCloseErr)
+			service.diagnosticMu.Unlock()
 		}
-		if !service.aborted {
-			service.aborted = true
-			service.closeErr = errors.Join(service.closeErr, ctx.Err())
-			service.abortAsyncLocked(ctx.Err())
-			for _, owner := range service.active {
-				owner.cancel()
-			}
+		closeErr := errors.Join(asyncErr, service.invocationEvidenceErr, workerErr, captureErr)
+		if err := ctx.Err(); err != nil && !errors.Is(closeErr, err) {
+			return errors.Join(err, closeErr)
 		}
-		service.mu.Unlock()
-		<-service.done
-		service.mu.Lock()
-		err := service.closeErr
-		service.mu.Unlock()
-		return err
-	}
+		return closeErr
+	})
 }

@@ -1,14 +1,17 @@
 package architecture_test
 
 import (
+	"errors"
+	"fmt"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"os"
-	"path/filepath"
+	"path"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 const internalPrefix = "github.com/lyeith/eventbus/internal/"
@@ -16,6 +19,7 @@ const internalPrefix = "github.com/lyeith/eventbus/internal/"
 // Classes express ownership, rather than recording today's full import graph.
 // New state owners must be classified explicitly; wiring belongs in app.
 var ownerClasses = map[string]string{
+	".": "entrypoint", "cmd/gateway": "gateway",
 	"app":     "composition",
 	"server":  "dispatcher",
 	"cognito": "service", "messaging": "service", "ses": "service",
@@ -25,7 +29,7 @@ var ownerClasses = map[string]string{
 	"cognitotrigger": "runner", "devquiescence": "coordinator",
 	"awsprotocol": "shared", "devcapture": "shared", "devactivity": "shared",
 	"listen": "shared", "localexec": "shared", "sqsevent": "shared", "testperf": "shared",
-	"s3delivery": "transport",
+	"s3delivery": "transport", "registration": "shared", "lifecycle": "shared",
 }
 
 func allowedInternalImport(owner, dependency string) bool {
@@ -43,10 +47,12 @@ func allowedInternalImport(owner, dependency string) bool {
 		return owner == "firehose"
 	}
 	switch class {
+	case "entrypoint":
+		return dependency == "app"
 	case "dispatcher":
 		return dependency == "awsprotocol"
 	case "gateway":
-		return dependencyClass == "shared" || dependency == "devquiescence"
+		return dependency == "gateway" || dependency == "devquiescence" || dependencyClass == "shared"
 	case "consumer":
 		// QueueBroker currently consumes messaging's detached queue/message types.
 		return dependencyClass == "shared" || dependency == "messaging"
@@ -56,73 +62,92 @@ func allowedInternalImport(owner, dependency string) bool {
 }
 
 func TestProductionOwnershipBoundaries(t *testing.T) {
-	root, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	module, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	root := os.DirFS("..")
+	module, err := fs.ReadFile(root, "go.mod")
 	if err != nil || !strings.HasPrefix(string(module), "module github.com/lyeith/eventbus\n") {
-		t.Fatalf("expected EventBus repository root %s: %v", root, err)
+		t.Fatalf("expected EventBus repository root: %v", err)
 	}
-	// Parse every platform/build-tag source. Tests may compose real services.
-	err = filepath.WalkDir(filepath.Join(root, "internal"), func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		relative, err := filepath.Rel(filepath.Join(root, "internal"), path)
-		if err != nil {
-			return err
-		}
-		owner := strings.Split(filepath.ToSlash(relative), "/")[0]
-		if _, known := ownerClasses[owner]; !known {
-			t.Errorf("%s: classify new production owner %q", relative, owner)
-			return nil
-		}
-		checkImports(t, path, func(dependency string) bool { return allowedInternalImport(owner, dependency) })
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkImports(t, filepath.Join(root, "main.go"), func(dependency string) bool { return dependency == "app" })
-	err = filepath.WalkDir(filepath.Join(root, "cmd", "gateway"), func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if !entry.IsDir() && strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, "_test.go") {
-			checkImports(t, path, func(dependency string) bool {
-				return dependency == "gateway" || dependency == "devquiescence" || ownerClasses[dependency] == "shared"
-			})
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
+	if err := checkProductionOwnership(root); err != nil {
+		t.Error(err)
 	}
 }
 
-func checkImports(t *testing.T, path string, allowed func(string) bool) {
-	t.Helper()
-	file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
-	if err != nil {
-		t.Errorf("%s: %v", path, err)
-		return
-	}
-	for _, spec := range file.Imports {
-		importPath, err := strconv.Unquote(spec.Path.Value)
+// Check all root, cmd and internal sources, regardless of build tags.
+// Tests and examples may compose real services.
+func checkProductionOwnership(root fs.FS) error {
+	var violations []error
+	err := fs.WalkDir(root, ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			t.Errorf("%s: %v", path, err)
-			continue
+			return err
 		}
-		if !strings.HasPrefix(importPath, internalPrefix) {
-			continue
+		if entry.IsDir() {
+			if path.Dir(name) == "." && name != "." && name != "cmd" && name != "internal" {
+				return fs.SkipDir
+			}
+			return nil
 		}
-		dependency := strings.Split(strings.TrimPrefix(importPath, internalPrefix), "/")[0]
-		if !allowed(dependency) {
-			t.Errorf("%s: internal import %q crosses the documented ownership boundary", path, importPath)
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		owner := path.Dir(name)
+		if relative, ok := strings.CutPrefix(name, "internal/"); ok {
+			owner, _, _ = strings.Cut(relative, "/")
+		}
+		if _, known := ownerClasses[owner]; !known {
+			violations = append(violations, fmt.Errorf("%s: classify new production owner %q", name, owner))
+			return nil
+		}
+		src, err := fs.ReadFile(root, name)
+		if err != nil {
+			return err
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), name, src, parser.ImportsOnly)
+		if err != nil {
+			return err
+		}
+		for _, spec := range file.Imports {
+			importPath, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			relative, ok := strings.CutPrefix(importPath, internalPrefix)
+			if !ok {
+				continue
+			}
+			dependency, _, _ := strings.Cut(relative, "/")
+			if !allowedInternalImport(owner, dependency) {
+				violations = append(violations, fmt.Errorf("%s: internal import %q crosses the documented ownership boundary", name, importPath))
+			}
+		}
+		return nil
+	})
+	return errors.Join(append(violations, err)...)
+}
+
+func TestProductionOwnershipScope(t *testing.T) {
+	serviceImport := &fstest.MapFile{Data: []byte(`//go:build optional
+
+package main
+import _ "github.com/lyeith/eventbus/internal/messaging"
+`)}
+	root := fstest.MapFS{
+		"wiring_test.go":         serviceImport,
+		"examples/main.go":       serviceImport,
+		"internal/app/wiring.go": serviceImport,
+	}
+	if err := checkProductionOwnership(root); err != nil {
+		t.Fatal(err)
+	}
+	forbidden := fstest.MapFS{
+		"wiring_windows.go":               serviceImport,
+		"cmd/gateway/optional.go":         serviceImport,
+		"cmd/unclassified/main.go":        {Data: []byte("package main")},
+		"internal/server/nested/route.go": serviceImport,
+		"internal/unclassified/store.go":  {Data: []byte("package unclassified")},
+	}
+	for name, file := range forbidden {
+		if err := checkProductionOwnership(fstest.MapFS{name: file}); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("want ownership violation in %s, got %v", name, err)
 		}
 	}
 }
@@ -132,10 +157,17 @@ func TestOwnershipRules(t *testing.T) {
 		owner, dependency string
 		allowed           bool
 	}{
+		{".", "app", true}, {".", "awsprotocol", false},
+		{"cmd/gateway", "gateway", true}, {"cmd/gateway", "devquiescence", true},
+		{"cmd/gateway", "listen", true}, {"cmd/gateway", "app", false},
 		{"app", "cognito", true}, {"server", "awsprotocol", true},
 		{"server", "cognito", false}, {"cognito", "localexec", true},
 		{"cognito", "messaging", false}, {"lambda", "app", false},
 		{"messaging", "consumer", false}, {"consumer", "messaging", true},
+		{"messaging", "registration", true}, {"registration", "messaging", false},
+		{"registration", "app", false}, {"server", "registration", false},
+		{"gateway", "lifecycle", true}, {"events", "lifecycle", true},
+		{"lifecycle", "lambda", false}, {"lifecycle", "app", false},
 		{"consumer", "lambda", false}, {"gateway", "devquiescence", true},
 		{"gateway", "cognito", false}, {"cognitotrigger", "cognito", false},
 		{"devcapture", "lambda", false}, {"devquiescence", "devactivity", true},

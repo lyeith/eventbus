@@ -3,9 +3,11 @@ package messaging
 import (
 	"encoding/base64"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -13,11 +15,15 @@ import (
 	"github.com/google/uuid"
 )
 
-// sqsMoveTask is broker-owned state. sqsBrokerState.mu protects tasks and their
+type sqsMoveState struct {
+	mu    sync.Mutex
+	tasks map[string]*sqsMoveTask
+}
+
+// sqsMoveTask is broker-owned state. sqsMoveState.mu protects tasks and their
 // progress; queue locks protect messages. No task creates an unowned goroutine.
 type sqsMoveTask struct {
 	Handle         string
-	SourceARN      string
 	SourceQueue    *Queue
 	DestinationARN string
 	RequestedRate  *int
@@ -71,7 +77,7 @@ func validSQSQueueTagPart(value string, max int, empty bool) bool {
 }
 
 func (s *Handler) sqsQueueTags(action string, input sqsRequest) (map[string]any, *sqsError) {
-	q, err := s.queueForURL(input.QueueURL)
+	handle, err := s.queueForURL(input.QueueURL)
 	if err != nil {
 		return nil, err
 	}
@@ -93,28 +99,28 @@ func (s *Handler) sqsQueueTags(action string, input sqsRequest) (map[string]any,
 			}
 		}
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.deleted {
+	q := s.broker.lockQueue(handle)
+	if q == nil {
 		return nil, newSQSError("QueueDoesNotExist", "Queue does not exist.")
 	}
+	defer q.unlock()
 	switch action {
 	case "ListQueueTags":
-		tags := make(map[string]string, len(q.Tags))
-		for k, v := range q.Tags {
+		tags := make(map[string]string, len(q.tags))
+		for k, v := range q.tags {
 			tags[k] = v
 		}
 		return map[string]any{"Tags": tags}, nil
 	case "TagQueue":
-		if q.Tags == nil {
-			q.Tags = make(map[string]string)
+		if q.tags == nil {
+			q.tags = make(map[string]string)
 		}
 		for k, v := range input.Tags {
-			q.Tags[k] = v
+			q.tags[k] = v
 		}
 	case "UntagQueue":
 		for _, key := range input.TagKeys {
-			delete(q.Tags, key)
+			delete(q.tags, key)
 		}
 	}
 	return map[string]any{}, nil
@@ -216,7 +222,7 @@ func validSQSPermissionAction(action string) bool {
 }
 
 func (s *Handler) sqsQueuePermission(action string, input sqsRequest) (map[string]any, *sqsError) {
-	q, err := s.queueForURL(input.QueueURL)
+	handle, err := s.queueForURL(input.QueueURL)
 	if err != nil {
 		return nil, err
 	}
@@ -244,12 +250,12 @@ func (s *Handler) sqsQueuePermission(action string, input sqsRequest) (map[strin
 			}
 		}
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.deleted {
+	q := s.broker.lockQueue(handle)
+	if q == nil {
 		return nil, newSQSError("QueueDoesNotExist", "Queue does not exist.")
 	}
-	policy, statements, err := readSQSQueuePolicy(q.Attributes["Policy"])
+	defer q.unlock()
+	policy, statements, err := readSQSQueuePolicy(q.attributes["Policy"])
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +276,7 @@ func (s *Handler) sqsQueuePermission(action string, input sqsRequest) (map[strin
 			return nil, newSQSError("OverLimit", "A queue policy supports at most twenty statements.")
 		}
 		principals := make([]string, 0, len(input.AWSAccountIDs))
-		partition := strings.Split(q.ARN, ":")[1]
+		partition := strings.Split(q.arn, ":")[1]
 		for _, account := range input.AWSAccountIDs {
 			principals = append(principals, "arn:"+partition+":iam::"+account+":root")
 		}
@@ -278,7 +284,7 @@ func (s *Handler) sqsQueuePermission(action string, input sqsRequest) (map[strin
 		for _, a := range input.Actions {
 			actions = append(actions, "sqs:"+a)
 		}
-		statement, _ := json.Marshal(map[string]any{"Sid": input.Label, "Effect": "Allow", "Principal": map[string]any{"AWS": principals}, "Action": actions, "Resource": q.ARN})
+		statement, _ := json.Marshal(map[string]any{"Sid": input.Label, "Effect": "Allow", "Principal": map[string]any{"AWS": principals}, "Action": actions, "Resource": q.arn})
 		retained = append(retained, statement)
 		principalCount := 0
 		for _, item := range retained {
@@ -302,15 +308,24 @@ func (s *Handler) sqsQueuePermission(action string, input sqsRequest) (map[strin
 	if len(raw) > 8192 {
 		return nil, newSQSError("OverLimit", "A queue policy supports at most 8192 bytes.")
 	}
-	if q.Attributes == nil {
-		q.Attributes = make(map[string]string)
+	if q.attributes == nil {
+		q.attributes = make(map[string]string)
 	}
-	q.Attributes["Policy"] = string(raw)
-	q.LastModifiedTimestamp = time.Now()
+	q.attributes["Policy"] = string(raw)
+	q.modifiedAt = time.Now()
 	return map[string]any{}, nil
 }
 
-func sqsRedriveTarget(raw string) string {
+func (b *Broker) sqsRedriveTarget(handle *Queue) string {
+	q := b.lockQueue(handle)
+	if q == nil {
+		return ""
+	}
+	raw := q.attributes["RedrivePolicy"]
+	q.unlock()
+	if raw == "" {
+		return ""
+	}
 	var policy struct {
 		DeadLetterTargetARN string `json:"deadLetterTargetArn"`
 	}
@@ -327,18 +342,12 @@ func (s *Handler) sqsDeadLetterSources(input sqsRequest) (map[string]any, *sqsEr
 	}
 	urls := make([]string, 0)
 	for _, candidate := range s.broker.ListQueues() {
-		candidate.mu.Lock()
-		target := sqsRedriveTarget(candidate.Attributes["RedrivePolicy"])
-		if candidate.deleted {
-			target = ""
-		}
-		candidate.mu.Unlock()
-		if target == q.ARN {
-			urls = append(urls, candidate.URL)
+		if s.broker.sqsRedriveTarget(candidate) == q.arn {
+			urls = append(urls, candidate.url)
 		}
 	}
 	sort.Strings(urls)
-	page, next, err := paginateSQSStrings(urls, input.MaxResults, input.NextToken, "dlq:"+q.ARN)
+	page, next, err := paginateSQSStrings(urls, input.MaxResults, input.NextToken, "dlq:"+q.arn)
 	if err != nil {
 		return nil, err
 	}
@@ -357,20 +366,12 @@ func validSQSQueueARN(arn string) bool {
 // Registry lookup releases b.mu before inspecting queue state.
 func (b *Broker) sqsIsDeadLetterQueue(arn string) bool {
 	for _, q := range b.ListQueues() {
-		q.mu.Lock()
-		target := sqsRedriveTarget(q.Attributes["RedrivePolicy"])
-		if q.deleted {
-			target = ""
-		}
-		q.mu.Unlock()
-		if target == arn {
+		if b.sqsRedriveTarget(q) == arn {
 			return true
 		}
 	}
 	return false
 }
-
-func sqsQueueIsFIFO(q *Queue) bool { return strings.HasSuffix(q.Name, ".fifo") }
 
 func (s *Handler) sqsStartMessageMove(input sqsRequest) (map[string]any, *sqsError) {
 	if input.SourceARN == "" {
@@ -383,14 +384,14 @@ func (s *Handler) sqsStartMessageMove(input sqsRequest) (map[string]any, *sqsErr
 		return nil, newSQSError("InvalidParameterValue", "MaxNumberOfMessagesPerSecond must be between 1 and 500.")
 	}
 	b := s.broker
-	state := b.sqsState()
+	state := &b.moves
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	source := b.GetQueueByARN(input.SourceARN)
 	if source == nil {
 		return nil, newSQSError("ResourceNotFoundException", "Source queue does not exist.")
 	}
-	if !b.sqsIsDeadLetterQueue(source.ARN) {
+	if !b.sqsIsDeadLetterQueue(source.arn) {
 		return nil, newSQSError("UnsupportedOperation", "Source queue must be a dead-letter queue for another SQS queue.")
 	}
 	if input.DestinationARN != "" {
@@ -398,15 +399,15 @@ func (s *Handler) sqsStartMessageMove(input sqsRequest) (map[string]any, *sqsErr
 		if dest == nil {
 			return nil, newSQSError("ResourceNotFoundException", "Destination queue does not exist.")
 		}
-		if source == dest || sqsQueueIsFIFO(source) != sqsQueueIsFIFO(dest) {
+		if source == dest || source.fifo() != dest.fifo() {
 			return nil, newSQSError("UnsupportedOperation", "The destination must be a different queue of the same type.")
 		}
 	}
 	active := 0
-	for _, task := range state.MoveTasks {
+	for _, task := range state.tasks {
 		if task.Status == "RUNNING" || task.Status == "CANCELLING" {
 			active++
-			if task.SourceARN == source.ARN {
+			if task.SourceQueue.arn == source.arn {
 				return nil, newSQSError("UnsupportedOperation", "Only one active message movement task is supported per source queue.")
 			}
 		}
@@ -414,24 +415,21 @@ func (s *Handler) sqsStartMessageMove(input sqsRequest) (map[string]any, *sqsErr
 	if active >= 100 {
 		return nil, newSQSError("UnsupportedOperation", "An account supports at most 100 active message movement tasks.")
 	}
-	b.redriveExpiredSQS(source, time.Now())
-	source.mu.Lock()
-	if source.deleted {
-		source.mu.Unlock()
+	queue, _ := b.lockMaintainedQueue(source, time.Now())
+	if queue == nil {
 		return nil, newSQSError("ResourceNotFoundException", "Source queue does not exist.")
 	}
-	pruneQueueLocked(source, time.Now())
-	count := len(source.messages) + len(source.inFlight)
-	source.mu.Unlock()
+	count := queue.messageCountLocked()
+	queue.unlock()
 	now := time.Now()
-	handlePayload, _ := json.Marshal(map[string]string{"taskId": uuid.NewString(), "sourceArn": source.ARN})
-	task := &sqsMoveTask{Handle: base64.StdEncoding.EncodeToString(handlePayload), SourceARN: source.ARN, SourceQueue: source, DestinationARN: input.DestinationARN, Started: now, Updated: now, Status: "RUNNING", ToMove: int64(count)}
+	handlePayload, _ := json.Marshal(map[string]string{"taskId": uuid.NewString(), "sourceArn": source.arn})
+	task := &sqsMoveTask{Handle: base64.StdEncoding.EncodeToString(handlePayload), SourceQueue: source, DestinationARN: input.DestinationARN, Started: now, Updated: now, Status: "RUNNING", ToMove: int64(count)}
 	if input.MaxNumberOfMessagesPerSecond != nil {
 		rate := *input.MaxNumberOfMessagesPerSecond
 		task.RequestedRate = &rate
 	}
-	state.MoveTasks[task.Handle] = task
-	state.pruneSQSMoveHistoryLocked(source.ARN)
+	state.tasks[task.Handle] = task
+	state.pruneSQSMoveHistoryLocked(source.arn)
 	return map[string]any{"TaskHandle": task.Handle}, nil
 }
 
@@ -450,7 +448,7 @@ func (s *Handler) sqsListMessageMoves(input sqsRequest) (map[string]any, *sqsErr
 		return nil, newSQSError("InvalidParameterValue", "MaxResults must be between 1 and 10.")
 	}
 	b := s.broker
-	state := b.sqsState()
+	state := &b.moves
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if b.GetQueueByARN(input.SourceARN) == nil {
@@ -462,7 +460,7 @@ func (s *Handler) sqsListMessageMoves(input sqsRequest) (map[string]any, *sqsErr
 	}
 	results := make([]map[string]any, 0, len(tasks))
 	for _, task := range tasks {
-		result := map[string]any{"SourceArn": task.SourceARN, "StartedTimestamp": task.Started.UnixMilli(), "Status": task.Status, "ApproximateNumberOfMessagesMoved": task.Moved, "ApproximateNumberOfMessagesToMove": task.ToMove}
+		result := map[string]any{"SourceArn": task.SourceQueue.arn, "StartedTimestamp": task.Started.UnixMilli(), "Status": task.Status, "ApproximateNumberOfMessagesMoved": task.Moved, "ApproximateNumberOfMessagesToMove": task.ToMove}
 		if task.DestinationARN != "" {
 			result["DestinationArn"] = task.DestinationARN
 		}
@@ -485,10 +483,10 @@ func (s *Handler) sqsCancelMessageMove(input sqsRequest) (map[string]any, *sqsEr
 		return nil, newSQSError("MissingParameter", "TaskHandle is required.")
 	}
 	b := s.broker
-	state := b.sqsState()
+	state := &b.moves
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	task := state.MoveTasks[input.TaskHandle]
+	task := state.tasks[input.TaskHandle]
 	if task == nil {
 		return nil, newSQSError("ResourceNotFoundException", "Message movement task does not exist.")
 	}
@@ -499,10 +497,10 @@ func (s *Handler) sqsCancelMessageMove(input sqsRequest) (map[string]any, *sqsEr
 	return map[string]any{"ApproximateNumberOfMessagesMoved": task.Moved}, nil
 }
 
-func (state *sqsBrokerState) sqsMoveHistoryLocked(arn string) []*sqsMoveTask {
+func (state *sqsMoveState) sqsMoveHistoryLocked(arn string) []*sqsMoveTask {
 	tasks := make([]*sqsMoveTask, 0)
-	for _, task := range state.MoveTasks {
-		if task.SourceARN == arn {
+	for _, task := range state.tasks {
+		if task.SourceQueue.arn == arn {
 			tasks = append(tasks, task)
 		}
 	}
@@ -515,10 +513,10 @@ func (state *sqsBrokerState) sqsMoveHistoryLocked(arn string) []*sqsMoveTask {
 	return tasks
 }
 
-func (state *sqsBrokerState) pruneSQSMoveHistoryLocked(arn string) {
+func (state *sqsMoveState) pruneSQSMoveHistoryLocked(arn string) {
 	tasks := state.sqsMoveHistoryLocked(arn)
 	for _, task := range tasks[min(10, len(tasks)):] {
-		delete(state.MoveTasks, task.Handle)
+		delete(state.tasks, task.Handle)
 	}
 }
 
@@ -526,10 +524,10 @@ func (state *sqsBrokerState) pruneSQSMoveHistoryLocked(arn string) {
 // Credits accrue from real elapsed time, so clients observe the same transfers
 // whether they poll rapidly or only inspect the queue after a pause.
 func (b *Broker) advanceSQSMessageMoveTasks(now time.Time) {
-	state := b.sqsState()
+	state := &b.moves
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	for _, task := range state.MoveTasks {
+	for _, task := range state.tasks {
 		if task.Status == "CANCELLING" {
 			task.Status = "CANCELLED"
 			continue
@@ -542,12 +540,7 @@ func (b *Broker) advanceSQSMessageMoveTasks(now time.Time) {
 			task.FailureReason = "Message movement task exceeded the 36-hour duration limit."
 			continue
 		}
-		source := b.GetQueueByARN(task.SourceARN)
-		if source == nil || source != task.SourceQueue {
-			task.Status = "FAILED"
-			task.FailureReason = "Source queue does not exist."
-			continue
-		}
+		source := task.SourceQueue
 		rate := 500
 		if task.RequestedRate != nil {
 			rate = *task.RequestedRate
@@ -556,32 +549,29 @@ func (b *Broker) advanceSQSMessageMoveTasks(now time.Time) {
 			task.Credits += now.Sub(task.Updated).Seconds() * float64(rate)
 			task.Updated = now
 		}
-		b.redriveExpiredSQS(source, now)
-		source.mu.Lock()
-		if source.deleted {
-			source.mu.Unlock()
+		queue, _ := b.lockMaintainedQueue(source, now)
+		if queue == nil {
 			task.Status = "FAILED"
 			task.FailureReason = "Source queue does not exist."
 			continue
 		}
-		pruneQueueLocked(source, now)
-		empty := len(source.messages) == 0 && len(source.inFlight) == 0
-		source.mu.Unlock()
+		empty := queue.messageCountLocked() == 0
+		queue.unlock()
 		if empty {
 			task.Status = "COMPLETED"
 			continue
 		}
 		// Bound a single service turn without dropping accumulated credits.
-		budget := int64(task.Credits)
-		if budget > 5000 {
-			budget = 5000
-		}
-		for budget > 0 {
-			moved, remaining, reason := b.sqsMoveOneLocked(task, source, now)
+		for budget := min(int64(task.Credits), 5000); budget > 0; budget-- {
+			moved, remaining, reason := b.sqsMoveOneLocked(task, now)
 			if reason != "" {
 				task.Status = "FAILED"
 				task.FailureReason = reason
 				break
+			}
+			if moved {
+				task.Moved++
+				task.Credits--
 			}
 			if !remaining {
 				task.Status = "COMPLETED"
@@ -590,92 +580,83 @@ func (b *Broker) advanceSQSMessageMoveTasks(now time.Time) {
 			if !moved {
 				break
 			}
-			task.Moved++
-			task.Credits--
-			budget--
-		}
-		// The final transfer can exhaust the queue exactly at the token boundary.
-		if task.Status == "RUNNING" {
-			source.mu.Lock()
-			empty = len(source.messages) == 0 && len(source.inFlight) == 0
-			source.mu.Unlock()
-			if empty {
-				task.Status = "COMPLETED"
-			}
 		}
 	}
 }
 
-// Caller holds sqsBrokerState.mu. Registry lookup finishes before acquiring
-// paired queue locks by queue name; b.mu is never held while waiting for them.
-func (b *Broker) sqsMoveOneLocked(task *sqsMoveTask, source *Queue, now time.Time) (moved, remaining bool, failure string) {
-	source.mu.Lock()
-	var selected *Message
-	for _, msg := range source.messages {
-		if msg.VisibleAt.After(now) {
-			continue
+func (q *queueState) messageCountLocked() int {
+	return len(q.messages) + len(q.inFlight)
+}
+
+func (q *queueState) canMoveLocked(message *Message, now time.Time) bool {
+	return !now.Before(message.VisibleAt) && q.retainedLocked(message, now)
+}
+
+func (q *queueState) firstMovableLocked(now time.Time) *Message {
+	for _, msg := range q.messages {
+		if q.canMoveLocked(msg, now) {
+			return msg
 		}
-		selected = msg
-		break
 	}
-	remaining = len(source.messages) != 0 || len(source.inFlight) != 0
-	originalARN := ""
-	if selected != nil {
-		originalARN = selected.OriginalSourceARN
+	return nil
+}
+
+func (task *sqsMoveTask) destinationFor(message *Message) string {
+	if task.DestinationARN != "" {
+		return task.DestinationARN
 	}
-	source.mu.Unlock()
+	return message.OriginalSourceARN
+}
+
+// Caller holds sqsMoveState.mu. Registry lookup finishes before acquiring
+// paired queue locks by queue name; b.mu is never held while waiting for them.
+// Report whether the bound source still has work before releasing its lock.
+// A retired source also has no records, but must fail the task.
+func (b *Broker) sqsMoveOneLocked(task *sqsMoveTask, now time.Time) (moved, remaining bool, failure string) {
+	source := b.lockQueue(task.SourceQueue)
+	if source == nil {
+		return false, false, "Source queue does not exist."
+	}
+	selected := source.firstMovableLocked(now)
 	if selected == nil {
+		remaining = source.messageCountLocked() != 0
+		source.unlock()
 		return false, remaining, ""
 	}
-	destinationARN := task.DestinationARN
-	if destinationARN == "" {
-		destinationARN = originalARN
-	}
+	destinationARN := task.destinationFor(selected)
+	source.unlock()
 	if destinationARN == "" {
 		return false, true, "Could not determine the original source queue for a message."
 	}
 	destination := b.GetQueueByARN(destinationARN)
-	if destination == nil {
-		return false, true, "Destination queue does not exist."
+	pair, failure := b.lockQueueTransfer(task.SourceQueue, destination)
+	if failure != "" {
+		return false, true, failure
 	}
-	if destination == source || sqsQueueIsFIFO(destination) != sqsQueueIsFIFO(source) {
-		return false, true, "Destination queue must be a different queue of the same type."
+	defer pair.unlock()
+	return pair.moveSelectedLocked(task, selected, now)
+}
+
+func (pair queueTransfer) moveSelectedLocked(task *sqsMoveTask, selected *Message, now time.Time) (moved, remaining bool, failure string) {
+	source, destination := pair.source, pair.destination
+	index := slices.Index(source.messages, selected)
+	// Waiting for both locks can cross retention or a FIFO delay change.
+	// Check membership before reading the message. A round trip through
+	// another queue can return the same pointer with a new source ARN.
+	if current := time.Now(); current.After(now) {
+		now = current
 	}
-	first, second := source, destination
-	if second.Name < first.Name {
-		first, second = second, first
+	if index < 0 || !source.canMoveLocked(selected, now) || task.destinationFor(selected) != destination.arn {
+		return false, source.messageCountLocked() != 0, ""
 	}
-	first.mu.Lock()
-	second.mu.Lock()
-	defer first.mu.Unlock()
-	defer second.mu.Unlock()
-	if source.deleted {
-		return false, true, "Source queue does not exist."
-	}
-	if destination.deleted {
-		return false, true, "Destination queue does not exist."
-	}
-	index := -1
-	for i, msg := range source.messages {
-		if msg == selected {
-			index = i
-			break
-		}
-	}
-	// Another consumer may have received the selected message before both queue
-	// locks were acquired. It retains ownership until its visibility expires.
-	if index < 0 {
-		return false, true, ""
-	}
-	maximum, _ := strconv.Atoi(destination.Attributes["MaximumMessageSize"])
+	maximum, _ := strconv.Atoi(destination.attributes["MaximumMessageSize"])
 	if maximum > 0 && messageSize(selected.Body, selected.Attributes) > maximum {
 		return false, true, "A message exceeds the destination MaximumMessageSize."
 	}
-	msg := *cloneMessage(selected)
+	msg := cloneMessage(selected)
 	msg.ID = uuid.NewString()
 	msg.ReceiptHandle = ""
 	msg.SentTimestamp = now
-	msg.VisibleAt = now
 	msg.FirstReceivedAt = time.Time{}
 	msg.ReceivedAt = time.Time{}
 	msg.ReceiveCount = 0
@@ -683,21 +664,19 @@ func (b *Broker) sqsMoveOneLocked(task *sqsMoveTask, source *Queue, now time.Tim
 	if err := admitDevSQSMessageLocked(destination, msg.ID); err != nil {
 		return false, true, "Development SQS ownership admission is unavailable."
 	}
-	if sqsQueueIsFIFO(destination) {
+	if destination.fifo() {
 		// New enqueue identity prevents deduplication of independently redriven items.
 		msg.DeduplicationID = selected.ID
 		msg.SequenceNumber = destination.nextSequenceLocked()
 		dedupKey := sqsDedupKeyLocked(destination, msg.GroupID, msg.DeduplicationID)
 		rememberSQSDedupLocked(destination, dedupKey, msg.ID, msg.SequenceNumber, now)
 	}
-	delay, _ := strconv.Atoi(destination.Attributes["DelaySeconds"])
+	delay, _ := strconv.Atoi(destination.attributes["DelaySeconds"])
 	msg.VisibleAt = now.Add(time.Duration(delay) * time.Second)
-	copy(source.messages[index:], source.messages[index+1:])
-	source.messages[len(source.messages)-1] = nil
-	source.messages = source.messages[:len(source.messages)-1]
-	destination.messages = append(destination.messages, &msg)
+	source.messages = slices.Delete(source.messages, index, index+1)
+	destination.messages = append(destination.messages, msg)
 	releaseDevSQSMessageLocked(source, selected.ID)
 	notifyQueueLocked(source)
 	notifyQueueLocked(destination)
-	return true, true, ""
+	return true, source.messageCountLocked() != 0, ""
 }

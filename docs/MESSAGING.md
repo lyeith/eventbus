@@ -5,6 +5,10 @@ and [42 SNS actions](https://docs.aws.amazon.com/sns/latest/api/API_Operations.h
 Use normal AWS SDK clients with the EventBus endpoint, explicit local credentials
 and the configured region/account. SQS supports AWS JSON and legacy Query/XML;
 SNS supports Query/XML. Unknown operations and invalid inputs return AWS errors.
+Both services support `AddPermission` and `RemovePermission`. The explicit
+Query version selects SQS (`2012-11-05`) or SNS (`2010-03-31`). Without a
+version, a `QueueUrl`, `/queue/<name>` or `/<account>/<name>` selects SQS.
+A versionless permission request at the root defaults to SNS.
 
 ## Operation coverage
 
@@ -21,15 +25,35 @@ SNS supports Query/XML. Unknown operations and invalid inputs return AWS errors.
 
 Direct SQS sends and SNS fanout use the same queue engine. Messages preserve
 custom String/Number/Binary attributes, body/attribute MD5 checksums, system
-metadata, delays and retention. Receives renew receipts and track receive counts;
-long polls observe request cancellation. Batch operations validate the batch and
+metadata, delays and retention. SQS normalizes numeric message attributes on
+admission and keeps its own copy of binary data. Receives renew receipts and
+track receive counts. Long polls observe request cancellation. Batch operations validate the batch and
 return ordered per-entry successes/failures. Queue URLs must identify a local
 queue in the configured account; changing the hostname for container addressing
 is supported.
 
+Recreating a queue or topic can reuse its name and ARN. An operation already
+bound to the old resource cannot change the replacement. Deletion waits for
+current use of that registration before freeing the name. A new consumer
+poll can resolve the replacement. An existing Lambda mapping keeps its
+original source, including across mapping updates.
+
+A local consumer receives its handler timeout plus 30 seconds of visibility
+when the batch is issued, even with a zero queue default. Once visibility or
+retention expires, a consumer cannot extend or dead-letter that receipt.
+Automatic redrive may move a visibility-expired message while it is retained
+if the configured receive threshold is met.
+
 Create FIFO queues/topics through their AWS API with `FifoQueue=true` or
 `FifoTopic=true` and a `.fifo` name. FIFO supports groups, deduplication,
-sequence numbers and receive-attempt retries. Set `RedrivePolicy` and
+sequence numbers and receive-attempt retries. For five minutes from the first
+nonempty receive, repeating a `ReceiveRequestAttemptId` can restore the same
+receipts and reset visibility without increasing the receive count. Natural
+visibility expiry alone allows replay. If any original delivery was deleted,
+moved, redelivered or had its visibility explicitly changed, the retry fails
+before any lease changes. A replay does not extend the five-minute window.
+
+Set `RedrivePolicy` and
 `RedriveAllowPolicy` for automatic DLQ behavior; message-move tasks perform local
 rate-controlled redrive and expose progress/cancellation. All messaging state is
 in memory and must be reprovisioned after restart.
@@ -41,6 +65,14 @@ a replay without EndingPoint resumes it. The local archive caps serialized reque
 bytes plus metadata at 64 MiB per topic and rejects capacity overflow before
 acceptance. Disable ArchivePolicy with `{}` to clear it. Archives are not durable
 and do not reproduce AWS asynchronous replay scheduling.
+
+Each SNS Publish or PublishBatch selects one topic, size limit and set of
+subscriptions. A standard topic can change during delivery. A change to a
+subscription applies to the next request. Each entry must still have the
+original topic at intent capture. Already accepted deliveries finish under
+the retry owner even if the topic is subsequently removed. Restoring a
+subscription from its unsubscribe token checks current endpoint uniqueness,
+delivery policy and topic capacity before making it active again.
 
 SNS supports attribute/body filters, raw SQS delivery, protocol-specific JSON
 messages, confirmation tokens, tags, policies, SMS sandbox verification and
@@ -66,6 +98,27 @@ and AWS production timing/throughput quotas are outside the local harness.
 SNS notification envelopes are unsigned local fixtures; they omit AWS signature
 and signing-certificate fields. Operation coverage does not claim every
 production AWS behavior is reproduced.
+
+## SQS standard fair queues
+
+Set `MessageGroupId` to a stable tenant ID for direct SQS sends or publishes
+to a standard SNS topic feeding a standard queue. The value is explicit in the
+AWS request. EventBus preserves it on standard SNS fanout. FIFO SNS delivers
+its group ID to FIFO SQS only.
+
+On each receive, EventBus prefers quiet tenants when another group accounts
+for over 10% of in-flight records with at least 30 of its own, or over 10% of
+observed recent lease time. Noisy groups can fill remaining slots, starting
+with the group that has the fewest in-flight messages. Direct receives and
+Lambda mappings share selection. Ungrouped work can use available capacity.
+Ranking applies only to the current receive. Messages deferred by a byte
+budget or batch limit keep their previous relative order in the waiting queue.
+Standard queues give no fixed interleaving order.
+
+The local estimate uses elapsed lease time and five one-minute buckets of
+completed leases. Each sample stops when visibility ends. It samples once per receive and approximates recent processing time
+without access to AWS's distributed measurements or CloudWatch metrics.
+[AWS fair queue behavior](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-fair-queues-detailed.html)
 
 ## SNS to registered Lambda
 
@@ -113,6 +166,13 @@ inline when their lane is free. Subsequent attempts use the joined SNS scheduler
 Its local capacity is 4,096 admitted deliveries and 128 MiB. Four background
 workers execute scheduled attempts with bounded request time. Final drain and
 discard follow the service's shutdown controls.
+
+With the [retained owner](RETAINED-OWNER.md), the broker joins the
+observer before freeing delivery capacity or advancing a FIFO lane. A
+failed observer leaves ownership evidence even when native delivery
+succeeded. SQS custody release uses the same rule for message settlement,
+last mapping removal, queue deletion and failed adoption. An interrupted
+release cannot skip the remaining messages.
 
 Successful retried SQS and HTTP/S deliveries emit `DeliverySuccess`.
 Terminal failures emit `DeliveryFailure`, and shutdown cancellations emit
@@ -228,7 +288,7 @@ Go/Python consumers receive the AWS Lambda SQS record shape, including queue ARN
 region, checksums, system/custom attributes and base64 binary attributes.
 Direct sends and raw SNS delivery place the application payload in `body`;
 non-raw SNS delivery places the notification envelope there. See
-[Agent workflow](AGENT-HARNESS.md#run-event-consumers) for batch settlement.
+[Dev recipe consumers](AGENT-HARNESS.md#dev-recipe-consumers) for batch settlement.
 
 Service tests cover all operation families, validation, state transitions,
 filters, redrive, FIFO and capture failure. Server tests send real Go AWS SDK

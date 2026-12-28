@@ -24,10 +24,9 @@ func shutdownNativeService(t *testing.T) (*Service, string, *activityRecorder) {
 		t.Skip("Node unavailable")
 	}
 	directory := t.TempDir()
-	source := `import fs from 'node:fs';
-export async function handler(event) {
+	source := nodeMarkerSource + `export async function handler(event) {
  const path=process.env.DIRECTORY+'/'+event.label;
- fs.writeFileSync(path+'-started',String(process.pid));
+ publishMarker(path+'-started', process.pid);
  fs.appendFileSync(process.env.DIRECTORY+'/calls',event.label+'\n');
  while(event.gate&&!fs.existsSync(path+'-release')) await new Promise(r=>setTimeout(r,2));
  if(event.fail) throw new Error('real native failure');

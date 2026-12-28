@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/stretchr/testify/require"
 )
 
@@ -17,7 +18,7 @@ func TestSourceFenceSignalAndAtomicRefusalWake(t *testing.T) {
 	require.NoError(t, err)
 	child, err := c.BeginActivity("lambda.sync", "child")
 	require.NoError(t, err)
-	child(nil)
+	require.NoError(t, child.Join(nil))
 	select {
 	case <-fence:
 		t.Fatal("ordinary activity changes fenced intake")
@@ -41,8 +42,8 @@ func TestSourceFenceSignalAndAtomicRefusalWake(t *testing.T) {
 	default:
 		t.Fatal("refused source lost an activity change wake")
 	}
-	root(nil)
-	child(nil)
+	require.NoError(t, root.Join(nil))
+	require.NoError(t, child.Join(nil))
 	held, err := c.Quiesce(t.Context())
 	require.NoError(t, err)
 	_, changed, err = c.BeginSource("mapping.batch", "held")
@@ -62,14 +63,14 @@ func TestSourceFenceSignalAndAtomicRefusalWake(t *testing.T) {
 		t.Fatal("new generation inherited a closed intake fence")
 	default:
 	}
-	next(nil)
+	require.NoError(t, next.Join(nil))
 }
 
 func TestRegisteredCleanupJoinsDescendantsWithoutReopeningSource(t *testing.T) {
 	c := New()
 	held, err := c.Quiesce(t.Context())
 	require.NoError(t, err)
-	var descendant func(error)
+	var descendant *devactivity.Lease
 	wrapper := c.Wrap(Callback, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("held root bypassed cleanup admission") }), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, CleanupOnly, RequestMode(r))
 		root, err := c.BeginCleanup(held.Generation, "cleanup.lambda", "exact-cleanup")
@@ -78,13 +79,13 @@ func TestRegisteredCleanupJoinsDescendantsWithoutReopeningSource(t *testing.T) {
 		require.ErrorIs(t, err, ErrFenced)
 		descendant, err = c.BeginActivity("lambda.async", "cleanup-descendant")
 		require.NoError(t, err)
-		root(nil)
+		require.NoError(t, root.Join(nil))
 	}))
 	wrapper.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/registered-cleanup", nil))
 	require.Equal(t, 1, c.Snapshot().WorkCount)
 	_, err = c.Resume(held.Generation)
 	require.ErrorIs(t, err, ErrNotSafe)
-	descendant(nil)
+	require.NoError(t, descendant.Join(nil))
 	require.False(t, c.Snapshot().FixtureSafe, "cleanup completion still requires an explicit evidence barrier")
 	_, err = c.Resume(held.Generation)
 	require.ErrorIs(t, err, ErrNotSafe)
@@ -156,7 +157,7 @@ func TestResumeHookKeepsSourceFencedAndExcludesControlsUntilCommitted(t *testing
 	require.Equal(t, held.Generation+1, c.Snapshot().Generation)
 	root, _, err := c.BeginSource("mapping.batch", "after-resume")
 	require.NoError(t, err)
-	root(nil)
+	require.NoError(t, root.Join(nil))
 }
 
 func TestShutdownWinsBlockedResumeHookWithoutOpeningIntake(t *testing.T) {

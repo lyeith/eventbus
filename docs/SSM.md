@@ -70,7 +70,8 @@ version 1.
 and `MaxResults=10`. `MaxResults` must be 1 through 10. `/app` and `/app/` select
 the same hierarchy: direct reads include `/app/a`, recursive reads also include
 `/app/nested/a`, and neither includes `/app` itself or `/application/a`.
-The root path `/` is supported.
+The root path `/` is supported. Repeated slashes introduce an empty level,
+so `//app` and `/app//` are invalid queries.
 
 Pages are sorted by parameter name and contain current versions. Continue until
 `NextToken` is absent, keeping `Path`, `Recursive` and `WithDecryption` unchanged.
@@ -84,7 +85,9 @@ snapshot across pages, so concurrent writes can change later results.
   1 through 4,096 UTF-8 bytes; multibyte characters count by bytes.
 - StringList trims each comma-separated item and returns a normalized value
   such as `one,two,three`. Empty items are rejected.
-- Names are trimmed, then limited to 1 through 1,011 ASCII characters from
+- Put, Get and Delete trim outer whitespace from the same name. For example,
+  `" /app/item "` and `"/app/item"` identify one parameter. Names such as
+  `//app/item` are invalid. Trimmed names allow 1 through 1,011 ASCII characters from
   letters, digits, `_`, `.`, `-` and `/`, with at most 15 hierarchy levels.
   Empty levels and trailing slashes are rejected. The first level cannot begin
   with `aws` or `ssm`, case-insensitively. Description accepts up to 1,024

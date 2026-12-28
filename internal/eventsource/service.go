@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/lyeith/eventbus/internal/devcapture"
+	"github.com/lyeith/eventbus/internal/lifecycle"
 )
 
 type Options struct {
@@ -78,17 +80,17 @@ func unavailable() error {
 }
 
 type entry struct {
-	receive             BatchReceiveOptions
-	tags                map[string]string
-	updateTarget        string // Nonempty while Update owns this entry.
-	stopIntake          context.CancelFunc
-	mapping             Mapping
-	queue               Queue
-	cancel              context.CancelFunc
-	done                chan struct{}
-	retained            DevQueue
-	releaseRegistration func()
-	receiptEvidence     ReceiptEvidenceQueue
+	receive         BatchReceiveOptions
+	tags            map[string]string
+	updateTarget    string // Nonempty while Update owns this entry.
+	stopIntake      context.CancelFunc
+	mapping         Mapping
+	queue           Queue
+	cancel          context.CancelFunc
+	done            chan struct{}
+	retained        DevQueue
+	registration    *devactivity.Lease
+	receiptEvidence ReceiptEvidenceQueue
 }
 
 type Service struct {
@@ -102,8 +104,7 @@ type Service struct {
 	cancel              context.CancelFunc
 	wg                  sync.WaitGroup
 	closing             bool
-	done                chan struct{}
-	closeErr            error
+	closeOnce           lifecycle.Once
 	deliveryCapture     *devcapture.Sink
 	deliveryLogPath     string
 	deliveryEvidenceErr error
@@ -154,7 +155,7 @@ func New(options Options, queues QueueSource, functions FunctionInvoker) (*Servi
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Service{region: options.Region, account: options.AccountID, queues: queues, functions: functions, entries: make(map[string]*entry), dev: options.Dev, ctx: ctx, cancel: cancel, done: make(chan struct{}), deliveryCapture: capture, deliveryLogPath: logPath, observedFunctions: observed}, nil
+	return &Service{region: options.Region, account: options.AccountID, queues: queues, functions: functions, entries: make(map[string]*entry), dev: options.Dev, ctx: ctx, cancel: cancel, deliveryCapture: capture, deliveryLogPath: logPath, observedFunctions: observed}, nil
 }
 
 func (s *Service) functionARN(value string) (string, error) {
@@ -330,7 +331,8 @@ func (s *Service) prepareEntry(mapping Mapping, queue Queue, tags map[string]str
 		if err != nil || release == nil {
 			return nil, &APIError{Code: "ServiceException", Status: http.StatusServiceUnavailable, Message: "Cannot register retained SQS custody"}
 		}
-		item.retained, item.releaseRegistration = retained, release
+		item.retained = retained
+		item.registration = devactivity.NewLease(func(error) { release() })
 	}
 	return item, nil
 }
@@ -416,11 +418,7 @@ func (s *Service) Delete(ctx context.Context, id string) (Mapping, error) {
 	mapping := cloneMapping(item.mapping)
 	item.cancel()
 	s.mu.Unlock()
-	select {
-	case <-item.done:
-	case <-ctx.Done():
-		<-item.done
-	}
+	<-item.done
 	err := ctx.Err()
 	s.mu.Lock()
 	delete(s.entries, id)
@@ -453,9 +451,7 @@ func (s *Service) run(ctx, intakeCtx context.Context, item *entry, count int) {
 	defer s.wg.Done()
 	defer close(item.done)
 	defer item.cancel()
-	if item.releaseRegistration != nil {
-		defer item.releaseRegistration()
-	}
+	defer s.joinRelease(item.registration, nil)
 	var workers sync.WaitGroup
 	workers.Add(count)
 	for range count {
@@ -481,7 +477,7 @@ func (s *Service) disableSource(item *entry, result string) {
 
 func (s *Service) poll(ctx, intakeCtx context.Context, item *entry) {
 	for intakeCtx.Err() == nil {
-		if s.deliveryCapture != nil && s.EvidenceErr() != nil {
+		if (s.deliveryCapture != nil || s.dev.Source != nil) && s.EvidenceErr() != nil {
 			s.disableSource(item, "Delivery evidence unavailable")
 			return // Never lease fresh messages against failed required evidence.
 		}
@@ -498,10 +494,17 @@ func (s *Service) poll(ctx, intakeCtx context.Context, item *entry) {
 }
 
 func (s *Service) pollBatch(ctx, intakeCtx context.Context, item *entry) (empty, keepPolling bool) {
-	batch, complete, err := s.receive(intakeCtx, item)
+	batch, lease, err := s.receive(intakeCtx, item)
 	var evidenceErr error
-	if complete != nil {
-		defer func() { complete(evidenceErr) }() // Ordinary business failure retains queue custody.
+	if lease != nil {
+		defer func() {
+			// Ordinary handler failures keep queue custody. Only uncertain
+			// ownership stops the mapping and its peer workers.
+			if s.joinRelease(lease, evidenceErr) != nil {
+				s.disableSource(item, "Delivery evidence unavailable")
+				keepPolling = false
+			}
+		}()
 	}
 	if ctx.Err() != nil || intakeCtx.Err() != nil && len(batch.Records) == 0 {
 		return false, false
@@ -561,31 +564,22 @@ func (s *Service) Close(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
-	s.mu.Lock()
-	if !s.closing {
+	return s.closeOnce.Do(func() error {
+		s.mu.Lock()
 		s.closing = true
 		s.cancel()
-		go func() {
-			s.wg.Wait()
-			s.mu.Lock()
-			if s.deliveryCapture != nil {
-				s.deliveryEvidenceErr = errors.Join(s.deliveryEvidenceErr, s.deliveryCapture.Close())
-				s.deliveryClosed = true
-			}
-			s.closeErr = errors.Join(s.closeErr, s.deliveryEvidenceErr)
-			// Check after join: work completion and cancellation can both be
-			// ready before this goroutine resumes. Publishing the result before
-			// done prevents another Close caller from seeing a provisional nil.
-			if err := ctx.Err(); err != nil {
-				s.closeErr = errors.Join(s.closeErr, fmt.Errorf("join event source mappings: %w", err))
-			}
-			close(s.done)
-			s.mu.Unlock()
-		}()
-	}
-	s.mu.Unlock()
-	<-s.done // Cancellation never releases the resource barrier early.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.closeErr
+		s.mu.Unlock()
+		s.wg.Wait()
+
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.deliveryCapture != nil {
+			s.deliveryEvidenceErr = errors.Join(s.deliveryEvidenceErr, s.deliveryCapture.Close())
+			s.deliveryClosed = true
+		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(s.deliveryEvidenceErr, fmt.Errorf("join event source mappings: %w", err))
+		}
+		return s.deliveryEvidenceErr
+	})
 }

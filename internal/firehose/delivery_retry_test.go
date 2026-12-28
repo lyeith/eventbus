@@ -64,7 +64,7 @@ func dormantRetryStream(t *testing.T, manager *FirehoseManager, name string) *De
 	return stream
 }
 func forceRetryBuffer(ctx context.Context, manager *FirehoseManager, stream *DeliveryStream) error {
-	return manager.flush(ctx, stream, flushOptions{forceBuffer: true})
+	return manager.flush(ctx, stream, flushDrain)
 }
 func onlyRetryObject(t *testing.T, stream *DeliveryStream) (time.Time, int) {
 	t.Helper()
@@ -120,11 +120,11 @@ func TestFirehoseDeliveryRetryBackoffCoalescesFailuresAndRecovers(t *testing.T) 
 			// Wakeups and new buffered admissions cannot bypass a prepared object's
 			// native retry deadline or manufacture a recovery diagnostic.
 			for range 200 {
-				require.NoError(t, manager.flushReady(t.Context(), stream, false))
+				require.NoError(t, manager.flush(t.Context(), stream, flushScheduled))
 			}
 			require.Len(t, logs.snapshot(), 1)
 			clock.advance(time.Second)
-			require.Error(t, manager.flushReady(t.Context(), stream, false))
+			require.Error(t, manager.flush(t.Context(), stream, flushScheduled))
 			require.Len(t, logs.snapshot(), 1, "same failure is suppressed")
 			clock.advance(2 * time.Second)
 			changed := http.StatusForbidden
@@ -132,7 +132,7 @@ func TestFirehoseDeliveryRetryBackoffCoalescesFailuresAndRecovers(t *testing.T) 
 				changed = http.StatusServiceUnavailable
 			}
 			status.Store(int32(changed))
-			require.Error(t, manager.flushReady(t.Context(), stream, false))
+			require.Error(t, manager.flush(t.Context(), stream, flushScheduled))
 			events := logs.snapshot()
 			require.Len(t, events, 2)
 			require.Equal(t, "error_changed", events[1].reason)
@@ -147,13 +147,13 @@ func TestFirehoseDeliveryRetryBackoffCoalescesFailuresAndRecovers(t *testing.T) 
 			for failed := 4; failed <= 10; failed++ {
 				retryAt, _ = onlyRetryObject(t, stream)
 				clock.advance(retryAt.Sub(clock.Now()))
-				require.Error(t, manager.flushReady(t.Context(), stream, false))
+				require.Error(t, manager.flush(t.Context(), stream, flushScheduled))
 				next, count := onlyRetryObject(t, stream)
 				require.Equal(t, failed, count)
 				require.Equal(t, deliveryRetryDelay(failed), next.Sub(clock.Now()))
 				before := len(logs.snapshot())
 				for range 20 {
-					require.NoError(t, manager.flushReady(t.Context(), stream, false))
+					require.NoError(t, manager.flush(t.Context(), stream, flushScheduled))
 				}
 				require.Len(t, logs.snapshot(), before)
 			}
@@ -168,7 +168,7 @@ func TestFirehoseDeliveryRetryBackoffCoalescesFailuresAndRecovers(t *testing.T) 
 			retryAt, _ = onlyRetryObject(t, stream)
 			clock.advance(retryAt.Sub(clock.Now()))
 			status.Store(http.StatusOK)
-			require.NoError(t, manager.flushReady(t.Context(), stream, false))
+			require.NoError(t, manager.flush(t.Context(), stream, flushScheduled))
 			snapshot, _ := manager.Snapshot(stream.Name)
 			require.Zero(t, snapshot.BufferedRecords)
 			require.Zero(t, snapshot.PendingObjects)
@@ -176,7 +176,7 @@ func TestFirehoseDeliveryRetryBackoffCoalescesFailuresAndRecovers(t *testing.T) 
 			events = logs.snapshot()
 			require.Equal(t, "recovered", events[len(events)-1].reason)
 			count := len(events)
-			require.NoError(t, manager.flushReady(t.Context(), stream, false))
+			require.NoError(t, manager.flush(t.Context(), stream, flushScheduled))
 			require.Len(t, logs.snapshot(), count, "recovery is emitted only once")
 			mu.Lock()
 			defer mu.Unlock()
@@ -253,19 +253,19 @@ func TestFirehoseDynamicRetryDeadlinePreemptsObjectCooldown(t *testing.T) {
 	require.NoError(t, err)
 	require.Error(t, forceRetryBuffer(t.Context(), manager, stream))
 	clock.advance(time.Second)
-	require.Error(t, manager.flushReady(t.Context(), stream, false))
+	require.Error(t, manager.flush(t.Context(), stream, flushScheduled))
 	at, _ := onlyRetryObject(t, stream)
 	require.Equal(t, 2*time.Second, at.Sub(clock.Now()))
 	clock.advance(time.Second)
-	require.Error(t, manager.flushReady(t.Context(), stream, false), "native error-prefix deadline takes precedence over remaining cooldown")
+	require.Error(t, manager.flush(t.Context(), stream, flushScheduled), "native error-prefix deadline takes precedence over remaining cooldown")
 	at, count := onlyRetryObject(t, stream)
 	require.Equal(t, 1, count)
 	require.Equal(t, time.Second, at.Sub(clock.Now()))
 	clock.advance(time.Second)
-	require.Error(t, manager.flushReady(t.Context(), stream, false))
+	require.Error(t, manager.flush(t.Context(), stream, flushScheduled))
 	clock.advance(2 * time.Second)
 	available.Store(true)
-	require.NoError(t, manager.flushReady(t.Context(), stream, false))
+	require.NoError(t, manager.flush(t.Context(), stream, flushScheduled))
 	snapshot, _ := manager.Snapshot(stream.Name)
 	require.Zero(t, snapshot.BufferedRecords)
 	mu.Lock()

@@ -13,6 +13,18 @@ import (
 	"testing"
 )
 
+func testRequestEvent(cfg Config, route RouteConfig, r *http.Request, parameters map[string]string, id string) requestEvent {
+	path, ok := parseRequestPath(r.URL)
+	if !ok {
+		panic("invalid event fixture path")
+	}
+	routed, ok := path.under(splitRequestPath(cfg.BasePath))
+	if !ok {
+		panic("unmapped event fixture path")
+	}
+	return newRequestEvent(cfg, route, r, routed, parameters, id)
+}
+
 func TestRequestRoutePathDecodesOnlyOriginalComponents(t *testing.T) {
 	for _, tc := range []struct {
 		wire, decoded string
@@ -31,11 +43,12 @@ func TestRequestRoutePathDecodesOnlyOriginalComponents(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := *requestURL
-			decoded, parts, valid := requestRoutePath("", requestURL)
+			path, valid := parseRequestPath(requestURL)
+			decoded, parts := path.decoded(), path.parts
 			if !valid || decoded != tc.decoded || !reflect.DeepEqual(parts, tc.parts) || *requestURL != before {
 				t.Fatalf("decoded=%q parts=%q valid=%t URL=%+v", decoded, parts, valid, requestURL)
 			}
-			if got := rawAPIPath("", requestURL.EscapedPath()); got != tc.wire {
+			if got := path.raw; got != tc.wire {
 				t.Fatalf("raw path changed: %q", got)
 			}
 		})
@@ -59,12 +72,17 @@ func TestRequestRoutePathDecodesOnlyOriginalComponents(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			decoded, parts, valid := requestRoutePath("/edge/v1", requestURL)
+			listener, ok := parseRequestPath(requestURL)
+			if !ok {
+				t.Fatal("invalid fixture")
+			}
+			path, valid := listener.under([]string{"edge", "v1"})
+			decoded, parts := path.decoded(), path.parts
 			if valid != tc.valid || decoded != tc.decoded || !reflect.DeepEqual(parts, tc.parts) {
 				t.Fatalf("decoded=%q parts=%q valid=%t", decoded, parts, valid)
 			}
-			if valid && rawAPIPath("/edge/v1", requestURL.EscapedPath()) != tc.raw {
-				t.Fatalf("mapping changed raw path: %q", rawAPIPath("/edge/v1", requestURL.EscapedPath()))
+			if valid && path.raw != tc.raw {
+				t.Fatalf("mapping changed raw path: %q", path.raw)
 			}
 		})
 	}
@@ -80,7 +98,7 @@ func TestRequestRoutePathRetainsFramingAndCanonicalValidation(t *testing.T) {
 			if err != nil {
 				return
 			} // The HTTP parser may reject framing first.
-			if _, _, valid := requestRoutePath("", requestURL); valid {
+			if _, valid := parseRequestPath(requestURL); valid {
 				t.Fatalf("invalid framing or ambiguous components accepted: %+v", requestURL)
 			}
 		})
@@ -94,7 +112,7 @@ func TestRequestRoutePathRetainsFramingAndCanonicalValidation(t *testing.T) {
 		{Path: "/a/b", RawPath: "/a/b?query"},
 		{Path: "/a/b", RawPath: "/a/b#fragment"},
 	} {
-		if _, _, valid := requestRoutePath("", requestURL); valid {
+		if _, valid := parseRequestPath(requestURL); valid {
 			t.Fatalf("invalid URL accepted: %+v", requestURL)
 		}
 	}
@@ -105,7 +123,7 @@ func TestComponentMatchingAndPolicyIdentityKeepEncodedSeparatorsDistinct(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	decoded, parts, valid := requestRoutePath("", requestURL)
+	path, valid := parseRequestPath(requestURL)
 	if !valid {
 		t.Fatal("encoded component rejected")
 	}
@@ -122,7 +140,11 @@ func TestComponentMatchingAndPolicyIdentityKeepEncodedSeparatorsDistinct(t *test
 		if err != nil {
 			t.Fatal(err)
 		}
-		parameters, matched := template.matchSegments(decoded, parts)
+		matched := template.matches(path.parts)
+		var parameters map[string]string
+		if matched {
+			parameters = template.captures(path.parts)
+		}
 		if matched != tc.matches || !reflect.DeepEqual(parameters, tc.want) {
 			t.Fatalf("%s matched=%t parameters=%v", tc.pattern, matched, parameters)
 		}
@@ -157,7 +179,7 @@ func TestEscapedPathCapturesRetainRegularAndGreedyProvenance(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := requestEscapedParameters(template, tc.wire); !reflect.DeepEqual(got, tc.want) {
+		if got := template.captures(splitRequestPath(tc.wire)); !reflect.DeepEqual(got, tc.want) {
 			t.Fatalf("captures=%v want %v", got, tc.want)
 		}
 	}
@@ -183,6 +205,8 @@ func TestHTTPProxyPreservesEscapedCaptureProvenanceAndOriginalQuery(t *testing.T
 		{"/edge/v1/items/a%2fb%5C%252F", "/private/a%2fb%5C%252F"},
 		{"/%65dge/v1/items/%252e", "/private/%252e"},
 		{"/edge/v1/items/a%20b%E9%9B%AA", "/private/a%20b%E9%9B%AA"},
+		{"/%65dge/v1/items/雪%2f7", "/private/%E9%9B%AA%2f7"},
+		{"/edge/v1/greedy/a%2fb/雪/", "/private/a%2fb/%E9%9B%AA/"},
 		{"/edge/v1/greedy/a%2fb/c%5Cd/", "/private/a%2fb/c%5Cd/"},
 	} {
 		t.Run(tc.incoming, func(t *testing.T) {
@@ -205,7 +229,7 @@ func TestHTTPProxyPreservesEscapedCaptureProvenanceAndOriginalQuery(t *testing.T
 }
 
 func TestHTTPProxyEscapedCaptureCannotCreateAnotherPlaceholder(t *testing.T) {
-	plan := compileTestIntegration(t, IntegrationConfig{URI: "http://backend/{first}/{second}"})
+	plan := compileTestIntegration(t, "/{first}/{second}", IntegrationConfig{URI: "http://backend/{first}/{second}"})
 	for _, raw := range []string{"a%7Bsecond%7D", "a{second}"} {
 		decoded, err := url.PathUnescape(raw)
 		if err != nil {
@@ -309,7 +333,7 @@ func TestHTTPV2ContextPathPreservesProvenEscapesWithoutChangingCapturesOrV1(t *t
 		t.Run(tc.raw, func(t *testing.T) {
 			request := httptest.NewRequest("GET", "/edge/items/"+tc.raw+"?x=one%20two&x=second", nil)
 			before := *request.URL
-			event := newRequestEvent(Config{BasePath: "/edge", Stage: "$default"}, RouteConfig{Path: "/items/{id}", RouteKey: "GET /items/{id}"},
+			event := testRequestEvent(Config{BasePath: "/edge", Stage: "$default"}, RouteConfig{Path: "/items/{id}", RouteKey: "GET /items/{id}"},
 				request, map[string]string{"id": tc.captured}, "fixture-request")
 			for _, native := range []map[string]any{
 				httpV2Event(event),

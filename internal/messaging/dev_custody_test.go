@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/lyeith/eventbus/internal/devquiescence"
 	"github.com/lyeith/eventbus/internal/sqsevent"
 	"github.com/stretchr/testify/require"
@@ -25,7 +27,7 @@ type custodyActivity struct {
 	minDuring int
 }
 
-func (a *custodyActivity) BeginActivity(kind, id string) (func(error), error) {
+func (a *custodyActivity) BeginActivity(kind, id string) (*devactivity.Lease, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.begins++
@@ -40,17 +42,14 @@ func (a *custodyActivity) BeginActivity(kind, id string) (func(error), error) {
 	}
 	lease := a.begins
 	a.live[lease] = id
-	var once sync.Once
-	return func(err error) {
-		once.Do(func() {
-			a.mu.Lock()
-			defer a.mu.Unlock()
-			delete(a.live, lease)
-			if a.minDuring > len(a.live) {
-				a.minDuring = len(a.live)
-			}
-		})
-	}, nil
+	return devactivity.NewLease(func(error) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		delete(a.live, lease)
+		if a.minDuring > len(a.live) {
+			a.minDuring = len(a.live)
+		}
+	}), nil
 }
 
 func (a *custodyActivity) count() int {
@@ -84,7 +83,7 @@ func custodyRegister(t *testing.T, b *Broker, q *Queue) func() {
 func custodySend(t *testing.T, b *Broker, q *Queue, body string) string {
 	t.Helper()
 	input := QueueMessageInput{Body: body}
-	if strings.HasSuffix(q.Name, ".fifo") {
+	if strings.HasSuffix(q.name, ".fifo") {
 		input.MessageGroupID = "group"
 		input.MessageDeduplicationID = md5Body(body)
 	}
@@ -109,10 +108,75 @@ func custodyReceive(t *testing.T, b *Broker, q *Queue, max int) sqsevent.Event {
 	return event
 }
 
-func custodyLocked(q *Queue, assertions func()) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	assertions()
+type interruptedCustody struct {
+	begun, released int
+}
+
+func (a *interruptedCustody) BeginActivity(_, _ string) (*devactivity.Lease, error) {
+	a.begun++
+	if a.begun == 4 {
+		return nil, errors.New("adoption refused")
+	}
+	return devactivity.NewLease(func(error) {
+		a.released++
+		switch a.released {
+		case 1:
+			runtime.Goexit()
+		case 2:
+			panic("private observer cause")
+		}
+	}), nil
+}
+
+func TestCustodyReleaseInterruptionCannotStrandPeerMessages(t *testing.T) {
+	for _, transition := range []string{"settle", "unregister", "delete", "rollback"} {
+		t.Run(transition, func(t *testing.T) {
+			b := newTestBroker()
+			activity := &interruptedCustody{}
+			require.NoError(t, b.SetDevActivity(activity))
+			q := b.CreateQueue("custody", time.Minute, 0)
+			for range 3 {
+				custodySend(t, b, q, "record")
+			}
+			if transition == "rollback" {
+				custodySend(t, b, q, "refused")
+			}
+			done := make(chan bool, 1)
+			go func() {
+				defer close(done)
+				defer func() { _ = recover() }()
+				release, err := b.RegisterSQSLambdaCustody(q)
+				if transition == "rollback" {
+					done <- err != nil && release == nil
+					return
+				}
+				if err != nil {
+					return
+				}
+				switch transition {
+				case "settle":
+					for _, message := range b.ReceiveMessages(q, 3, 0) {
+						b.DeleteMessage(q, message.ReceiptHandle)
+					}
+				case "delete":
+					if !b.DeleteQueue(q) {
+						return
+					}
+				}
+				release()
+				done <- true
+			}()
+			require.True(t, <-done, "a release interrupted the native transition")
+			require.Equal(t, 3, activity.released)
+			require.ErrorContains(t, b.DevEvidence(), "custody release was interrupted")
+			require.NotContains(t, b.DevEvidence().Error(), "private")
+			if transition != "delete" {
+				custodyPending(t, b, q, false)
+				want := map[string]int{"settle": 0, "unregister": 3, "rollback": 4}
+				require.Len(t, b.ReceiveMessages(q, 10, 0), want[transition])
+			}
+		})
+	}
 }
 
 func TestDevSQSCustodyAdoptsAllNativeStatesAndRefcountsMappings(t *testing.T) {
@@ -136,14 +200,14 @@ func TestDevSQSCustodyAdoptsAllNativeStatesAndRefcountsMappings(t *testing.T) {
 	require.True(t, b.DeleteMessage(q, flight[0].ReceiptHandle))
 	require.Equal(t, 2, activity.count())
 	var before []*Message
-	custodyLocked(q, func() {
+	withTestQueue(t, b, q, func(q *queueState) {
 		require.NotContains(t, q.devCustody.messages, id)
 		before = append([]*Message(nil), q.messages...)
 	})
 	second()
 	require.Zero(t, activity.count())
 	custodyPending(t, b, q, false)
-	custodyLocked(q, func() {
+	withTestQueue(t, b, q, func(q *queueState) {
 		require.Equal(t, before, q.messages, "last mapping leaves paused native data intact")
 	})
 	require.Empty(t, custodyReceive(t, b, q, 10).Records)
@@ -163,7 +227,7 @@ func TestDevSQSCustodyRegistrationRollbackAndConstructionBoundary(t *testing.T) 
 	require.Error(t, err)
 	require.Nil(t, release)
 	require.Zero(t, activity.count())
-	custodyLocked(q, func() {
+	withTestQueue(t, b, q, func(q *queueState) {
 		require.Zero(t, q.devCustody.registrations)
 		require.Empty(t, q.devCustody.messages)
 		require.Len(t, q.messages, 3)
@@ -175,7 +239,7 @@ func TestDevSQSCustodyRegistrationRollbackAndConstructionBoundary(t *testing.T) 
 	custodyRegister(t, b, q)
 	require.Equal(t, 3, activity.count())
 	require.Error(t, b.SetDevActivity(&custodyActivity{}))
-	require.True(t, b.DeleteQueue(q.Name))
+	require.True(t, b.DeleteQueue(q))
 	require.Zero(t, activity.count())
 	require.Error(t, b.SetDevActivity(&custodyActivity{}), "deleted queue handles must not cross observer epochs")
 
@@ -200,10 +264,10 @@ func TestDevSQSCustodySendFailureDoesNotMutateFIFOState(t *testing.T) {
 	_, err := b.SendQueueMessage(q, QueueMessageInput{Body: "body", MessageGroupID: "group", MessageDeduplicationID: "dedup"})
 	require.Error(t, err)
 	require.Equal(t, "ServiceUnavailable", err.(*sqsError).Code)
-	custodyLocked(q, func() {
+	withTestQueue(t, b, q, func(q *queueState) {
 		require.Empty(t, q.messages)
 		require.Empty(t, q.inFlight)
-		require.Empty(t, q.dedup)
+		require.Empty(t, q.dedup.entries)
 		require.Zero(t, q.sequence)
 		require.Equal(t, before, (<-chan struct{})(q.notify), "failed admission must not publish native work")
 	})
@@ -237,10 +301,10 @@ func TestDevSQSCustodyDelayVisibilityRetryAndCurrentReceiptSettlement(t *testing
 	custodyPending(t, b, q, true)
 	require.Equal(t, 1, activity.count())
 	require.Empty(t, custodyReceive(t, b, q, 1).Records)
-	q.mu.Lock()
-	q.messages[0].VisibleAt = time.Now().Add(-time.Second)
-	notifyQueueLocked(q)
-	q.mu.Unlock()
+	withTestQueue(t, b, q, func(q *queueState) {
+		q.messages[0].VisibleAt = time.Now().Add(-time.Second)
+		notifyQueueLocked(q)
+	})
 	first := custodyReceive(t, b, q, 1).Records[0]
 	require.Equal(t, result.MessageID, first.MessageID)
 	require.Equal(t, "1", first.Attributes["ApproximateReceiveCount"])
@@ -297,16 +361,17 @@ func TestDevSQSCustodyRemovalCoversNativePurgeDeleteAndRetention(t *testing.T) {
 			changed := custodyPending(t, b, q, true)
 			switch removal {
 			case "native-purge":
-				_, err := NewHandler(b).executeSQS(t.Context(), "PurgeQueue", sqsRequest{QueueURL: q.URL})
+				_, err := NewHandler(b).executeSQS(t.Context(), "PurgeQueue", sqsRequest{QueueURL: q.url})
 				require.Nil(t, err)
 			case "direct-purge":
 				b.PurgeQueue(q)
 			case "delete":
-				require.True(t, b.DeleteQueue(q.Name))
+				require.True(t, b.DeleteQueue(q))
 			case "retention":
-				q.mu.Lock()
-				pruneQueueLocked(q, time.Now().Add(q.RetentionPeriod+time.Second))
-				q.mu.Unlock()
+				state := lockTestQueue(t, b, q)
+				state, _ = b.maintainQueue(state, time.Now().Add(state.retentionPeriod+time.Second))
+				require.NotNil(t, state)
+				state.unlock()
 			}
 			require.Zero(t, activity.count())
 			select {
@@ -314,7 +379,13 @@ func TestDevSQSCustodyRemovalCoversNativePurgeDeleteAndRetention(t *testing.T) {
 			default:
 				t.Fatal("native removal did not wake custody observers")
 			}
-			custodyLocked(q, func() {
+			if removal == "delete" {
+				require.Nil(t, b.GetQueue(q.Name()))
+				_, _, err := b.SQSLambdaCustodyState(q)
+				require.ErrorIs(t, err, ErrQueueUnavailable)
+				return
+			}
+			withTestQueue(t, b, q, func(q *queueState) {
 				require.Empty(t, q.messages)
 				require.Empty(t, q.inFlight)
 			})
@@ -332,7 +403,7 @@ func TestDevSQSCustodyRedriveTransfersBeforeSourceRelease(t *testing.T) {
 			if mappedDLQ {
 				custodyRegister(t, b, dead)
 			}
-			require.Nil(t, NewHandler(b).setQueueAttributes(source, map[string]string{"RedrivePolicy": `{"deadLetterTargetArn":"` + dead.ARN + `","maxReceiveCount":1}`}))
+			require.Nil(t, NewHandler(b).setQueueAttributes(source, map[string]string{"RedrivePolicy": `{"deadLetterTargetArn":"` + dead.arn + `","maxReceiveCount":1}`}))
 			id := custodySend(t, b, source, "failed whole batch")
 			record := custodyReceive(t, b, source, 1).Records[0]
 			activity.mu.Lock()
@@ -341,10 +412,10 @@ func TestDevSQSCustodyRedriveTransfersBeforeSourceRelease(t *testing.T) {
 			require.True(t, b.ExtendMessageVisibility(source, record.ReceiptHandle, 0))
 			b.RequeueExpired(source)
 			custodyPending(t, b, source, false)
-			custodyLocked(dead, func() {
+			withTestQueue(t, b, dead, func(dead *queueState) {
 				require.Len(t, dead.messages, 1)
 				require.Equal(t, id, dead.messages[0].ID)
-				require.Equal(t, source.ARN, dead.messages[0].OriginalSourceARN)
+				require.Equal(t, source.arn, dead.messages[0].OriginalSourceARN)
 			})
 			if mappedDLQ {
 				require.Equal(t, 1, activity.count())
@@ -373,11 +444,11 @@ func TestDevSQSCustodyFailedTransferPreservesNativeReceiptAndDestination(t *test
 	activity.refuseNext()
 	require.False(t, b.MoveMessage(source, dead, record.ReceiptHandle))
 	require.Equal(t, 1, activity.count())
-	custodyLocked(source, func() {
+	withTestQueue(t, b, source, func(source *queueState) {
 		require.Contains(t, source.inFlight, record.ReceiptHandle)
 		require.Equal(t, record.ReceiptHandle, source.inFlight[record.ReceiptHandle].ReceiptHandle)
 	})
-	custodyLocked(dead, func() {
+	withTestQueue(t, b, dead, func(dead *queueState) {
 		require.Empty(t, dead.messages)
 		require.Zero(t, dead.sequence)
 	})
@@ -394,13 +465,10 @@ func TestDevSQSCustodyMessageMoveTaskTransfersNewNativeIdentity(t *testing.T) {
 	custodyRegister(t, b, source)
 	custodyRegister(t, b, destination)
 	oldID := custodySend(t, b, source, "redrive task body")
-	task := &sqsMoveTask{SourceQueue: source, SourceARN: source.ARN, DestinationARN: destination.ARN}
-	state := b.sqsState()
-	state.mu.Lock()
-	moved, remaining, reason := b.sqsMoveOneLocked(task, source, time.Now())
-	state.mu.Unlock()
+	task := &sqsMoveTask{SourceQueue: source, DestinationARN: destination.arn}
+	moved, remaining, reason := moveOneForTest(b, task)
 	require.True(t, moved)
-	require.True(t, remaining)
+	require.False(t, remaining, "the transfer consumed the final record")
 	require.Empty(t, reason)
 	require.Equal(t, 1, activity.count())
 	custodyPending(t, b, source, false)
@@ -419,8 +487,8 @@ func TestDevSQSCustodyQueueInstanceIsolationAndCleanupDescendants(t *testing.T) 
 	oldRelease := custodyRegister(t, b, owned)
 	custodySend(t, b, owned, "old fixture")
 	require.Equal(t, 1, activity.count())
-	require.True(t, b.DeleteQueue(owned.Name))
-	replacement := b.CreateQueue(owned.Name, time.Hour, 0)
+	require.True(t, b.DeleteQueue(owned))
+	replacement := b.CreateQueue(owned.name, time.Hour, 0)
 	custodyRegister(t, b, replacement)
 	changed := custodyPending(t, b, replacement, false)
 	id := custodySend(t, b, replacement, "cleanup-produced descendant")
@@ -430,12 +498,13 @@ func TestDevSQSCustodyQueueInstanceIsolationAndCleanupDescendants(t *testing.T) 
 		t.Fatal("cleanup enqueue failed to wake parked native mapping")
 	}
 	oldRelease()
+	oldRelease()
 	require.Equal(t, 1, activity.count(), "old unregister must never touch replacement queue ownership")
 	_, _, err := b.SQSLambdaCustodyState(owned)
 	require.ErrorIs(t, err, ErrQueueUnavailable)
 	_, err = b.RegisterSQSLambdaCustody(owned)
 	require.ErrorIs(t, err, ErrQueueUnavailable)
-	other := newTestBroker().CreateQueue(replacement.Name, time.Hour, 0)
+	other := newTestBroker().CreateQueue(replacement.name, time.Hour, 0)
 	_, err = b.RegisterSQSLambdaCustody(other)
 	require.ErrorIs(t, err, ErrQueueUnavailable)
 	event, err := b.ReceiveOwnedSQSLambdaEventContext(t.Context(), owned, 1, 0, testSQSLambdaPayloadLimit)
@@ -446,7 +515,7 @@ func TestDevSQSCustodyQueueInstanceIsolationAndCleanupDescendants(t *testing.T) 
 	require.True(t, b.DeleteMessage(replacement, record.ReceiptHandle))
 	require.Zero(t, activity.count())
 	require.Empty(t, custodyReceive(t, b, sentinel, 1).Records)
-	custodyLocked(sentinel, func() {
+	withTestQueue(t, b, sentinel, func(sentinel *queueState) {
 		require.Len(t, sentinel.messages, 1)
 		require.Equal(t, sentinelID, sentinel.messages[0].ID)
 		require.Zero(t, sentinel.messages[0].ReceiveCount)
@@ -465,7 +534,7 @@ func TestDevSQSCustodyUsesCanonicalByteAdmissionAndFIFOBlocking(t *testing.T) {
 	require.ErrorIs(t, err, ErrSQSLambdaPayloadTooLarge)
 	require.Empty(t, event.Records)
 	require.Equal(t, 2, activity.count())
-	custodyLocked(q, func() {
+	withTestQueue(t, b, q, func(q *queueState) {
 		require.Empty(t, q.inFlight)
 		require.Empty(t, q.receipts)
 		for _, message := range q.messages {
@@ -477,7 +546,7 @@ func TestDevSQSCustodyUsesCanonicalByteAdmissionAndFIFOBlocking(t *testing.T) {
 		releaseDevSQSMessageLocked(q, firstID)
 	})
 	require.Empty(t, custodyReceive(t, b, q, 10).Records)
-	custodyLocked(q, func() {
+	withTestQueue(t, b, q, func(q *queueState) {
 		require.Empty(t, q.inFlight)
 		require.Empty(t, q.receipts)
 		require.Equal(t, secondID, q.messages[1].ID)
@@ -509,18 +578,18 @@ func TestDevSQSCustodyWireAdmissionFailureIsNativeErrorEnvelope(t *testing.T) {
 			response := httptest.NewRecorder()
 			handler := NewHandler(b)
 			if protocol == "json" {
-				payload, err := json.Marshal(map[string]string{"QueueUrl": q.URL, "MessageBody": "not accepted"})
+				payload, err := json.Marshal(map[string]string{"QueueUrl": q.url, "MessageBody": "not accepted"})
 				require.NoError(t, err)
 				handler.ServeAction(response, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(payload))), "SendMessage")
 			} else {
-				request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("Action=SendMessage&QueueUrl="+q.URL+"&MessageBody=not+accepted"))
+				request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("Action=SendMessage&QueueUrl="+q.url+"&MessageBody=not+accepted"))
 				request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 				handler.ServeQuery(response, request, "SendMessage")
 			}
 			require.Equal(t, http.StatusServiceUnavailable, response.Code, response.Body.String())
 			require.Contains(t, response.Body.String(), "ServiceUnavailable")
 			require.Zero(t, activity.count())
-			custodyLocked(q, func() {
+			withTestQueue(t, b, q, func(q *queueState) {
 				require.Empty(t, q.messages)
 			})
 		})
@@ -583,7 +652,7 @@ func TestDevSQSCustodyRealBarrierHoldsRetryAndCleanupDescendants(t *testing.T) {
 	cleanup, err := owner.BeginCleanup(held.Generation, "fixture_cleanup", "exact-fixture")
 	require.NoError(t, err)
 	custodySend(t, b, q, "cleanup descendant")
-	cleanup(nil)
+	require.NoError(t, cleanup.Join(nil))
 	require.Equal(t, 1, owner.Snapshot().WorkCount)
 	require.False(t, owner.Snapshot().FixtureSafe, "cleanup return cannot hide a queued descendant")
 	record := custodyReceive(t, b, q, 1).Records[0]

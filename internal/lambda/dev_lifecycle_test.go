@@ -14,11 +14,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/lyeith/eventbus/internal/localexec"
 )
 
@@ -35,7 +37,7 @@ type activityRecorder struct {
 	onRelease func(error)
 }
 
-func (observer *activityRecorder) BeginActivity(kind, id string) (func(error), error) {
+func (observer *activityRecorder) BeginActivity(kind, id string) (*devactivity.Lease, error) {
 	observer.mu.Lock()
 	defer observer.mu.Unlock()
 	if observer.reject {
@@ -46,7 +48,7 @@ func (observer *activityRecorder) BeginActivity(kind, id string) (func(error), e
 	}
 	observer.active[id] = kind
 	observer.begun = append(observer.begun, activityLease{kind: kind, id: id})
-	return func(err error) {
+	return devactivity.NewLease(func(err error) {
 		if observer.onRelease != nil {
 			observer.onRelease(err)
 		}
@@ -54,7 +56,7 @@ func (observer *activityRecorder) BeginActivity(kind, id string) (func(error), e
 		defer observer.mu.Unlock()
 		delete(observer.active, id)
 		observer.completed = append(observer.completed, activityLease{kind: kind, id: id, err: err})
-	}, nil
+	}), nil
 }
 func (observer *activityRecorder) snapshot() (active int, begun, completed []activityLease) {
 	observer.mu.Lock()
@@ -293,6 +295,74 @@ func TestDevActivitySynchronousInvokeJoinsProcessAndRuntimeBeforeRelease(t *test
 type failingActivityCapture struct{ err error }
 
 func (capture failingActivityCapture) Write([]byte) (int, error) { return 0, capture.err }
+
+func TestDevActivityInterruptedReleaseKeepsEvidence(t *testing.T) {
+	for _, operation := range []string{"invoke", "tune", "reject", "terminal"} {
+		for _, exit := range []string{"panic", "goexit"} {
+			t.Run(operation+"/"+exit, func(t *testing.T) {
+				const private = "private activity failure"
+				calls := 0
+				observer := &activityRecorder{onRelease: func(error) {
+					calls++
+					if exit == "panic" {
+						panic(private)
+					}
+					runtime.Goexit()
+				}}
+				async := &DevAsyncConfig{Workers: 1, LogWriter: io.Discard}
+				if operation == "reject" {
+					async.LogWriter = failingActivityCapture{err: errors.New("admission failed")}
+				}
+				service, err := NewService(&Config{
+					Functions: map[string]Function{"task": providedFunction(t, "success")},
+					DevWarm:   &DevWarmConfig{1, 1}, DevActivity: observer, DevAsync: async,
+				}, t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				input := InvokeInput{FunctionName: "task", Payload: []byte(`{}`)}
+				exited := make(chan any, 1)
+				go func() {
+					defer func() { exited <- recover() }()
+					switch operation {
+					case "invoke":
+						_, _ = service.Execute(t.Context(), input)
+					case "tune":
+						_, _ = service.DevUpdateWarm(t.Context(), DevWarmConfig{1, 1})
+					case "reject":
+						_, _ = service.Admit(t.Context(), input)
+					case "terminal":
+						if _, err := service.Admit(t.Context(), input); err != nil {
+							t.Errorf("admission failed before release: %v", err)
+							return
+						}
+						ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+						defer cancel()
+						if err := service.WaitAsyncIdle(ctx); err == nil || ctx.Err() != nil {
+							t.Errorf("terminal release failure was not joined: %v", err)
+						}
+						return
+					}
+					t.Error("synchronous release interruption lost")
+				}()
+				recovered := <-exited
+				if (operation != "terminal" && exit == "panic") != (recovered == private) {
+					t.Errorf("unexpected propagated panic: %v", recovered)
+				}
+				joined := make(chan error, 1)
+				go func() { joined <- service.Close(t.Context()) }()
+				select {
+				case err := <-joined:
+					if calls != 1 || err == nil || strings.Contains(err.Error(), private) || service.DevEvidence() == nil {
+						t.Fatalf("calls=%d, close=%v, evidence=%v", calls, err, service.DevEvidence())
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("interrupted activity stranded shutdown")
+				}
+			})
+		}
+	}
+}
 
 func TestDevActivityCaptureFailureReleasesDirtyWithoutPublishingTask(t *testing.T) {
 	directory := t.TempDir()

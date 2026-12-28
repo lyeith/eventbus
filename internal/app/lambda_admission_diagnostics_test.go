@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/lyeith/eventbus/internal/gateway"
 	lambdaservice "github.com/lyeith/eventbus/internal/lambda"
 	"github.com/lyeith/eventbus/internal/server"
@@ -76,11 +77,11 @@ func TestAdmissionDiagnosticsProvidedProcess(t *testing.T) {
 
 type admissionDiagnosticIDs struct{ ids chan string }
 
-func (activity admissionDiagnosticIDs) BeginActivity(kind, requestID string) (func(error), error) {
+func (activity admissionDiagnosticIDs) BeginActivity(kind, requestID string) (*devactivity.Lease, error) {
 	if kind == "lambda_invoke" {
 		activity.ids <- requestID
 	}
-	return func(error) {}, nil
+	return devactivity.NewLease(func(error) {}), nil
 }
 
 type privateAdmissionDiagnostic struct {

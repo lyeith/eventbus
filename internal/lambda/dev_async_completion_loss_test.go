@@ -19,7 +19,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/lyeith/eventbus/internal/devcapture"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -215,7 +217,7 @@ func TestDevAsyncCompletionLossLateArmAndCloseFence(t *testing.T) {
 func TestDevAsyncCompletionLossNormalRetryBudgetAndNativeResult(t *testing.T) {
 	service, task, capture := completionLossOwner(t, "running", 1)
 	releases := 0
-	task.release = func(err error) { require.NoError(t, err); releases++ }
+	task.lease = devactivity.NewLease(func(err error) { assert.NoError(t, err); releases++ })
 	payload := append([]byte(nil), task.input.payload...)
 	result := invocationResult{state: InvocationSucceeded, payload: []byte(`{"committed":true}`), logs: []byte("original log")}
 	for attempt := 1; attempt <= 3; attempt++ {
@@ -338,7 +340,7 @@ func TestAsyncThrottleRetainsEventAttemptAndPendingCompletionLoss(t *testing.T) 
 			}
 			require.Equal(t, len(delays), task.throttleRetries)
 			releases := 0
-			task.release = func(err error) { require.NoError(t, err); releases++ }
+			task.lease = devactivity.NewLease(func(err error) { assert.NoError(t, err); releases++ })
 			service.completeAsync(task, invocationResult{state: InvocationNotStarted}, throttled)
 			task.readyAt = time.Now().Add(-time.Second)
 			task.record.QueuedAt = time.Now().Add(-maxEventAge - time.Second)

@@ -19,6 +19,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/lyeith/eventbus/internal/devactivity"
+	"github.com/lyeith/eventbus/internal/lifecycle"
 )
 
 // TargetInvoker validates local registration and admits an asynchronous target.
@@ -137,8 +139,8 @@ type Service struct {
 	cancel           context.CancelFunc
 	wg               sync.WaitGroup
 	closing          bool
-	done             chan struct{}
-	closeErr         error
+	closeOnce        lifecycle.Once
+	evidenceErr      error
 }
 
 var namePattern = regexp.MustCompile(`^[0-9A-Za-z_.-]{1,64}$`)
@@ -167,7 +169,7 @@ func New(options Options, invoker TargetInvoker) (*Service, error) {
 		groups[group] = true
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Service{region: options.Region, account: options.AccountID, groups: groups, entries: map[string]*entry{}, creates: map[string]tokenResult{}, deletes: map[string]tokenResult{}, invoker: invoker, dev: options.Dev, ctx: ctx, cancel: cancel, done: make(chan struct{})}, nil
+	return &Service{region: options.Region, account: options.AccountID, groups: groups, entries: map[string]*entry{}, creates: map[string]tokenResult{}, deletes: map[string]tokenResult{}, invoker: invoker, dev: options.Dev, ctx: ctx, cancel: cancel}, nil
 }
 
 func selected(data json.RawMessage) bool {
@@ -283,7 +285,6 @@ func cloneSchedule(schedule Schedule) Schedule {
 		if copy.Input != nil {
 			value := *copy.Input
 			copy.Input = &value
-			schedule.Target.Input = copy.Input
 		}
 		if copy.RetryPolicy != nil {
 			policy := *copy.RetryPolicy
@@ -309,6 +310,35 @@ func cloneSchedule(schedule Schedule) Schedule {
 	return schedule
 }
 
+// Before and after target validation, return a committed ARN or the time
+// at which a new schedule may be published. A peer can commit the token
+// even when our own target check fails.
+func (s *Service) checkCreateLocked(ctx context.Context, token string, fingerprint [32]byte, due time.Time) (string, time.Time, error) {
+	if err := ctx.Err(); err != nil {
+		return "", time.Time{}, err
+	}
+	if prior, exists := s.creates[token]; exists {
+		if prior.fingerprint != fingerprint {
+			return "", time.Time{}, &APIError{"ConflictException", 409, "ClientToken was used for a different request"}
+		}
+		return prior.arn, time.Time{}, nil
+	}
+	if s.closing {
+		return "", time.Time{}, &APIError{"InternalServerException", 503, "Scheduler is closing"}
+	}
+	now := s.dev.Clock()
+	if !due.Add(time.Minute).After(now) {
+		return "", time.Time{}, validation("Schedule time is in the past")
+	}
+	return "", now, nil
+}
+
+// Only a caller-supplied token can be replayed. Operations without a
+// token need no slot, even when the token table is full.
+func (s *Service) tokenCapacityFullLocked(token string) bool {
+	return token != "" && len(s.creates)+len(s.deletes) >= 2*s.dev.MaxSchedules
+}
+
 func (s *Service) Create(ctx context.Context, input CreateInput) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -321,76 +351,64 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (string, error)
 	if !s.dev.ExactSeconds {
 		due = due.Truncate(time.Minute)
 	}
-	if input.ClientToken == "" {
-		input.ClientToken = uuid.NewString()
+	var fingerprint [32]byte
+	if input.ClientToken != "" {
+		encoded, _ := json.Marshal(input)
+		fingerprint = sha256.Sum256(append([]byte(input.Name+"\x00"), encoded...))
 	}
-	encoded, _ := json.Marshal(input)
-	fingerprint := sha256.Sum256(append([]byte(input.Name+"\x00"), encoded...))
+	// Keep the exact target, input and policy checked above. Integration
+	// code may reuse the caller's nested values during validation.
+	snapshot := cloneSchedule(Schedule{
+		Name: input.Name, GroupName: input.GroupName, Description: input.Description,
+		ScheduleExpression: input.ScheduleExpression, ScheduleExpressionTimezone: input.ScheduleExpressionTimezone,
+		FlexibleTimeWindow: input.FlexibleTimeWindow, Target: input.Target, State: input.State,
+		ActionAfterCompletion: input.ActionAfterCompletion, StartDate: input.StartDate, EndDate: input.EndDate,
+	})
 	key := input.GroupName + "/" + input.Name
 	s.mu.Lock()
-	if prior, exists := s.creates[input.ClientToken]; exists {
-		s.mu.Unlock()
-		if prior.fingerprint != fingerprint {
-			return "", &APIError{"ConflictException", 409, "ClientToken was used for a different request"}
-		}
-		return prior.arn, nil
-	}
-	if s.closing {
-		s.mu.Unlock()
-		return "", &APIError{"InternalServerException", 503, "Scheduler is closing"}
-	}
-	// Retries of an accepted token remain idempotent after its due time.
-	if !due.Add(time.Minute).After(s.dev.Clock()) {
-		s.mu.Unlock()
-		return "", validation("Schedule time is in the past")
-	}
+	prior, _, err := s.checkCreateLocked(ctx, input.ClientToken, fingerprint, due)
 	s.mu.Unlock()
+	if err != nil || prior != "" {
+		return prior, err
+	}
 	if s.invoker == nil {
 		return "", validation("No local Lambda runtime is configured")
 	}
-	if err := s.invoker.ValidateTarget(ctx, input.Target.Arn); err != nil {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		return "", &APIError{"ResourceNotFoundException", 404, "Target is not a registered local Lambda function"}
-	}
+	targetErr := s.invoker.ValidateTarget(ctx, snapshot.Target.Arn)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return "", err
+	prior, now, err := s.checkCreateLocked(ctx, input.ClientToken, fingerprint, due)
+	if err != nil || prior != "" {
+		return prior, err
 	}
-	if prior, exists := s.creates[input.ClientToken]; exists {
-		if prior.fingerprint != fingerprint {
-			return "", &APIError{"ConflictException", 409, "ClientToken was used for a different request"}
-		}
-		return prior.arn, nil
-	}
-	if s.closing {
-		return "", &APIError{"InternalServerException", 503, "Scheduler is closing"}
+	if targetErr != nil {
+		return "", &APIError{"ResourceNotFoundException", 404, "Target is not a registered local Lambda function"}
 	}
 	if _, exists := s.entries[key]; exists {
 		return "", &APIError{"ConflictException", 409, "Schedule already exists"}
 	}
-	if len(s.entries) >= s.dev.MaxSchedules || len(s.creates)+len(s.deletes) >= 2*s.dev.MaxSchedules {
+	if len(s.entries) >= s.dev.MaxSchedules || s.tokenCapacityFullLocked(input.ClientToken) {
 		return "", &APIError{"ServiceQuotaExceededException", 402, "Local schedule or idempotency capacity is full"}
 	}
-	arn := fmt.Sprintf("arn:aws:scheduler:%s:%s:schedule/%s/%s", s.region, s.account, input.GroupName, input.Name)
-	now := float64(s.dev.Clock().UnixMilli()) / 1000
-	snapshot := cloneSchedule(Schedule{Arn: arn, Name: input.Name, GroupName: input.GroupName, Description: input.Description, ScheduleExpression: input.ScheduleExpression, ScheduleExpressionTimezone: input.ScheduleExpressionTimezone, FlexibleTimeWindow: input.FlexibleTimeWindow, Target: input.Target, State: input.State, ActionAfterCompletion: input.ActionAfterCompletion, CreationDate: now, LastModificationDate: now, StartDate: input.StartDate, EndDate: input.EndDate})
+	snapshot.Arn = fmt.Sprintf("arn:aws:scheduler:%s:%s:schedule/%s", s.region, s.account, key)
+	snapshot.CreationDate = float64(now.UnixMilli()) / 1000
+	snapshot.LastModificationDate = snapshot.CreationDate
 	workerCtx, cancel := context.WithCancel(s.ctx)
 	item := &entry{schedule: snapshot, due: due, scheduledAt: scheduledAt, cancel: cancel, done: make(chan struct{})}
 	s.entries[key] = item
-	s.creates[input.ClientToken] = tokenResult{fingerprint: fingerprint, arn: arn}
-	if input.State == "ENABLED" {
+	if input.ClientToken != "" {
+		s.creates[input.ClientToken] = tokenResult{fingerprint: fingerprint, arn: snapshot.Arn}
+	}
+	if snapshot.State == "ENABLED" {
 		s.wg.Add(1)
 		go s.run(workerCtx, key, item)
 	} else {
 		close(item.done)
 	}
-	return arn, nil
+	return snapshot.Arn, nil
 }
 
 func (s *Service) Get(group, name string) (Schedule, error) {
@@ -444,7 +462,7 @@ func (s *Service) Delete(ctx context.Context, group, name, token string) error {
 		s.mu.Unlock()
 		return absent()
 	}
-	if token != "" && len(s.creates)+len(s.deletes) >= 2*s.dev.MaxSchedules {
+	if s.tokenCapacityFullLocked(token) {
 		s.mu.Unlock()
 		return &APIError{"ServiceQuotaExceededException", 402, "Local idempotency capacity is full"}
 	}
@@ -458,13 +476,8 @@ func (s *Service) Delete(ctx context.Context, group, name, token string) error {
 }
 
 func joinDeletion(ctx context.Context, done <-chan struct{}) error {
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		<-done // A deleted schedule owns its callback until it has joined.
-		return ctx.Err()
-	}
+	<-done // A deleted schedule owns its callback until it has joined.
+	return ctx.Err()
 }
 
 func (s *Service) wait(ctx context.Context, duration time.Duration) bool {
@@ -480,37 +493,37 @@ func (s *Service) wait(ctx context.Context, duration time.Duration) bool {
 
 func (s *Service) run(ctx context.Context, key string, item *entry) {
 	defer s.wg.Done()
-	var completeSource func(error)
-	// The source lifetime includes observation and item completion, but excludes
-	// dormant waiting. Register before the existing finalizers so release cannot
-	// expose a fixture-safe barrier while those owners are still running.
+	var source *devactivity.Lease
+	returned := false
+	// Publish item completion before releasing a retained source, including
+	// when an admission or observation exits without returning. Close still
+	// joins that release through the outer wait group.
 	defer func() {
-		if recovered := recover(); recovered != nil {
-			if completeSource != nil {
-				completeSource(errors.New("Scheduler source ownership panicked"))
-			}
-			panic(recovered)
+		var cause error
+		if recover() != nil || !returned {
+			cause = errors.New("Scheduler dispatch was interrupted")
 		}
-		if completeSource != nil {
-			completeSource(nil)
+		if releaseErr := source.Join(cause); releaseErr != nil || cause != nil {
+			s.recordEvidence(errors.Join(cause, releaseErr))
 		}
 	}()
 	defer close(item.done)
 	defer item.cancel()
 	outcome := Outcome{ScheduleARN: item.schedule.Arn, Status: "canceled"}
-	defer func() {
-		if s.dev.Observe != nil {
-			s.dev.Observe(outcome)
+	if s.wait(ctx, item.due.Sub(s.dev.Clock())) {
+		var admitted bool
+		source, admitted = s.beginSource(ctx, item.schedule.Name)
+		if admitted {
+			s.dispatch(ctx, key, item, &outcome)
 		}
-	}()
-	if !s.wait(ctx, item.due.Sub(s.dev.Clock())) {
-		return
 	}
-	var admitted bool
-	completeSource, admitted = s.beginSource(ctx, item.schedule.Name)
-	if !admitted {
-		return
+	if s.dev.Observe != nil {
+		s.dev.Observe(outcome)
 	}
+	returned = true
+}
+
+func (s *Service) dispatch(ctx context.Context, key string, item *entry, outcome *Outcome) {
 	attempts, age := 185, 86400
 	if policy := item.schedule.Target.RetryPolicy; policy != nil {
 		if policy.MaximumRetryAttempts != nil {
@@ -572,34 +585,19 @@ func (s *Service) run(ctx context.Context, key string, item *entry) {
 	s.mu.Unlock()
 }
 
-// Close stops admission, cancels future schedules and joins target callbacks.
-// Accepted Lambda events remain owned by Lambda, which must be closed afterward.
+// The first caller fences admission and owns the shutdown budget. A later
+// caller can only join. Cancel pending schedules, then join actual callbacks
+// before Lambda drains the accepted events.
 func (s *Service) Close(ctx context.Context) error {
-	s.mu.Lock()
-	if !s.closing {
+	return s.closeOnce.Do(func() error {
+		s.mu.Lock()
 		s.closing = true
 		s.cancel()
-		go func() { s.wg.Wait(); close(s.done) }()
-	}
-	s.mu.Unlock()
-	select {
-	case <-s.done:
-	case <-ctx.Done():
-		s.mu.Lock()
-		select {
-		case <-s.done:
-			result := s.closeErr
-			s.mu.Unlock()
-			return result
-		default:
-		}
-		if s.closeErr == nil {
-			s.closeErr = fmt.Errorf("join Scheduler target admissions: %w", ctx.Err())
-		}
 		s.mu.Unlock()
-		<-s.done // Cancellation joins every owned target callback before returning.
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.closeErr
+		s.wg.Wait()
+		if err := ctx.Err(); err != nil {
+			return errors.Join(fmt.Errorf("join Scheduler target admissions: %w", err), s.DevEvidence())
+		}
+		return s.DevEvidence()
+	})
 }

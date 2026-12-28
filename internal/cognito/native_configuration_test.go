@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -183,4 +184,46 @@ func TestLegacyFixtureProfileCannotBypassNativeMFA(t *testing.T) {
 	// Strict services reject deterministic AWS request extension fields before persistence.
 	strict := NewHandler(store, Options{})
 	require.False(t, strict.allowLegacyFixtureAuth(&CognitoClient{}))
+}
+
+func TestInvitationRequiresEveryMediumBeforeChangingAccount(t *testing.T) {
+	env := newWorkflowEnvironment(t, map[string]any{"UsernameConfiguration": map[string]any{"CaseSensitive": false}}, nil)
+	sender := &captureSender{}
+	handler := NewHandler(env.store, Options{EmailSender: sender})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeAction(w, r, Action(r.Header.Get("X-Amz-Target")))
+	}))
+	defer server.Close()
+	request := map[string]any{"UserPoolId": env.pool, "Username": "invited", "TemporaryPassword": "InitialPass1!",
+		"UserAttributes": []map[string]string{{"Name": "email", "Value": "Invite@Example.test"}, {"Name": "phone_number", "Value": "+12025550100"}}}
+	t.Run("default SMS", func(t *testing.T) {
+		status, body := postCognito(t, server.URL, "AdminCreateUser", request)
+		require.Equal(t, 400, status, "%v", body)
+		require.Equal(t, "CodeDeliveryFailureException", body["__type"])
+		_, err := env.store.LookupPoolUser(t.Context(), env.pool, "invited")
+		require.ErrorIs(t, err, sql.ErrNoRows)
+	})
+	request["Username"] = "resend"
+	request["DesiredDeliveryMediums"] = []string{"EMAIL"}
+	status, body := postCognito(t, server.URL, "AdminCreateUser", request)
+	require.Equal(t, 200, status, "%v", body)
+	require.Len(t, sender.sent, 1)
+	attrs := sender.sent[0].event["request"].(map[string]any)["userAttributes"]
+	require.Equal(t, "invite@example.test", attrs.(map[string]string)["email"])
+	before, err := env.store.LookupPoolUser(t.Context(), env.pool, "resend")
+	require.NoError(t, err)
+	delete(request, "UserAttributes")
+	request["MessageAction"] = "RESEND"
+	request["TemporaryPassword"] = "ReplacementPass2!"
+	for _, mediums := range [][]string{{"EMAIL", "SMS"}, {"SMS", "EMAIL"}} {
+		request["DesiredDeliveryMediums"] = mediums
+		status, body = postCognito(t, server.URL, "AdminCreateUser", request)
+		require.Equal(t, 400, status, "%v", body)
+		require.Equal(t, "CodeDeliveryFailureException", body["__type"])
+		after, err := env.store.LookupUserBySub(t.Context(), before.Sub)
+		require.NoError(t, err)
+		require.Equal(t, before.AuthVersion, after.AuthVersion)
+		require.Equal(t, before.PasswordHash, after.PasswordHash)
+		require.Len(t, sender.sent, 1, "no partial invitation")
+	}
 }

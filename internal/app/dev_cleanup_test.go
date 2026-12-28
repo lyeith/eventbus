@@ -3,7 +3,6 @@ package app
 import (
 	"bytes"
 	"context"
-	"github.com/lyeith/eventbus/internal/cognito"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/cognito"
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/lyeith/eventbus/internal/devquiescence"
 	lambdaservice "github.com/lyeith/eventbus/internal/lambda"
 	"github.com/lyeith/eventbus/internal/listen"
@@ -79,7 +80,7 @@ func TestRetainedCleanupKeepsNativeMetadataPayloadAndExplicitDescendantBarrier(t
 			held, err := owner.Quiesce(t.Context())
 			require.NoError(t, err)
 			payload := []byte("{ \"Authorization\":\"application-owned\", \"signed_scope\":\"owned-only\" }")
-			var descendant func(error)
+			var descendant *devactivity.Lease
 			called := false
 			router := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				called = true
@@ -106,7 +107,7 @@ func TestRetainedCleanupKeepsNativeMetadataPayloadAndExplicitDescendantBarrier(t
 				return
 			}
 			require.Equal(t, http.StatusNoContent, response.Code)
-			defer descendant(nil)
+			defer func() { require.NoError(t, descendant.Join(nil)) }()
 			pending := owner.Snapshot()
 			require.Equal(t, devquiescence.Draining, pending.State)
 			require.False(t, pending.FixtureSafe)
@@ -116,7 +117,7 @@ func TestRetainedCleanupKeepsNativeMetadataPayloadAndExplicitDescendantBarrier(t
 			refused := httptest.NewRecorder()
 			owner.Wrap(devquiescence.Source, router, nil).ServeHTTP(refused, httptest.NewRequest("GET", "/", nil))
 			require.Equal(t, http.StatusServiceUnavailable, refused.Code)
-			descendant(nil)
+			require.NoError(t, descendant.Join(nil))
 			rejoined, err := owner.Quiesce(t.Context())
 			require.NoError(t, err)
 			require.True(t, rejoined.FixtureSafe)

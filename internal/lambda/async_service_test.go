@@ -105,9 +105,16 @@ func TestEventInvokeHTTP202AliasLimitAndDelayedHandler(t *testing.T) {
 	directory := t.TempDir()
 	marker := filepath.Join(directory, "result")
 	gate := filepath.Join(directory, "gate")
-	writeFixture(t, directory, "event.mjs", `import fs from 'node:fs';
-export async function base(event) { await new Promise(r=>setTimeout(r,100)); fs.writeFileSync(process.env.MARKER,JSON.stringify({selected:'base',event})); return {}; }
-export async function alias(event) { if (event.id==='accepted') while (!fs.existsSync(process.env.GATE)) await new Promise(r=>setTimeout(r,5)); fs.writeFileSync(process.env.MARKER,JSON.stringify({selected:'alias',event,client:process.env.EVENTBUS_LAMBDA_CLIENT_CONTEXT})); return {}; }`)
+	writeFixture(t, directory, "event.mjs", nodeMarkerSource+`export async function base(event) {
+  await new Promise(r=>setTimeout(r,100));
+  publishMarker(process.env.MARKER, {selected:'base',event});
+  return {};
+}
+export async function alias(event) {
+  if (event.id==='accepted') while (!fs.existsSync(process.env.GATE)) await new Promise(r=>setTimeout(r,5));
+  publishMarker(process.env.MARKER, {selected:'alias',event,client:process.env.EVENTBUS_LAMBDA_CLIENT_CONTEXT});
+  return {};
+}`)
 	base := Function{Runtime: "node", Handler: "event.mjs.base", Environment: map[string]string{"MARKER": marker, "GATE": gate}, Timeout: 3 * time.Second}
 	alias := base
 	alias.Handler = "event.mjs.alias"

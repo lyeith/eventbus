@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/lifecycle"
 	"github.com/lyeith/eventbus/internal/listen"
 	"github.com/rs/zerolog/log"
 )
@@ -34,12 +35,11 @@ type eventBusListener struct {
 	mu             sync.Mutex
 	begun          bool
 	running        bool
-	done           chan struct{}
-	err            error
+	shutdown       *lifecycle.Completion
 }
 
 func newEventBusListener(server *http.Server, owned *eventBusLifecycle, timeout time.Duration) *eventBusListener {
-	return &eventBusListener{server: server, owned: owned, timeout: timeout, done: make(chan struct{})}
+	return &eventBusListener{server: server, owned: owned, timeout: timeout, shutdown: lifecycle.NewCompletion()}
 }
 
 func (listener *eventBusListener) Shutdown(ctx context.Context) error {
@@ -49,27 +49,11 @@ func (listener *eventBusListener) Shutdown(ctx context.Context) error {
 	listener.mu.Lock()
 	if listener.begun {
 		listener.mu.Unlock()
-		select {
-		case <-listener.done:
-			return listener.err
-		default:
-		}
-		select {
-		case <-listener.done:
-			return listener.err
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		return listener.shutdown.Wait(ctx)
 	}
 	listener.begun = true
 	listener.mu.Unlock()
-
-	result := listener.close(ctx)
-	listener.mu.Lock()
-	listener.err = result
-	close(listener.done)
-	listener.mu.Unlock()
-	return result
+	return listener.shutdown.Run(func() error { return listener.close(ctx) })
 }
 
 func (listener *eventBusListener) close(ctx context.Context) (resultErr error) {
@@ -84,21 +68,10 @@ func (listener *eventBusListener) close(ctx context.Context) (resultErr error) {
 	}
 	deadline, cancel := context.WithTimeout(ctx, listener.timeout)
 	defer cancel()
-	if listener.devRetained != nil {
-		listener.devRetained.owner.Shutdown()
-	}
-	policyErr := listener.beginShutdownPolicy()
 	defer listener.reportShutdownPolicy()
-	retainedErr := listener.joinRetained(deadline)
-	quiesceErr := errors.Join(policyErr, retainedErr, listener.owned.Quiesce(deadline))
-	var httpErrs []error
-	for _, owned := range listener.ingress() {
-		if err := owned.server.Shutdown(deadline); err != nil {
-			httpErrs = append(httpErrs, fmt.Errorf("drain HTTP listener: %w", err))
-		}
-	}
-	if len(httpErrs) != 0 {
-		return errors.Join(quiesceErr, errHTTPNotDrained, errors.Join(httpErrs...))
+	quiesceErr := listener.stopServing(deadline)
+	if errors.Is(quiesceErr, errHTTPNotDrained) {
+		return quiesceErr
 	}
 	if err := deadline.Err(); err != nil {
 		return errors.Join(quiesceErr, fmt.Errorf("cleanup budget expired: %w", err))
@@ -107,6 +80,28 @@ func (listener *eventBusListener) close(ctx context.Context) (resultErr error) {
 		return quiesceErr
 	}
 	return errors.Join(listener.owned.Close(deadline), deadline.Err())
+}
+
+// Keep HTTP available through background callbacks. Even an interrupted
+// quiescence must stop intake so Run can join the serving goroutines.
+func (listener *eventBusListener) stopServing(ctx context.Context) (result error) {
+	defer func() {
+		var failures []error
+		for _, owned := range listener.ingress() {
+			if err := owned.server.Shutdown(ctx); err != nil {
+				failures = append(failures, fmt.Errorf("drain HTTP listener: %w", err))
+			}
+		}
+		if len(failures) != 0 {
+			result = errors.Join(result, errHTTPNotDrained, errors.Join(failures...))
+		}
+	}()
+	if listener.devRetained != nil {
+		listener.devRetained.owner.Shutdown()
+	}
+	policyErr := listener.beginShutdownPolicy()
+	retainedErr := listener.joinRetained(ctx)
+	return errors.Join(policyErr, retainedErr, listener.owned.Quiesce(ctx))
 }
 
 // Run joins serving and shutdown even when serving fails. Signal/cancellation is
@@ -149,7 +144,7 @@ func (listener *eventBusListener) Run(ctx context.Context) error {
 		finished++
 	case <-ctx.Done():
 	case <-signals:
-	case <-listener.done:
+	case <-listener.shutdown.Done():
 	}
 	shutdownErr := listener.Shutdown(context.WithoutCancel(ctx))
 	if errors.Is(serveErr, http.ErrServerClosed) {

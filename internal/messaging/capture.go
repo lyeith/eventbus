@@ -54,7 +54,9 @@ func OpenSNSCapture(path string) (*SNSCapture, error) {
 	return &SNSCapture{sink: sink}, nil
 }
 
-// NewSNSCapture borrows writer for embedded hosts; Close leaves writer open.
+// NewSNSCapture borrows writer for embedded hosts. Close leaves writer open.
+// Writes participate in serialized acceptance. The writer must not call
+// back into the broker while appending a record.
 func NewSNSCapture(writer io.Writer) *SNSCapture {
 	return &SNSCapture{sink: devcapture.NewWriter(writer, "SNS")}
 }

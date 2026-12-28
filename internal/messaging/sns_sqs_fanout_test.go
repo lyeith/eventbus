@@ -254,3 +254,51 @@ func TestFanoutMultipleSubscribers(t *testing.T) {
 		assert.Equal(t, "broadcast to all", envelope.Message)
 	}
 }
+
+func TestSNSFanoutMessageGroupByTopicAndQueueType(t *testing.T) {
+	for _, scenario := range []struct {
+		name, topicName, queueName       string
+		topicAttributes, queueAttributes map[string]string
+		wantGroup                        bool
+	}{
+		{name: "standard-to-standard", topicName: "topic", queueName: "queue", wantGroup: true},
+		{name: "fifo-to-standard", topicName: "topic.fifo", queueName: "queue", topicAttributes: map[string]string{"FifoTopic": "true", "ContentBasedDeduplication": "true"}},
+		{name: "fifo-to-fifo", topicName: "topic.fifo", queueName: "queue.fifo", topicAttributes: map[string]string{"FifoTopic": "true", "ContentBasedDeduplication": "true"}, queueAttributes: map[string]string{"FifoQueue": "true"}, wantGroup: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			broker, _, topics, queues := setupTestServer(t)
+			ctx := t.Context()
+			topic, err := topics.CreateTopic(ctx, &sns.CreateTopicInput{
+				Name: aws.String(scenario.topicName), Attributes: scenario.topicAttributes,
+			})
+			require.NoError(t, err)
+			queue, err := queues.CreateQueue(ctx, &sqs.CreateQueueInput{
+				QueueName: aws.String(scenario.queueName), Attributes: scenario.queueAttributes,
+			})
+			require.NoError(t, err)
+			_, err = topics.Subscribe(ctx, &sns.SubscribeInput{
+				TopicArn: topic.TopicArn, Protocol: aws.String("sqs"),
+				Endpoint:   aws.String(broker.GetQueue(scenario.queueName).arn),
+				Attributes: map[string]string{"RawMessageDelivery": "true"},
+			})
+			require.NoError(t, err)
+
+			_, err = topics.Publish(ctx, &sns.PublishInput{
+				TopicArn: topic.TopicArn, Message: aws.String("payload"), MessageGroupId: aws.String("tenant"),
+			})
+			require.NoError(t, err)
+			received, err := queues.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
+				QueueUrl:                    queue.QueueUrl,
+				MessageSystemAttributeNames: []sqstypes.MessageSystemAttributeName{sqstypes.MessageSystemAttributeNameAll},
+			})
+			require.NoError(t, err)
+			require.Len(t, received.Messages, 1)
+			require.Equal(t, "payload", aws.ToString(received.Messages[0].Body))
+			if scenario.wantGroup {
+				require.Equal(t, "tenant", received.Messages[0].Attributes["MessageGroupId"])
+			} else {
+				require.NotContains(t, received.Messages[0].Attributes, "MessageGroupId")
+			}
+		})
+	}
+}

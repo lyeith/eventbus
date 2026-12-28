@@ -526,6 +526,71 @@ func TestRotationDrainDeadlineCancelsAndJoinsBeforeReturningRetainedError(t *tes
 	require.Equal(t, "original", current.SecretString)
 }
 
+func TestRotationDrainKeepsFirstBudgetAcrossConcurrentDrainAndClose(t *testing.T) {
+	store := NewSecretsStore("us-east-1", "000000000000")
+	_, err := store.Create(CreateInput{Name: "drain-owner", Value: stringValue("fixture")})
+	require.NoError(t, err)
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	outcomes := make(chan RotationOutcome, 1)
+	service := NewRotationService(store, rotationInvoker{invoke: func(ctx context.Context, _ string, _ RotationEvent) error {
+		close(entered)
+		<-release
+		return ctx.Err()
+	}}, RotationOptions{MaxAttempts: 1, Observer: func(outcome RotationOutcome) { outcomes <- outcome }})
+	t.Cleanup(func() {
+		unblock()
+		_ = service.Close(context.Background())
+	})
+	_, err = service.Rotate(t.Context(), RotateInput{SecretID: "drain-owner", RotationLambdaARN: rotationARN, RotateImmediately: boolean(false)})
+	require.NoError(t, err)
+	owner, finish := context.WithTimeout(t.Context(), 5*time.Second)
+	defer finish()
+	select {
+	case <-entered:
+	case <-owner.Done():
+		t.Fatal("rotation did not start")
+	}
+
+	const peers = 8
+	results := make(chan error, peers+1)
+	go func() { results <- service.Drain(owner) }()
+	// The admission fence proves this caller owns the drain.
+	require.Eventually(t, func() bool { service.mu.Lock(); defer service.mu.Unlock(); return service.closed }, time.Second, time.Millisecond)
+	expired, cancel := context.WithCancel(t.Context())
+	cancel()
+	started := make(chan struct{}, peers)
+	for i := range peers {
+		wait := service.Drain
+		if i%2 == 0 {
+			wait = service.Close
+		}
+		go func() {
+			started <- struct{}{}
+			results <- wait(expired)
+		}()
+	}
+	for range peers {
+		<-started
+	}
+	select {
+	case result := <-results:
+		t.Fatalf("drain returned before the callback joined: %v", result)
+	default:
+	}
+	unblock()
+	require.Equal(t, "succeeded", waitOutcome(t, outcomes).Status)
+	for range peers + 1 {
+		select {
+		case err := <-results:
+			require.NoError(t, err)
+		case <-owner.Done():
+			t.Fatal("drain failed to publish the joined result")
+		}
+	}
+	require.NoError(t, service.Close(expired))
+}
+
 func TestCompletedRotationDrainWinsOverCanceledCaller(t *testing.T) {
 	service := NewRotationService(NewSecretsStore("us-east-1", "000000000000"), rotationInvoker{}, RotationOptions{})
 	require.NoError(t, service.Drain(context.Background()))

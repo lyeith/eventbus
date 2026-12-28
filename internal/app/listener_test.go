@@ -258,6 +258,62 @@ func TestEventBusCancellationDrainsWithFreshBudget(t *testing.T) {
 	require.Error(t, readCognitoStore(context.Background(), store))
 }
 
+func TestEventBusShutdownInterruptedOwnerPublishesFailure(t *testing.T) {
+	owned := &eventBusLifecycle{ses: closeFunc(func() error {
+		runtime.Goexit()
+		return nil
+	})}
+	listener := newEventBusListener(&http.Server{}, owned, time.Second)
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		_ = listener.Shutdown(t.Context())
+		t.Error("interrupted shutdown returned")
+	}()
+	<-exited
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := listener.Shutdown(ctx)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, context.Canceled, "the owner exited without publishing its result")
+	require.ErrorIs(t, listener.Shutdown(ctx), err)
+}
+
+func TestEventBusInterruptedQuiesceStillStopsServing(t *testing.T) {
+	socket, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer socket.Close()
+	ready := make(chan struct{})
+	server := &http.Server{BaseContext: func(net.Listener) context.Context {
+		close(ready)
+		return context.Background()
+	}}
+	defer server.Close()
+	owned := &eventBusLifecycle{mappings: contextCloseFunc(func(context.Context) error {
+		runtime.Goexit()
+		return nil
+	})}
+	listener := newEventBusListener(server, owned, time.Second)
+	listener.sockets.aws = socket
+	result := make(chan error, 1)
+	go func() { result <- listener.Run(t.Context()) }()
+	<-ready
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		_ = listener.Shutdown(t.Context())
+	}()
+	<-exited
+	select {
+	case err := <-result:
+		require.Error(t, err)
+	case <-time.After(time.Second):
+		_ = server.Close()
+		<-result
+		t.Fatal("Run still awaited the serving socket after interrupted quiescence")
+	}
+}
+
 func TestEventBusConcurrentShutdownCanceledWaiterCannotStopCleanup(t *testing.T) {
 	store, err := cognito.OpenCognitoStore(filepath.Join(t.TempDir(), "cognito.db"))
 	require.NoError(t, err)

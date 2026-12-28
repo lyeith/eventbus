@@ -185,12 +185,26 @@ policy, while accepted-record S3 retries remain Firehose-owned.
 App shutdown quiesces background callers and drains HTTP before closing
 Firehose. Firehose stops admission, cancels/joins its worker and attempts final
 delivery. Failed final flush is reported and its data stays reachable in the
-manager until process exit; repeated shutdown shares that result. Final shutdown
-and explicit DeleteDeliveryStream bypass cooldown for one final delivery attempt;
-a skipped retry never attests successful cleanup. Failed DeleteDeliveryStream
-retains the stopping stream for an explicit retry. Resumable retained-owner
+manager until process exit. A later shutdown caller can time out waiting
+without cancelling the first caller's work. Once published, the result
+takes precedence over a later caller's deadline. Final shutdown and explicit
+DeleteDeliveryStream bypass cooldown for one final delivery attempt. If the
+budget expires after the worker stops but before a pending batch can be sent,
+the operation returns an error and retains the batch. Failed DeleteDeliveryStream
+retains the stopping stream for an explicit retry. Describe reports
+`DELETING` and CreateDeliveryStream returns `ResourceInUseException` even
+for a matching configuration until deletion succeeds. Deleting an absent
+stream returns `ResourceNotFoundException`. Resumable retained-owner
 force-flush makes small buffers eligible but honors object retry deadlines and
 keeps their leases until actual delivery.
+
+In retained mode the record lease protects both the Firehose count and the
+observer callback. A duplicate acknowledgement cannot release the record
+twice. The background worker joins all acknowledgements for one flush
+together. If an observer exits early, the owner still releases the remaining
+records and reports failed evidence. The native RustFS test checks that
+six leases remain after a 503, drop to zero after recovery, and one more
+record is joined during final shutdown.
 
 Operational logs report `delivery_state`: `first_failure`, `error_changed`,
 `retry_summary` or `recovered`. Identical failures coalesce, with at most one

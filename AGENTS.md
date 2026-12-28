@@ -9,6 +9,11 @@ Start with [README](README.md), [Agent workflow](docs/AGENT-HARNESS.md) and
 For opt-in retained-suite recovery, read [Retained owner](docs/RETAINED-OWNER.md)
 before configuring endpoints or cleaning fixtures.
 
+## Design review
+
+Use [the Go review questions](docs/PPA.md) for changes to behavior or ownership.
+Name the caller's job, the risk, the owner, what can be deleted and the cost per operation.
+
 ## Ownership and contracts
 
 - Native AWS fields/defaults, resource settings and protocol/state behavior belong
@@ -31,7 +36,9 @@ before configuring endpoints or cleaning fixtures.
   adapters use typed operations, SNS fanout uses SendQueueMessage, LambdaDelivery
   and FirehoseDelivery ports. SNS owns bounded admission retries, FIFO lanes and
   HTTP/S envelopes/policy. App supplies explicit fixture transport; other external
-  delivery uses JSONL capture. Keep registry/entity locks independent.
+  delivery uses JSONL capture. SQS and SNS handles use `internal/registration`.
+  Release the registry before waiting for a handle. Retire it and remove its
+  indexes together. See [resource ownership](docs/ARCHITECTURE.md#resource-ownership).
 - `internal/eventsource` owns native SQS mappings through queue and function ports;
   batch/concurrency limits are enforced by joined workers; successful
   execution and its confirmed completion boundary permit native ACK of eligible

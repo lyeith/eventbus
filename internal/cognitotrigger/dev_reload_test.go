@@ -151,7 +151,7 @@ func TestDevTriggerReloadCloseCancelsWaitThenJoinsPortAndRuntime(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	<-retiring
 	select {
-	case <-runner.done:
+	case <-runner.shutdown.Done():
 		t.Fatal("runtime Close returned before its actual join")
 	default:
 	}

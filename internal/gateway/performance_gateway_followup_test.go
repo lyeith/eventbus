@@ -43,7 +43,7 @@ func TestPerformanceReviewGatewayStaticPlans(t *testing.T) {
 				cfg.LogRedactions[redactions-1] = "/edge/api/{proxy+}"
 			}
 			gateway := newTestGateway(t, cfg, Options{Logger: zerolog.Nop()})
-			gateway.routes[0].proxy.Transport = performanceGatewayTransport(func(request *http.Request) (*http.Response, error) {
+			gateway.proxy.Transport = performanceGatewayTransport(func(request *http.Request) (*http.Response, error) {
 				if request.Body != nil {
 					defer request.Body.Close()
 				}

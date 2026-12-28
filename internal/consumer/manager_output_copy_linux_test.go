@@ -33,7 +33,7 @@ func TestConsumerCancellationCannotHideForcedOutputCopyCutoff(t *testing.T) {
 				defer stop()
 				_ = manager.Wait(joined)
 			})
-			manager.Start(ctx, []ConsumerEntry{{Name: "cancel-cutoff", Queue: queue.Name, Type: "go", Handler: handler, BatchSize: 1, TimeoutSeconds: 10, MaxReceiveCount: 3, Env: map[string]string{"PID_FILE": marker}}})
+			manager.Start(ctx, []ConsumerEntry{{Name: "cancel-cutoff", Queue: queue.Name(), Type: "go", Handler: handler, BatchSize: 1, TimeoutSeconds: 10, MaxReceiveCount: 3, Env: map[string]string{"PID_FILE": marker}}})
 			pid := consumerChildPID(t, marker)
 			// This test owns only an extra descriptor, not an escaped process.
 			// Native group cancellation can succeed while that exact writer holds

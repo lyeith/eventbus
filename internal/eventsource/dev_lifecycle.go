@@ -3,6 +3,8 @@ package eventsource
 import (
 	"context"
 	"errors"
+
+	"github.com/lyeith/eventbus/internal/devactivity"
 )
 
 // DevQueue is the optional queue-owner custody seam. It preserves native queue
@@ -17,34 +19,48 @@ type DevQueue interface {
 	ReceiveRetained(context.Context, BatchReceiveOptions) (Batch, error)
 }
 
-func (s *Service) receive(ctx context.Context, item *entry) (Batch, func(error), error) {
+// Join both retained release paths before reporting completion. A release
+// failure is independent of the delivery result, even without a capture sink.
+func (s *Service) joinRelease(lease *devactivity.Lease, cause error) error {
+	err := lease.Join(cause)
+	if err != nil {
+		s.mu.Lock()
+		if !errors.Is(s.deliveryEvidenceErr, err) {
+			s.deliveryEvidenceErr = errors.Join(s.deliveryEvidenceErr, err)
+		}
+		s.mu.Unlock()
+	}
+	return err
+}
+
+func (s *Service) receive(ctx context.Context, item *entry) (Batch, *devactivity.Lease, error) {
 	if s.dev.Source == nil {
 		batch, err := item.queue.Receive(ctx, item.receive)
 		return batch, nil, err
 	}
 	for ctx.Err() == nil {
-		complete, changed, err := s.dev.Source.BeginSource("sqs_mapping", item.mapping.UUID)
+		lease, changed, err := s.dev.Source.BeginSource("sqs_mapping", item.mapping.UUID)
 		if err == nil {
-			if complete == nil {
+			if lease == nil {
 				return Batch{}, nil, errors.New("development source admission returned no completion")
 			}
 			batch, err := receiveWithFence(ctx, changed, func(receiveCtx context.Context) (Batch, error) {
 				return item.queue.Receive(receiveCtx, item.receive)
 			})
-			return batch, complete, err
+			return batch, lease, err
 		}
 		pending, queueChanged, queueErr := item.retained.PendingRetained()
 		if queueErr != nil {
 			return Batch{}, nil, queueErr
 		}
 		if pending {
-			complete, activityErr := s.dev.Activity.BeginActivity("sqs_mapping", item.mapping.UUID)
+			lease, activityErr := s.dev.Activity.BeginActivity("sqs_mapping", item.mapping.UUID)
 			if activityErr == nil {
-				if complete == nil {
+				if lease == nil {
 					return Batch{}, nil, errors.New("development continuation returned no completion")
 				}
 				batch, err := item.retained.ReceiveRetained(ctx, item.receive)
-				return batch, complete, err
+				return batch, lease, err
 			}
 		}
 		select {

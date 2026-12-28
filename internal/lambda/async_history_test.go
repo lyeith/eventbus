@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/lyeith/eventbus/internal/devcapture"
 )
 
@@ -25,12 +26,12 @@ func TestAsyncHistoryRetainsLatestCompletionAndDetachedOrderedSnapshot(t *testin
 	releases := 0
 	for index := 0; index < 11; index++ {
 		record := AsyncRecord{RequestID: fmt.Sprintf("completed-%02d", index), QueuedAt: base.Add(time.Duration(11-index) * time.Second), State: "running"}
-		task := &asyncTask{record: record, release: func(err error) {
+		task := &asyncTask{record: record, lease: devactivity.NewLease(func(err error) {
 			if err != nil {
-				t.Fatal(err)
+				t.Error(err)
 			}
 			releases++
-		}}
+		})}
 		service.asyncTransitionMu.Lock()
 		service.mu.Lock()
 		service.asyncTasks[record.RequestID] = task
@@ -38,7 +39,7 @@ func TestAsyncHistoryRetainsLatestCompletionAndDetachedOrderedSnapshot(t *testin
 		service.mu.Unlock()
 		service.finishAsync(task, "succeeded", "")
 		service.asyncTransitionMu.Unlock()
-		if task.release != nil {
+		if task.lease != nil {
 			t.Fatal("terminal owner not released")
 		}
 	}

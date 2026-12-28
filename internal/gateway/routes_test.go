@@ -37,7 +37,12 @@ func TestTrailingSlashTemplatesMatchLiterally(t *testing.T) {
 			if template.original != tc.template {
 				t.Fatalf("template canonicalized: %q", template.original)
 			}
-			parameters, matched := template.match(tc.request)
+			parts := splitRequestPath(tc.request)
+			matched := template.matches(parts)
+			var parameters map[string]string
+			if matched {
+				parameters = template.captures(parts)
+			}
 			if matched != tc.match || matched && !reflect.DeepEqual(parameters, tc.parameters) {
 				t.Fatalf("match=%t parameters=%v, want %t %v", matched, parameters, tc.match, tc.parameters)
 			}
@@ -45,7 +50,7 @@ func TestTrailingSlashTemplatesMatchLiterally(t *testing.T) {
 				// Successful literals keep nonnil maps for native JSON.
 				// Captures are owned by this request, including empty maps.
 				parameters["fixture"] = "caller mutation"
-				next, ok := template.match(tc.request)
+				next, ok := template.captures(parts), template.matches(parts)
 				if !ok || !reflect.DeepEqual(next, tc.parameters) {
 					t.Fatalf("request capture ownership leaked: match=%t parameters=%v", ok, next)
 				}
@@ -97,7 +102,7 @@ func TestRouteSpecificityPrioritizesFullMatchBeforeGreedy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !moreSpecific(left, right) || moreSpecific(right, left) {
+		if compareSpecificity(left, right) >= 0 || compareSpecificity(right, left) <= 0 {
 			t.Errorf("route precedence reversed: %q before %q", pair[0], pair[1])
 		}
 	}

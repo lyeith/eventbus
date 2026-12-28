@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -126,14 +127,14 @@ func TestSQSQueryAndJSONShareWireContracts(t *testing.T) {
 		require.Equal(t, 200, resp.StatusCode, string(body))
 		return string(body)
 	}
-	body := post(url.Values{"Action": {"SendMessageBatch"}, "QueueUrl": {q.URL}, "SendMessageBatchRequestEntry.1.Id": {"first"}, "SendMessageBatchRequestEntry.1.MessageBody": {"<captured>"}, "SendMessageBatchRequestEntry.1.MessageAttribute.1.Name": {"bytes"}, "SendMessageBatchRequestEntry.1.MessageAttribute.1.Value.DataType": {"Binary"}, "SendMessageBatchRequestEntry.1.MessageAttribute.1.Value.BinaryValue": {"AAH/"}})
+	body := post(url.Values{"Action": {"SendMessageBatch"}, "QueueUrl": {q.url}, "SendMessageBatchRequestEntry.1.Id": {"first"}, "SendMessageBatchRequestEntry.1.MessageBody": {"<captured>"}, "SendMessageBatchRequestEntry.1.MessageAttribute.1.Name": {"bytes"}, "SendMessageBatchRequestEntry.1.MessageAttribute.1.Value.DataType": {"Binary"}, "SendMessageBatchRequestEntry.1.MessageAttribute.1.Value.BinaryValue": {"AAH/"}})
 	require.Contains(t, body, "<SendMessageBatchResultEntry>")
 	require.Contains(t, body, "<MD5OfMessageAttributes>")
-	body = post(url.Values{"Action": {"ReceiveMessage"}, "QueueUrl": {q.URL}, "MessageAttributeName.1": {"All"}, "MessageSystemAttributeName.1": {"All"}})
+	body = post(url.Values{"Action": {"ReceiveMessage"}, "QueueUrl": {q.url}, "MessageAttributeName.1": {"All"}, "MessageSystemAttributeName.1": {"All"}})
 	require.Contains(t, body, "<MD5OfBody>")
 	require.Contains(t, body, "<BinaryValue>AAH/</BinaryValue>")
 	require.Contains(t, body, "&lt;captured&gt;")
-	request, err := http.NewRequest(http.MethodPost, server.URL, strings.NewReader(`{"QueueUrl":"`+q.URL+`","AttributeNames":["VisibilityTimeout"]}`))
+	request, err := http.NewRequest(http.MethodPost, server.URL, strings.NewReader(`{"QueueUrl":"`+q.url+`","AttributeNames":["VisibilityTimeout"]}`))
 	require.NoError(t, err)
 	request.Header.Set("X-Amz-Target", "AmazonSQS.GetQueueAttributes")
 	response, err := http.DefaultClient.Do(request)
@@ -187,7 +188,7 @@ func TestSQSValidationAndFIFOState(t *testing.T) {
 	}
 	seconds := 1
 	require.Error(t, handler.changeSQSVisibility(q, "unknown", &seconds))
-	_, apiErr = handler.executeSQS(context.Background(), "SendMessageBatch", sqsRequest{QueueURL: q.URL, Entries: []sqsBatchEntry{{ID: "same", MessageBody: "a"}, {ID: "same", MessageBody: "b"}}})
+	_, apiErr = handler.executeSQS(context.Background(), "SendMessageBatch", sqsRequest{QueueURL: q.url, Entries: []sqsBatchEntry{{ID: "same", MessageBody: "a"}, {ID: "same", MessageBody: "b"}}})
 	require.Equal(t, "BatchEntryIdsNotDistinct", apiErr.Code)
 }
 
@@ -208,9 +209,10 @@ func TestSQSLongPollCancellationAndSnapshotOwnership(t *testing.T) {
 	deadline := got[0].VisibleAt
 	require.True(t, b.ExtendMessageVisibility(q, got[0].ReceiptHandle, time.Second))
 	require.Equal(t, deadline, got[0].VisibleAt)
-	q.mu.Lock()
-	require.Equal(t, byte(1), q.inFlight[got[0].ReceiptHandle].Attributes["binary"].BinaryValue[0])
-	q.mu.Unlock()
+	require.True(t, b.ExtendMessageVisibility(q, got[0].ReceiptHandle, 0))
+	redelivered := b.ReceiveMessages(q, 1, 0)
+	require.Len(t, redelivered, 1)
+	require.Equal(t, []byte{1}, redelivered[0].Attributes["binary"].BinaryValue)
 }
 
 func TestSQSJSONRejectsWrongTypesAndLargeDecodedMessage(t *testing.T) {
@@ -230,7 +232,7 @@ func TestSQSQueueURLIdentity(t *testing.T) {
 	b := NewBroker("us-east-1", "000000000000", 4100)
 	q := b.CreateQueue("identity", 0, 0)
 	handler := NewHandler(b)
-	for _, url := range []string{q.URL, "http://eventbus:4100/queue/identity", "https://sqs.us-east-1.amazonaws.com/000000000000/identity", "https://sqs.us-east-1.amazonaws.com/000000000000/identity/", q.URL + "/"} {
+	for _, url := range []string{q.url, "http://eventbus:4100/queue/identity", "https://sqs.us-east-1.amazonaws.com/000000000000/identity", "https://sqs.us-east-1.amazonaws.com/000000000000/identity/", q.url + "/"} {
 		got, err := handler.queueForURL(url)
 		require.Nil(t, err, url)
 		require.Same(t, q, got)
@@ -243,42 +245,38 @@ func TestSQSQueueURLIdentity(t *testing.T) {
 }
 
 func TestSQSReceiveAttemptRestoresUnchangedExpiredDelivery(t *testing.T) {
-	b := NewBroker("us-east-1", "000000000000", 4100)
-	q, err := b.createSQSQueue("attempt-expiry.fifo", map[string]string{"FifoQueue": "true", "ContentBasedDeduplication": "true"}, nil)
-	require.Nil(t, err)
-	_, sendErr := b.SendQueueMessage(q, QueueMessageInput{Body: "retried", MessageGroupID: "group"})
-	require.NoError(t, sendErr)
-	got, err := b.receiveSQS(context.Background(), q, 1, 0, nil, "retry")
-	require.Nil(t, err)
-	require.Len(t, got, 1)
-	receipt := got[0].ReceiptHandle
-	// Expiry is not a DeleteMessage/ChangeMessageVisibility modification.
-	q.mu.Lock()
-	q.inFlight[receipt].VisibleAt = time.Now().Add(-time.Second)
-	q.mu.Unlock()
-	require.Equal(t, 1, b.RequeueExpired(q))
-	retry, err := b.receiveSQS(context.Background(), q, 1, 0, nil, "retry")
-	require.Nil(t, err)
-	require.Len(t, retry, 1)
-	require.Equal(t, receipt, retry[0].ReceiptHandle)
-	require.Equal(t, 1, retry[0].ReceiveCount)
-	require.True(t, retry[0].VisibleAt.After(time.Now()))
-	q.mu.Lock()
-	q.inFlight[receipt].VisibleAt = time.Now().Add(-time.Second)
-	q.mu.Unlock()
-	b.RequeueExpired(q)
-	other, err := b.receiveSQS(context.Background(), q, 1, 0, nil, "another")
-	require.Nil(t, err)
-	require.Len(t, other, 1)
-	require.NotEqual(t, receipt, other[0].ReceiptHandle)
-	_, err = b.receiveSQS(context.Background(), q, 1, 0, nil, "retry")
-	require.NotNil(t, err)
-	q.mu.Lock()
-	q.inFlight[other[0].ReceiptHandle].VisibleAt = time.Now().Add(-time.Second)
-	q.mu.Unlock()
-	b.RequeueExpired(q)
-	_, err = b.receiveSQS(context.Background(), q, 1, 0, nil, "retry")
-	require.NotNil(t, err, "a later delivery must not resurrect the old receipt after expiry")
+	synctest.Test(t, func(t *testing.T) {
+		b := NewBroker("us-east-1", "000000000000", 4100)
+		q, err := b.createSQSQueue("attempt-expiry.fifo", map[string]string{"FifoQueue": "true", "ContentBasedDeduplication": "true"}, nil)
+		require.Nil(t, err)
+		_, sendErr := b.SendQueueMessage(q, QueueMessageInput{Body: "retried", MessageGroupID: "group"})
+		require.NoError(t, sendErr)
+		got, err := b.receiveSQS(context.Background(), q, 1, 0, nil, "retry")
+		require.Nil(t, err)
+		require.Len(t, got, 1)
+		receipt := got[0].ReceiptHandle
+		// Expiry is not a DeleteMessage/ChangeMessageVisibility modification.
+		time.Sleep(time.Until(got[0].VisibleAt))
+		require.Equal(t, 1, b.RequeueExpired(q))
+		retry, err := b.receiveSQS(context.Background(), q, 1, 0, nil, "retry")
+		require.Nil(t, err)
+		require.Len(t, retry, 1)
+		require.Equal(t, receipt, retry[0].ReceiptHandle)
+		require.Equal(t, 1, retry[0].ReceiveCount)
+		require.True(t, retry[0].VisibleAt.After(time.Now()))
+		time.Sleep(time.Until(retry[0].VisibleAt))
+		require.Equal(t, 1, b.RequeueExpired(q))
+		other, err := b.receiveSQS(context.Background(), q, 1, 0, nil, "another")
+		require.Nil(t, err)
+		require.Len(t, other, 1)
+		require.NotEqual(t, receipt, other[0].ReceiptHandle)
+		_, err = b.receiveSQS(context.Background(), q, 1, 0, nil, "retry")
+		require.NotNil(t, err)
+		time.Sleep(time.Until(other[0].VisibleAt))
+		require.Equal(t, 1, b.RequeueExpired(q))
+		_, err = b.receiveSQS(context.Background(), q, 1, 0, nil, "retry")
+		require.NotNil(t, err, "a later delivery must not resurrect the old receipt after expiry")
+	})
 }
 
 func TestSQSOfficialAttributeDigestAndQueuePathExample(t *testing.T) {
@@ -301,46 +299,48 @@ func TestSQSOfficialAttributeDigestAndQueuePathExample(t *testing.T) {
 }
 
 func TestSQSQueueDelayChangesAreRetroactiveOnlyForInitialFIFOEnqueues(t *testing.T) {
-	b := NewBroker("us-east-1", "000000000000", 4100)
-	handler := NewHandler(b)
-	for _, fifo := range []bool{false, true} {
-		name := "delay-standard"
-		attrs := map[string]string{"DelaySeconds": "600"}
-		if fifo {
-			name = "delay-fifo.fifo"
-			attrs["FifoQueue"] = "true"
-			attrs["ContentBasedDeduplication"] = "true"
+	synctest.Test(t, func(t *testing.T) {
+		b := NewBroker("us-east-1", "000000000000", 4100)
+		handler := NewHandler(b)
+		for _, fifo := range []bool{false, true} {
+			name := "delay-standard"
+			attrs := map[string]string{"DelaySeconds": "600"}
+			if fifo {
+				name = "delay-fifo.fifo"
+				attrs["FifoQueue"] = "true"
+				attrs["ContentBasedDeduplication"] = "true"
+			}
+			q, err := b.createSQSQueue(name, attrs, nil)
+			require.Nil(t, err)
+			_, sendErr := b.SendQueueMessage(q, QueueMessageInput{Body: "initial", MessageGroupID: "group"})
+			require.NoError(t, sendErr)
+			require.Empty(t, b.ReceiveMessages(q, 1, 0))
+			require.Nil(t, handler.setQueueAttributes(q, map[string]string{"DelaySeconds": "0"}))
+			got := b.ReceiveMessages(q, 1, 0)
+			if !fifo {
+				require.Empty(t, got, "standard queued messages must retain their original delay")
+				time.Sleep(600*time.Second - time.Nanosecond)
+				require.Empty(t, b.ReceiveMessages(q, 1, 0))
+				time.Sleep(time.Nanosecond)
+				require.Len(t, b.ReceiveMessages(q, 1, 0), 1)
+				continue
+			}
+			require.Len(t, got, 1, "reducing a FIFO delay must release an initial waiting message")
+			originalDeadline := got[0].VisibleAt
+			require.Nil(t, handler.setQueueAttributes(q, map[string]string{"DelaySeconds": "600"}))
+			time.Sleep(time.Until(originalDeadline) - time.Nanosecond)
+			require.Zero(t, b.RequeueExpired(q))
+			time.Sleep(time.Nanosecond)
+			require.Equal(t, 1, b.RequeueExpired(q), "a queue delay must not replace an in-flight visibility timeout")
+			require.Nil(t, handler.setQueueAttributes(q, map[string]string{"DelaySeconds": "600"}))
+			require.Len(t, b.ReceiveMessages(q, 1, 0), 1, "previously received work uses visibility, not initial queue delay")
+			require.Nil(t, handler.setQueueAttributes(q, map[string]string{"DelaySeconds": "0"}))
+			_, sendErr = b.SendQueueMessage(q, QueueMessageInput{Body: "new initial", MessageGroupID: "other"})
+			require.NoError(t, sendErr)
+			require.Nil(t, handler.setQueueAttributes(q, map[string]string{"DelaySeconds": "600"}))
+			require.Empty(t, b.ReceiveMessages(q, 1, 0), "increasing a FIFO delay must delay initial waiting messages")
 		}
-		q, err := b.createSQSQueue(name, attrs, nil)
-		require.Nil(t, err)
-		_, sendErr := b.SendQueueMessage(q, QueueMessageInput{Body: "initial", MessageGroupID: "group"})
-		require.NoError(t, sendErr)
-		require.Empty(t, b.ReceiveMessages(q, 1, 0))
-		require.Nil(t, handler.setQueueAttributes(q, map[string]string{"DelaySeconds": "0"}))
-		got := b.ReceiveMessages(q, 1, 0)
-		if !fifo {
-			require.Empty(t, got, "standard queued messages must retain their original delay")
-			q.mu.Lock()
-			require.Equal(t, q.messages[0].SentTimestamp.Add(600*time.Second), q.messages[0].VisibleAt)
-			q.mu.Unlock()
-			continue
-		}
-		require.Len(t, got, 1, "reducing a FIFO delay must release an initial waiting message")
-		originalDeadline := got[0].VisibleAt
-		require.Nil(t, handler.setQueueAttributes(q, map[string]string{"DelaySeconds": "600"}))
-		q.mu.Lock()
-		require.Equal(t, originalDeadline, q.inFlight[got[0].ReceiptHandle].VisibleAt, "a queue delay must not replace an in-flight visibility timeout")
-		q.mu.Unlock()
-		require.True(t, b.ExtendMessageVisibility(q, got[0].ReceiptHandle, -time.Second))
-		b.RequeueExpired(q)
-		require.Nil(t, handler.setQueueAttributes(q, map[string]string{"DelaySeconds": "600"}))
-		require.Len(t, b.ReceiveMessages(q, 1, 0), 1, "previously received work uses visibility, not initial queue delay")
-		require.Nil(t, handler.setQueueAttributes(q, map[string]string{"DelaySeconds": "0"}))
-		_, sendErr = b.SendQueueMessage(q, QueueMessageInput{Body: "new initial", MessageGroupID: "other"})
-		require.NoError(t, sendErr)
-		require.Nil(t, handler.setQueueAttributes(q, map[string]string{"DelaySeconds": "600"}))
-		require.Empty(t, b.ReceiveMessages(q, 1, 0), "increasing a FIFO delay must delay initial waiting messages")
-	}
+	})
 }
 
 func TestSQSQueryScalarAttributeNameAndIndexedPermissionActions(t *testing.T) {

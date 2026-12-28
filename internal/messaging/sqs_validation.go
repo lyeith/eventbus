@@ -2,19 +2,28 @@ package messaging
 
 import (
 	"encoding/json"
-	"math/big"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 )
 
-var queueNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+(?:\.fifo)?$`)
+const fifoSuffix = ".fifo"
+
+var queueNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 var attributeNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 var batchIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
 var numericAttributePattern = regexp.MustCompile(`^([+-]?)([0-9]+)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$`)
 var traceRootPattern = regexp.MustCompile(`^1-[0-9a-fA-F]{8}-[0-9a-fA-F]{24}$`)
 var traceParentPattern = regexp.MustCompile(`^[0-9a-fA-F]{16}$`)
+
+// SplitQueueName validates a native name, keeping the FIFO suffix separate
+// for callers that derive another name of the same queue type.
+func SplitQueueName(name string) (base, suffix string, valid bool) {
+	base = strings.TrimSuffix(name, fifoSuffix)
+	return base, name[len(base):], len(name) <= 80 && queueNamePattern.MatchString(base)
+}
 
 type sqsRedrivePolicy struct {
 	DeadLetterTargetARN string
@@ -150,7 +159,10 @@ func validateQueueCombination(attributes map[string]string) *sqsError {
 	}
 	return nil
 }
-func validateMessageInput(input QueueMessageInput) *sqsError {
+
+// prepareMessageInput validates the caller's values before copying and
+// normalizes the detached custom attributes used for sizing, MD5 and storage.
+func prepareMessageInput(input *QueueMessageInput) *sqsError {
 	if input.Body == "" {
 		return newSQSError("MissingParameter", "MessageBody is required")
 	}
@@ -168,40 +180,59 @@ func validateMessageInput(input QueueMessageInput) *sqsError {
 	if len(input.Attributes) > 10 {
 		return newSQSError("InvalidParameterValue", "At most 10 message attributes are supported")
 	}
+	var attributes map[string]MessageAttribute
+	if input.Attributes != nil {
+		attributes = make(map[string]MessageAttribute, len(input.Attributes))
+	}
 	for name, attribute := range input.Attributes {
-		if !attributeNamePattern.MatchString(name) || len(name) > 256 || strings.HasPrefix(strings.ToLower(name), "aws.") || strings.HasPrefix(strings.ToLower(name), "amazon.") || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") || strings.Contains(name, "..") {
+		if !validSQSAttributeName(name) {
 			return newSQSError("InvalidParameterValue", "Invalid message attribute name")
 		}
-		if err := validateMessageAttribute(attribute); err != nil {
+		if err := prepareMessageAttribute(&attribute); err != nil {
 			return err
 		}
+		attributes[name] = attribute
 	}
 	for name, attribute := range input.SystemAttributes {
 		if name != "AWSTraceHeader" || attribute.DataType != "String" || attribute.BinaryValue != nil || !validTraceHeader(attribute.StringValue) {
 			return newSQSError("InvalidParameterValue", "Only a valid String AWSTraceHeader system attribute is supported")
 		}
 	}
+	input.Attributes = attributes
 	return nil
 }
-func validateMessageAttribute(attribute MessageAttribute) *sqsError {
+
+func validSQSAttributeName(name string) bool {
+	if len(name) > 256 || !attributeNamePattern.MatchString(name) {
+		return false
+	}
+	lower := strings.ToLower(name)
+	return !strings.HasPrefix(lower, "aws.") && !strings.HasPrefix(lower, "amazon.") &&
+		!strings.HasPrefix(name, ".") && !strings.HasSuffix(name, ".") && !strings.Contains(name, "..")
+}
+
+func prepareMessageAttribute(attribute *MessageAttribute) *sqsError {
 	if len(attribute.DataType) == 0 || len(attribute.DataType) > 256 || !validSQSCharacters(attribute.DataType) {
 		return newSQSError("InvalidParameterValue", "Invalid message attribute data type")
 	}
-	datatype := strings.SplitN(attribute.DataType, ".", 2)[0]
+	datatype, _, _ := strings.Cut(attribute.DataType, ".")
 	switch datatype {
 	case "String", "Number":
 		if attribute.StringValue == "" || attribute.BinaryValue != nil || !validSQSCharacters(attribute.StringValue) {
 			return newSQSError("InvalidParameterValue", "Invalid string message attribute")
 		}
 		if datatype == "Number" {
-			if _, err := normalizeSQSNumber(attribute.StringValue); err != nil {
+			normalized, err := normalizeSQSNumber(attribute.StringValue)
+			if err != nil {
 				return err
 			}
+			attribute.StringValue = normalized
 		}
 	case "Binary":
 		if len(attribute.BinaryValue) == 0 || attribute.StringValue != "" {
 			return newSQSError("InvalidParameterValue", "Invalid binary message attribute")
 		}
+		attribute.BinaryValue = slices.Clone(attribute.BinaryValue)
 	default:
 		return newSQSError("InvalidParameterValue", "Unknown message attribute data type")
 	}
@@ -272,21 +303,16 @@ func normalizeSQSNumber(value string) (string, *sqsError) {
 	if digits == "" {
 		return "0", nil
 	}
-	for strings.HasSuffix(digits, "0") {
-		digits = strings.TrimSuffix(digits, "0")
-		exponent++
-	}
+	significant := strings.TrimRight(digits, "0")
+	exponent += len(digits) - len(significant)
+	digits = significant
 	if len(digits) > 38 {
 		return "", newSQSError("InvalidParameterValue", "Number attributes support 38 digits of precision")
 	}
-	rational, ok := new(big.Rat).SetString(value)
-	if !ok {
-		return "", newSQSError("InvalidParameterValue", "Invalid Number attribute")
-	}
-	rational.Abs(rational)
-	minimum, _ := new(big.Rat).SetString("1e-128")
-	maximum, _ := new(big.Rat).SetString("1e126")
-	if rational.Cmp(minimum) < 0 || rational.Cmp(maximum) > 0 {
+	// The first significant digit determines the magnitude. At the
+	// inclusive upper bound 1e126 only the exact power of ten fits.
+	magnitude := len(digits) - 1 + exponent
+	if magnitude < -128 || magnitude > 126 || (magnitude == 126 && digits != "1") {
 		return "", newSQSError("InvalidParameterValue", "Number attribute is outside the supported range")
 	}
 	if exponent >= 0 {

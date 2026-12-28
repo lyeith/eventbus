@@ -24,6 +24,12 @@ target by ID replaces its omitted input/retry options. Lists return detached
 snapshots and scoped opaque pagination tokens. Tokens belong to this service
 instance and cannot be reused across listings or after a restart.
 
+The typed service copies the whole target batch, including nested policies
+and transformer maps, before calling the target validator. A callback can
+reuse its caller's input without changing what is registered. A retry
+uses the original transformed bytes even if the previous invoker changed
+or retained its argument.
+
 Only registered Lambda functions in the local account and region are targets.
 Each rule supports five targets; each put/remove request supports ten entries.
 Targets support optional `RetryPolicy`: up to 185 retries and an event age of
@@ -100,8 +106,10 @@ failures through `FailedEntryCount`/`FailedEntries`; valid peers still apply.
 
 Disable, target removal and deletion fence later first admissions. A callback
 already crossing admission finishes before the mutation returns. Previously
-accepted occurrences retain their target/payload snapshots through retry; an
-accepted Lambda invocation can finish after rule changes.
+accepted occurrences retain their target and payload through retry. An
+accepted Lambda invocation can finish after rule changes. Rule writes check
+for cancellation under the registry lock before creating or changing a rule,
+including after waiting for an admission. Reads can proceed during that wait.
 
 The retained-owner source fence parks dormant due work without changing native
 rule state or canceling accepted work. Resume coalesces missed ticks rather than
@@ -109,7 +117,8 @@ creating a burst. Rate cadence is anchored at creation or `PutRule`; enabling
 resumes the next cadence rather than restarting the interval.
 
 Shutdown stops recurring intake and joins admission/retry callbacks before
-Lambda drains accepted work. If the shutdown budget expires, EventBus cancels
+Lambda drains accepted work. The first close owns this budget. Later calls
+wait for the same result. If the shutdown budget expires, EventBus cancels
 unaccepted API retry waits, joins actual callbacks and retains ownership
 uncertainty. Application cleanup remains the application's responsibility.
 

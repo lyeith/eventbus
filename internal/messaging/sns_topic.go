@@ -11,28 +11,61 @@ import (
 	"maps"
 	"net/mail"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lyeith/eventbus/internal/registration"
 )
 
+// A topic handle exposes only immutable identity. Publication, control,
+// replay and deletion all acquire the same registration.
 type Topic struct {
-	ARN, Name            string
+	arn, name string
+	entry     registration.Entry[Broker, topicState]
+}
+
+func (t *Topic) Name() string { return t.name }
+func (t *Topic) ARN() string  { return t.arn }
+
+func (b *Broker) lockTopic(handle *Topic) *topicState {
+	if handle == nil {
+		return nil
+	}
+	return handle.entry.Lock(b)
+}
+
+func (topic *topicState) unlock() { topic.entry.Unlock() }
+
+func (b *Broker) lockSubscription(handle *Topic, arn string) (*topicState, int) {
+	topic := b.lockTopic(handle)
+	if topic != nil {
+		for i, sub := range topic.Subscriptions {
+			if sub.ARN == arn {
+				return topic, i
+			}
+		}
+		topic.unlock()
+	}
+	return nil, -1
+}
+
+func snsRequiresConfirmation(protocol string) bool {
+	return isSNSHTTP(protocol) || protocol == "email" || protocol == "email-json"
+}
+
+type topicState struct {
+	*Topic
+	// Once installed, a subscription is immutable. Control operations
+	// replace it so publications can retain the selected routes.
 	Subscriptions        []*Subscription
 	Attributes, Tags     map[string]string
 	DataProtectionPolicy string
-	mu                   sync.RWMutex
-	// No Broker mutex or queue code acquires these ownership locks. State is
-	// snapshotted under mu, then released before capture or queue lookups.
-	controlMu            sync.Mutex
-	publishMu            sync.Mutex
 	sequence             uint64
-	dedup                map[string]snsDeduplication
-	dedupExpiry          time.Time
+	dedup                expiryMap[SNSPublishResult]
 	archive              []snsArchivedPublication
 	archiveBytes         int
 	deletedSubscriptions map[string]*Subscription
@@ -47,11 +80,6 @@ type Subscription struct {
 	TokenExpires                      time.Time
 	Paused                            bool
 	httpThrottle                      *snsHTTPThrottle
-}
-
-type snsDeduplication struct {
-	Result  SNSPublishResult
-	Expires time.Time
 }
 
 func (b *Broker) CreateTopic(name string) *Topic {
@@ -95,10 +123,12 @@ func (b *Broker) CreateTopicWithAttributes(name string, attributes, tags map[str
 	if topic := b.topics[arn]; topic != nil {
 		return topic, nil
 	}
-	topic := &Topic{ARN: arn, Name: name, Attributes: defaults, Tags: maps.Clone(tags), DataProtectionPolicy: protection, dedup: make(map[string]snsDeduplication)}
-	if topic.Tags == nil {
-		topic.Tags = make(map[string]string)
+	topic := &Topic{arn: arn, name: name}
+	state := &topicState{Topic: topic, Attributes: defaults, Tags: maps.Clone(tags), DataProtectionPolicy: protection}
+	if state.Tags == nil {
+		state.Tags = make(map[string]string)
 	}
+	topic.entry = registration.New(b, state)
 	b.topics[arn] = topic
 	return topic, nil
 }
@@ -232,24 +262,26 @@ func (b *Broker) ListTopics() []*Topic {
 		topics = append(topics, topic)
 	}
 	b.mu.RUnlock()
-	sort.Slice(topics, func(i, j int) bool { return topics[i].ARN < topics[j].ARN })
+	sort.Slice(topics, func(i, j int) bool { return topics[i].arn < topics[j].arn })
 	return topics
 }
-func (b *Broker) DeleteTopic(arn string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.topics[arn] == nil {
-		return false
+
+// Deletion is idempotent. Check the selected topic's archive policy before
+// releasing its name. Registry lookups never wait on a registration lock.
+func (b *Broker) deleteTopic(handle *Topic) *snsError {
+	topic := b.lockTopic(handle)
+	if topic == nil {
+		return nil
 	}
-	delete(b.topics, arn)
-	return true
+	defer topic.unlock()
+	if retention, _ := snsArchiveRetention(topic.Attributes["ArchivePolicy"]); retention > 0 {
+		return &snsError{400, "InvalidState", "Disable ArchivePolicy before deleting an archived topic"}
+	}
+	topic.entry.Retire(&b.mu, func() { delete(b.topics, topic.arn) })
+	return nil
 }
 
-func (b *Broker) topicAttributes(topic *Topic) map[string]string {
-	topic.publishMu.Lock()
-	defer topic.publishMu.Unlock()
-	topic.mu.RLock()
-	defer topic.mu.RUnlock()
+func (b *Broker) topicAttributes(topic *topicState) map[string]string {
 	attributes := maps.Clone(topic.Attributes)
 	retention, _ := snsArchiveRetention(attributes["ArchivePolicy"])
 	snsPruneArchive(topic, retention, time.Now())
@@ -264,7 +296,7 @@ func (b *Broker) topicAttributes(topic *Topic) map[string]string {
 			confirmed++
 		}
 	}
-	attributes["TopicArn"] = topic.ARN
+	attributes["TopicArn"] = topic.arn
 	attributes["Owner"] = b.accountID
 	attributes["SubscriptionsConfirmed"] = strconv.Itoa(confirmed)
 	attributes["SubscriptionsPending"] = strconv.Itoa(pending)
@@ -402,12 +434,99 @@ func validateSNSSubscriptionAttributes(attributes map[string]string, protocol, t
 	return filter, nil
 }
 
+func (topic *topicState) messageLimit() int {
+	size, _ := strconv.Atoi(topic.Attributes["MaximumMessageSize"])
+	return size
+}
+
+// Both changing a topic limit and adding an endpoint must leave the same
+// valid combination of message size, protocol and subscription count.
+func validateSNSTopicCapacity(limit, count int, protocol string) error {
+	if limit <= 262144 {
+		return nil
+	}
+	if count > 100 {
+		return snsInvalid("Large topics support at most 100 subscriptions")
+	}
+	if protocol != "sqs" && protocol != "lambda" && protocol != "firehose" {
+		return snsInvalid("Large topics support only SQS, Lambda or Firehose subscriptions")
+	}
+	return nil
+}
+
+// A restore is another admission. Check current policy and find any live
+// endpoint before creating a subscription or committing a saved one.
+func (topic *topicState) admitSubscription(protocol, endpoint string, attrs map[string]string) (*Subscription, *FilterPolicy, error) {
+	filter, err := validateSNSSubscriptionAttributes(attrs, protocol, topic.Attributes["DeliveryPolicy"])
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, existing := range topic.Subscriptions {
+		if existing.Protocol == protocol && existing.Endpoint == endpoint {
+			return existing, filter, nil
+		}
+	}
+	fifo := topic.Attributes["FifoTopic"] == "true"
+	if fifo && protocol != "sqs" {
+		return nil, nil, snsInvalid("FIFO topics support only SQS subscriptions")
+	}
+	if err := validateSNSTopicCapacity(topic.messageLimit(), len(topic.Subscriptions)+1, protocol); err != nil {
+		return nil, nil, err
+	}
+	if attrs["ReplayPolicy"] != "" && !fifo {
+		return nil, nil, snsInvalid("ReplayPolicy requires a FIFO topic")
+	}
+	return nil, filter, nil
+}
+
+func (s *Subscription) writableAttributes() map[string]string {
+	attrs := maps.Clone(s.Attributes)
+	delete(attrs, "ConfirmationWasAuthenticated")
+	delete(attrs, "ReplayStatus")
+	return attrs
+}
+
+func (topic *topicState) confirmSubscription(token string, authenticated bool) (string, error) {
+	now := time.Now()
+	position := slices.IndexFunc(topic.Subscriptions, func(sub *Subscription) bool {
+		return sub.Token == token && now.Before(sub.TokenExpires)
+	})
+	var selected Subscription
+	if position >= 0 {
+		selected = *topic.Subscriptions[position]
+	} else {
+		saved := topic.deletedSubscriptions[token]
+		if saved == nil || !now.Before(saved.TokenExpires) {
+			return "", snsInvalid("Invalid or expired subscription token")
+		}
+		existing, filter, err := topic.admitSubscription(saved.Protocol, saved.Endpoint, saved.writableAttributes())
+		if err != nil {
+			return "", err
+		}
+		if existing != nil {
+			return "", snsInvalid("The endpoint already has a subscription")
+		}
+		selected = *saved
+		selected.FilterPolicy = filter
+		delete(topic.deletedSubscriptions, token)
+	}
+	selected.Pending = false
+	selected.Attributes = maps.Clone(selected.Attributes)
+	selected.Attributes["ConfirmationWasAuthenticated"] = strconv.FormatBool(authenticated)
+	if position >= 0 {
+		topic.Subscriptions[position] = &selected
+	} else {
+		topic.Subscriptions = append(topic.Subscriptions, &selected)
+	}
+	return selected.ARN, nil
+}
+
 func (b *Broker) subscribeSNS(topicARN, protocol, endpoint string, attributes map[string]string, requestID string) (*Subscription, error) {
 	if !snsTopicARNValid(topicARN) {
 		return nil, snsInvalid("Invalid TopicArn")
 	}
-	topic := b.GetTopic(topicARN)
-	if topic == nil {
+	handle := b.GetTopic(topicARN)
+	if handle == nil {
 		return nil, snsNotFound("Topic does not exist")
 	}
 	if protocol == "firehose" && strings.HasSuffix(topicARN, ".fifo") {
@@ -429,56 +548,40 @@ func (b *Broker) subscribeSNS(topicARN, protocol, endpoint string, attributes ma
 	if normalized["FilterPolicyScope"] == "" {
 		normalized["FilterPolicyScope"] = "MessageAttributes"
 	}
-	topic.controlMu.Lock()
-	defer topic.controlMu.Unlock()
-	topic.mu.RLock()
-	topicPolicy := topic.Attributes["DeliveryPolicy"]
-	topic.mu.RUnlock()
-	filter, err := validateSNSSubscriptionAttributes(normalized, protocol, topicPolicy)
+	pending := snsRequiresConfirmation(protocol)
+	var route snsHTTPRoute
+	if pending {
+		route = b.snsHTTPRoute(protocol, endpoint)
+	}
+	topic := b.lockTopic(handle)
+	if topic == nil {
+		return nil, snsNotFound("Topic does not exist")
+	}
+	defer topic.unlock()
+	existing, filter, err := topic.admitSubscription(protocol, endpoint, normalized)
 	if err != nil {
 		return nil, err
 	}
-	topic.mu.RLock()
-	for _, existing := range topic.Subscriptions {
-		if existing.Protocol == protocol && existing.Endpoint == endpoint {
-			equal := existing.FilterPolicy.Equal(filter)
-			for name, value := range normalized {
-				if name != "FilterPolicy" && existing.Attributes[name] != value {
-					equal = false
-				}
-			}
-			snapshot := cloneSNSSubscription(existing)
-			topic.mu.RUnlock()
-			if !equal {
+	if existing != nil {
+		if !existing.FilterPolicy.Equal(filter) {
+			return nil, errSubscriptionAttributesDiffer
+		}
+		for name, value := range normalized {
+			if name != "FilterPolicy" && existing.Attributes[name] != value {
 				return nil, errSubscriptionAttributesDiffer
 			}
-			return snapshot, nil
 		}
+		return snsSubscriptionSnapshot(existing), nil
 	}
-	maxSize, _ := strconv.Atoi(topic.Attributes["MaximumMessageSize"])
-	fifo := topic.Attributes["FifoTopic"] == "true"
-	count := len(topic.Subscriptions)
-	topic.mu.RUnlock()
-	if fifo && protocol != "sqs" {
-		return nil, snsInvalid("FIFO topics support only SQS subscriptions")
-	}
-	if maxSize > 262144 && (protocol != "sqs" && protocol != "lambda" && protocol != "firehose" || count >= 100) {
-		return nil, snsInvalid("Topics larger than 256 KiB require at most 100 SQS, Lambda or Firehose subscriptions")
-	}
-	if normalized["ReplayPolicy"] != "" && !fifo {
-		return nil, snsInvalid("ReplayPolicy requires a FIFO topic")
-	}
-	httpDelivery := isSNSHTTP(protocol)
-	pending := httpDelivery || protocol == "email" || protocol == "email-json"
 	subscription := &Subscription{ARN: topicARN + ":" + uuid.NewString(), TopicARN: topicARN, Protocol: protocol, Endpoint: endpoint, Attributes: normalized, FilterPolicy: filter, Pending: pending}
-	if httpDelivery {
+	if isSNSHTTP(protocol) {
 		subscription.httpThrottle = &snsHTTPThrottle{}
 	}
 	var submitConfirmation func()
 	if pending {
 		subscription.Token = uuid.NewString()
 		subscription.TokenExpires = time.Now().Add(48 * time.Hour)
-		commit, cancel, err := b.prepareSNSConfirmation("Subscribe", requestID, "SubscriptionConfirmation", subscription, subscription.Token, topicPolicy)
+		commit, cancel, err := b.prepareSNSConfirmation("Subscribe", requestID, "SubscriptionConfirmation", subscription, subscription.Token, topic.Attributes["DeliveryPolicy"], route)
 		if err != nil {
 			return nil, err
 		}
@@ -486,8 +589,6 @@ func (b *Broker) subscribeSNS(topicARN, protocol, endpoint string, attributes ma
 		submitConfirmation = commit
 	}
 	if policy := normalized["ReplayPolicy"]; policy != "" {
-		topic.publishMu.Lock()
-		defer topic.publishMu.Unlock()
 		if err := b.snsReplay(topic, subscription, policy, "Subscribe", requestID); err != nil {
 			return nil, err
 		}
@@ -495,54 +596,46 @@ func (b *Broker) subscribeSNS(topicARN, protocol, endpoint string, attributes ma
 		subscription.Paused = !end.IsZero()
 		subscription.Attributes["ReplayStatus"] = "Completed"
 	}
-	topic.mu.Lock()
 	topic.Subscriptions = append(topic.Subscriptions, subscription)
-	snapshot := cloneSNSSubscription(subscription)
-	topic.mu.Unlock()
+	snapshot := snsSubscriptionSnapshot(subscription)
 	if submitConfirmation != nil {
 		submitConfirmation()
 	}
 	return snapshot, nil
 }
 
-func cloneSNSSubscription(subscription *Subscription) *Subscription {
+func snsSubscriptionSnapshot(subscription *Subscription) *Subscription {
 	copy := *subscription
 	copy.Attributes = maps.Clone(subscription.Attributes)
+	if subscription.FilterPolicy != nil {
+		// The compiled tree is immutable. The public policy and its
+		// string-only representation belong to the caller.
+		policy := *subscription.FilterPolicy
+		policy.Attributes = maps.Clone(policy.Attributes)
+		for name, values := range policy.Attributes {
+			policy.Attributes[name] = slices.Clone(values)
+		}
+		copy.FilterPolicy = &policy
+	}
 	return &copy
 }
 
 func (b *Broker) ListSubscriptionsByTopic(topicARN string) ([]*Subscription, error) {
-	topic := b.GetTopic(topicARN)
+	return b.listSubscriptions(b.GetTopic(topicARN))
+}
+
+func (b *Broker) listSubscriptions(handle *Topic) ([]*Subscription, error) {
+	topic := b.lockTopic(handle)
 	if topic == nil {
 		return nil, snsNotFound("Topic does not exist")
 	}
-	topic.mu.RLock()
-	defer topic.mu.RUnlock()
 	subscriptions := make([]*Subscription, len(topic.Subscriptions))
 	for index, subscription := range topic.Subscriptions {
-		subscriptions[index] = cloneSNSSubscription(subscription)
+		subscriptions[index] = snsSubscriptionSnapshot(subscription)
 	}
+	topic.unlock()
 	sort.Slice(subscriptions, func(i, j int) bool { return subscriptions[i].ARN < subscriptions[j].ARN })
 	return subscriptions, nil
-}
-
-func (b *Broker) findSNSSubscription(arn string) (*Topic, *Subscription) {
-	position := strings.LastIndex(arn, ":")
-	if position < 0 {
-		return nil, nil
-	}
-	topic := b.GetTopic(arn[:position])
-	if topic == nil {
-		return nil, nil
-	}
-	topic.mu.RLock()
-	defer topic.mu.RUnlock()
-	for _, subscription := range topic.Subscriptions {
-		if subscription.ARN == arn {
-			return topic, cloneSNSSubscription(subscription)
-		}
-	}
-	return nil, nil
 }
 
 func (b *Broker) Publish(topicARN, message string, attributes map[string]MessageAttribute) (string, error) {
@@ -570,86 +663,145 @@ func (b *Broker) PublishSNS(input SNSPublishInput) (SNSPublishResult, error) {
 	if input.TargetARN != "" && snsTopicARNValid(input.TargetARN) {
 		input.TopicARN, input.TargetARN = input.TargetARN, ""
 	}
-	maxSize := 262144
-	var topic *Topic
 	if input.TopicARN != "" {
 		if !snsTopicARNValid(input.TopicARN) {
 			return SNSPublishResult{}, snsInvalid("Invalid TopicArn")
 		}
-		topic = b.GetTopic(input.TopicARN)
-		if topic == nil {
-			return SNSPublishResult{}, snsNotFound("Topic does not exist")
+		entries := []snsPublishEntry{{input: input}}
+		if err := b.publishTopic(b.GetTopic(input.TopicARN), entries); err != nil {
+			return SNSPublishResult{}, err
 		}
-		topic.mu.RLock()
-		maxSize, _ = strconv.Atoi(topic.Attributes["MaximumMessageSize"])
-		topic.mu.RUnlock()
+		return entries[0].result, entries[0].err
 	}
-	if err := validateSNSPublish(input, maxSize); err != nil {
+	if err := validateSNSPublish(input, 262144); err != nil {
 		return SNSPublishResult{}, err
+	}
+	if input.MessageGroupID != "" || input.MessageDeduplicationID != "" {
+		return SNSPublishResult{}, snsInvalid("FIFO parameters require a topic")
 	}
 	if input.PhoneNumber != "" {
-		if input.MessageGroupID != "" || input.MessageDeduplicationID != "" {
-			return SNSPublishResult{}, snsInvalid("FIFO parameters require a topic")
-		}
 		return b.publishSMS(input)
 	}
-	if input.TargetARN != "" {
-		if input.MessageGroupID != "" || input.MessageDeduplicationID != "" {
-			return SNSPublishResult{}, snsInvalid("FIFO parameters require a topic")
+	return b.publishMobile(input)
+}
+
+// PublishBatch requires a nonempty ID even for a one-entry batch.
+// Keep each ID with the input and outcome it identifies.
+type snsPublishEntry struct {
+	batchID string
+	input   SNSPublishInput
+	result  SNSPublishResult
+	err     error
+}
+
+// A standard publication needs immutable routes and a live handle for
+// committing intent. Only FIFO publications mutate topic state. They can
+// target only SQS and retain the registration through ordered submission.
+type snsPublishTarget struct {
+	handle         *Topic
+	subscriptions  []*Subscription
+	deliveryPolicy string
+	limit          int
+	fifo           *topicState
+}
+
+func (b *Broker) publishTopic(handle *Topic, entries []snsPublishEntry) error {
+	if len(entries) == 0 {
+		return &snsError{400, "EmptyBatchRequest", "PublishBatch requires entries"}
+	}
+	topic := b.lockTopic(handle)
+	if topic == nil {
+		return snsNotFound("Topic does not exist")
+	}
+	target := snsPublishTarget{
+		handle: handle, limit: topic.messageLimit(),
+		subscriptions: topic.Subscriptions, deliveryPolicy: topic.Attributes["DeliveryPolicy"],
+	}
+	if topic.Attributes["FifoTopic"] == "true" {
+		target.fifo = topic
+		defer topic.unlock()
+	} else {
+		target.subscriptions = slices.Clone(target.subscriptions)
+		topic.unlock()
+	}
+	if entries[0].batchID != "" {
+		total := 0
+		for i := range entries {
+			total += snsMessageSize(entries[i].input)
 		}
-		return b.publishMobile(input)
+		if total > target.limit {
+			return &snsError{400, "BatchRequestTooLong", fmt.Sprintf("Batch payload exceeds %d bytes", target.limit)}
+		}
 	}
-	topic.publishMu.Lock()
-	defer topic.publishMu.Unlock()
-	topic.mu.RLock()
-	attributes := maps.Clone(topic.Attributes)
-	subscriptions := make([]*Subscription, len(topic.Subscriptions))
-	for index, subscription := range topic.Subscriptions {
-		subscriptions[index] = cloneSNSSubscription(subscription)
+	for i := range entries {
+		entry := &entries[i]
+		entry.result, entry.err = b.publishEntry(target, entry.input)
 	}
-	topic.mu.RUnlock()
-	fifo := attributes["FifoTopic"] == "true"
-	currentMax, _ := strconv.Atoi(attributes["MaximumMessageSize"])
-	if err := validateSNSPublish(input, currentMax); err != nil {
+	return nil
+}
+
+// A standard-topic integration may read, update or retire the topic during
+// planning. Commit against the selected instance, never a fresh ARN lookup.
+func (b *Broker) captureTopicIntent(target snsPublishTarget, record SNSCaptureRecord) error {
+	if target.fifo == nil {
+		topic := b.lockTopic(target.handle)
+		if topic == nil {
+			return snsNotFound("Topic does not exist")
+		}
+		defer topic.unlock()
+	}
+	if err := b.CaptureSNS(record); err != nil {
+		return snsInternal("Unable to capture publication")
+	}
+	return nil
+}
+
+func (b *Broker) publishEntry(target snsPublishTarget, input SNSPublishInput) (SNSPublishResult, error) {
+	if input.TargetARN != "" || input.PhoneNumber != "" {
+		return SNSPublishResult{}, snsInvalid("Exactly one of TopicArn, TargetArn or PhoneNumber is required")
+	}
+	input.TopicARN = target.handle.arn
+	if err := validateSNSPublish(input, target.limit); err != nil {
 		return SNSPublishResult{}, err
 	}
-	if fifo && input.MessageGroupID == "" {
-		return SNSPublishResult{}, snsInvalid("FIFO publications require MessageGroupId")
-	}
-	if !fifo && input.MessageDeduplicationID != "" {
+	if target.fifo == nil && input.MessageDeduplicationID != "" {
 		return SNSPublishResult{}, snsInvalid("MessageDeduplicationId requires a FIFO topic")
 	}
 	dedupID := input.MessageDeduplicationID
-	if fifo && dedupID == "" {
-		if attributes["ContentBasedDeduplication"] != "true" {
-			return SNSPublishResult{}, snsInvalid("FIFO publications require MessageDeduplicationId or ContentBasedDeduplication")
-		}
-		hash := sha256.Sum256([]byte(input.Message))
-		dedupID = hex.EncodeToString(hash[:])
-	}
-	key := dedupID
-	if fifo && attributes["FifoThroughputScope"] == "MessageGroup" {
-		key = input.MessageGroupID + "\x00" + dedupID
-	}
+	var key string
+	var retention int
 	now := time.Now()
-	retention, _ := snsArchiveRetention(attributes["ArchivePolicy"])
-	pruneDedupEntries(topic.dedup, &topic.dedupExpiry, now, func(entry snsDeduplication) time.Time { return entry.Expires })
-	if fifo {
-		if previous, exists := topic.dedup[key]; exists {
-			if err := b.CaptureSNS(snsCapturePublication(input, previous.Result, []SNSCaptureDelivery{}, map[string]any{"deduplicated": true})); err != nil {
-				return SNSPublishResult{}, snsInternal("Unable to capture publication")
-			}
-			return previous.Result, nil
+	var result SNSPublishResult
+	if topic := target.fifo; topic != nil {
+		if input.MessageGroupID == "" {
+			return SNSPublishResult{}, snsInvalid("FIFO publications require MessageGroupId")
 		}
-	}
-	result := SNSPublishResult{MessageID: uuid.NewString()}
-	if err := snsPrepareArchive(topic, input, retention, now); err != nil {
-		return SNSPublishResult{}, err
-	}
-	if fifo {
+		if dedupID == "" {
+			if topic.Attributes["ContentBasedDeduplication"] != "true" {
+				return SNSPublishResult{}, snsInvalid("FIFO publications require MessageDeduplicationId or ContentBasedDeduplication")
+			}
+			hash := sha256.Sum256([]byte(input.Message))
+			dedupID = hex.EncodeToString(hash[:])
+		}
+		key = dedupID
+		if topic.Attributes["FifoThroughputScope"] == "MessageGroup" {
+			key = input.MessageGroupID + "\x00" + dedupID
+		}
+		topic.dedup.prune(now)
+		if previous, exists := topic.dedup.get(key, now); exists {
+			if err := b.captureTopicIntent(target, snsCapturePublication(input, previous, []SNSCaptureDelivery{}, map[string]any{"deduplicated": true})); err != nil {
+				return SNSPublishResult{}, err
+			}
+			return previous, nil
+		}
+		retention, _ = snsArchiveRetention(topic.Attributes["ArchivePolicy"])
+		if err := snsPrepareArchive(topic, input, retention, now); err != nil {
+			return SNSPublishResult{}, err
+		}
 		result.SequenceNumber = strconv.FormatUint(topic.sequence+1, 10)
 	}
-	plans, deliveries := b.snsPlanDeliveries(input, result, subscriptions, attributes, now, false)
+	result.MessageID = uuid.NewString()
+	plans, deliveries := b.snsPlanDeliveries(input, result, target.subscriptions, target.deliveryPolicy, now, false)
 	var owner *snsRetryOwner
 	tasks := snsDeliveryTasks(input, result, plans, dedupID)
 	if len(tasks) != 0 {
@@ -658,20 +810,18 @@ func (b *Broker) PublishSNS(input SNSPublishInput) (SNSPublishResult, error) {
 			return SNSPublishResult{}, err
 		}
 	}
-	if err := b.CaptureSNS(snsCapturePublication(input, result, deliveries, nil)); err != nil {
+	if err := b.captureTopicIntent(target, snsCapturePublication(input, result, deliveries, nil)); err != nil {
 		if owner != nil {
 			owner.abandon(tasks)
 		}
-		return SNSPublishResult{}, snsInternal("Unable to capture publication")
+		return SNSPublishResult{}, err
 	}
-	if fifo {
+	if topic := target.fifo; topic != nil {
 		topic.sequence++
-		expiry := now.Add(5 * time.Minute)
-		topic.dedup[key] = snsDeduplication{result, expiry}
-		lowerDedupExpiry(&topic.dedupExpiry, expiry)
-	}
-	if retention > 0 {
-		snsCommitArchive(topic, input, result, now)
+		topic.dedup.put(key, result, now.Add(5*time.Minute))
+		if retention > 0 {
+			snsCommitArchive(topic, input, result, now)
+		}
 	}
 	if owner != nil && owner.send(tasks) != nil {
 		// The publication is already accepted. Reporting a retryable refusal

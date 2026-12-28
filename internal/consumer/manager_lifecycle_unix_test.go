@@ -32,7 +32,7 @@ func consumerOwnershipFailureFixture(t *testing.T, exitCode int) {
 	peerQueue := broker.CreateQueue("peer", 0, 0)
 	dlq := broker.CreateQueue("fault-dlq", 0, 0)
 	for _, queue := range []*messaging.Queue{faultQueue, peerQueue} {
-		_, err := broker.SendQueueMessage(queue, messaging.QueueMessageInput{Body: queue.Name})
+		_, err := broker.SendQueueMessage(queue, messaging.QueueMessageInput{Body: queue.Name()})
 		require.NoError(t, err)
 	}
 	directory := t.TempDir()
@@ -69,8 +69,8 @@ func consumerOwnershipFailureFixture(t *testing.T, exitCode int) {
 		_ = manager.Wait(joined)
 	})
 	manager.Start(ctx, []ConsumerEntry{
-		{Name: "fault", Queue: faultQueue.Name, DeadLetterQueue: dlq.Name, MaxReceiveCount: 1, Type: "go", Handler: faultHandler, BatchSize: 1, TimeoutSeconds: 10, Env: map[string]string{"PEER_MARKER": peerMarker, "FAULT_MARKER": faultMarker}},
-		{Name: "peer", Queue: peerQueue.Name, MaxReceiveCount: 3, Type: "go", Handler: peerHandler, BatchSize: 1, TimeoutSeconds: 10, Env: map[string]string{"PEER_MARKER": peerMarker}},
+		{Name: "fault", Queue: faultQueue.Name(), DeadLetterQueue: dlq.Name(), MaxReceiveCount: 1, Type: "go", Handler: faultHandler, BatchSize: 1, TimeoutSeconds: 10, Env: map[string]string{"PEER_MARKER": peerMarker, "FAULT_MARKER": faultMarker}},
+		{Name: "peer", Queue: peerQueue.Name(), MaxReceiveCount: 3, Type: "go", Handler: peerHandler, BatchSize: 1, TimeoutSeconds: 10, Env: map[string]string{"PEER_MARKER": peerMarker}},
 	})
 	var faultCommand, peerCommand *exec.Cmd
 	select {
@@ -109,7 +109,7 @@ func consumerOwnershipFailureFixture(t *testing.T, exitCode int) {
 
 	lateMarker, lateHandler := filepath.Join(directory, "late.started"), filepath.Join(directory, "late")
 	require.NoError(t, os.WriteFile(lateHandler, []byte("#!/bin/sh\nprintf started > \"$LATE_MARKER\"\nprintf '{}\\n'\n"), 0700))
-	late := ConsumerEntry{Name: "late", Queue: peerQueue.Name, Type: "go", Handler: lateHandler, BatchSize: 1, TimeoutSeconds: 10, Env: map[string]string{"LATE_MARKER": lateMarker}}
+	late := ConsumerEntry{Name: "late", Queue: peerQueue.Name(), Type: "go", Handler: lateHandler, BatchSize: 1, TimeoutSeconds: 10, Env: map[string]string{"LATE_MARKER": lateMarker}}
 	manager.Start(t.Context(), []ConsumerEntry{late})
 	_, err := manager.invokeHandlerResult(t.Context(), late, buildLambdaEvent(nil))
 	require.ErrorIs(t, err, exec.ErrWaitDelay, "both poller admission and direct process launch remain fenced")
@@ -168,7 +168,7 @@ func TestConsumerBusinessFailurePreservesRetryAndOtherExecution(t *testing.T) {
 	broker := &consumerSettlementBroker{Broker: messaging.NewBroker("us-east-1", "000000000000", 0), retry: make(chan struct{}), success: make(chan struct{})}
 	failed, successful := broker.CreateQueue("business-failed", 0, 0), broker.CreateQueue("business-success", 0, 0)
 	for _, queue := range []*messaging.Queue{failed, successful} {
-		_, err := broker.SendQueueMessage(queue, messaging.QueueMessageInput{Body: queue.Name})
+		_, err := broker.SendQueueMessage(queue, messaging.QueueMessageInput{Body: queue.Name()})
 		require.NoError(t, err)
 	}
 	directory := t.TempDir()
@@ -184,8 +184,8 @@ func TestConsumerBusinessFailurePreservesRetryAndOtherExecution(t *testing.T) {
 		_ = manager.Wait(joined)
 	})
 	manager.Start(ctx, []ConsumerEntry{
-		{Name: "failed", Queue: failed.Name, MaxReceiveCount: 3, Type: "go", Handler: failHandler, BatchSize: 1, TimeoutSeconds: 10},
-		{Name: "successful", Queue: successful.Name, MaxReceiveCount: 3, Type: "go", Handler: successHandler, BatchSize: 1, TimeoutSeconds: 10},
+		{Name: "failed", Queue: failed.Name(), MaxReceiveCount: 3, Type: "go", Handler: failHandler, BatchSize: 1, TimeoutSeconds: 10},
+		{Name: "successful", Queue: successful.Name(), MaxReceiveCount: 3, Type: "go", Handler: successHandler, BatchSize: 1, TimeoutSeconds: 10},
 	})
 	for _, done := range []chan struct{}{broker.retry, broker.success} {
 		select {

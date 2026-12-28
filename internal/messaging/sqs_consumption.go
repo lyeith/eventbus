@@ -18,25 +18,38 @@ type BoundQueueInfo struct {
 var ErrQueueUnavailable = errors.New("owned queue is unavailable")
 
 func (b *Broker) QueueInfo(queue *Queue) (BoundQueueInfo, error) {
-	if queue == nil || b.GetQueueByARN(queue.ARN) != queue {
+	q := b.lockQueue(queue)
+	if q == nil {
 		return BoundQueueInfo{}, ErrQueueUnavailable
 	}
-	queue.mu.Lock()
-	defer queue.mu.Unlock()
-	if queue.deleted {
-		return BoundQueueInfo{}, ErrQueueUnavailable
-	}
-	return BoundQueueInfo{ARN: queue.ARN, VisibilityTimeout: queue.VisibilityTimeout}, nil
+	defer q.unlock()
+	return BoundQueueInfo{ARN: q.arn, VisibilityTimeout: q.visibilityTimeout}, nil
 }
 
 // ReceiveMessagesContext uses the same native SQS lease/redrive implementation
 // as HTTP. The supplied queue handle must belong to this broker and is never
 // resolved again by name/ARN after deletion or recreation.
 func (b *Broker) ReceiveMessagesContext(ctx context.Context, queue *Queue, max int, wait time.Duration) ([]*Message, error) {
-	if err := b.validateBoundReceive(ctx, queue, max, wait); err != nil {
+	return b.receiveBoundMessages(ctx, queue, max, wait, nil)
+}
+
+// ReceiveConsumerBatchContext grants the handler budget when issuing receipts,
+// even when the queue default would make the messages immediately visible.
+func (b *Broker) ReceiveConsumerBatchContext(ctx context.Context, queue *Queue, max int, wait, visibility time.Duration) ([]*Message, error) {
+	if visibility <= 0 {
+		return nil, errors.New("consumer visibility must be positive")
+	}
+	return b.receiveBoundMessages(ctx, queue, max, wait, &visibility)
+}
+
+func (b *Broker) receiveBoundMessages(ctx context.Context, queue *Queue, max int, wait time.Duration, visibility *time.Duration) ([]*Message, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	messages, failure := b.receiveSQS(ctx, queue, max, wait, nil, "")
+	if max < 1 || max > maxSQSReceiveCount || wait < 0 || wait > maxWaitTime {
+		return nil, errors.New("invalid SQS receive bounds")
+	}
+	messages, failure := b.receiveSQS(ctx, queue, max, wait, visibility, "")
 	if failure != nil {
 		return nil, ErrQueueUnavailable
 	}
@@ -44,19 +57,6 @@ func (b *Broker) ReceiveMessagesContext(ctx context.Context, queue *Queue, max i
 		return nil, ctx.Err()
 	}
 	return messages, nil
-}
-
-func (b *Broker) validateBoundReceive(ctx context.Context, queue *Queue, max int, wait time.Duration) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if _, err := b.QueueInfo(queue); err != nil {
-		return err
-	}
-	if max < 1 || max > maxSQSReceiveCount || wait < 0 || wait > maxWaitTime {
-		return errors.New("invalid SQS receive bounds")
-	}
-	return nil
 }
 
 const (
@@ -99,8 +99,17 @@ func (b *Broker) ReceiveSQSLambdaMappingBatchContext(ctx context.Context, queue 
 	if err := ctx.Err(); err != nil {
 		return batch, err
 	}
-	if _, err := b.QueueInfo(queue); err != nil {
-		return batch, err
+	var receiveOptions sqsReceiveOptions
+	if options.OwnedOnly {
+		q := b.lockQueue(queue)
+		if q == nil {
+			return batch, ErrQueueUnavailable
+		}
+		// Without an observer, retained receives use ordinary native maintenance.
+		receiveOptions.ownedOnly = q.devCustody != nil
+		q.unlock()
+	} else if queue == nil {
+		return batch, ErrQueueUnavailable
 	}
 	if options.MaxRecords < 1 || options.MaxRecords > maxSQSLambdaBatchRecords ||
 		options.Window < 0 || options.Window > maxSQSLambdaBatchWindow || options.InvocationTimeout < 0 ||
@@ -110,7 +119,7 @@ func (b *Broker) ReceiveSQSLambdaMappingBatchContext(ctx context.Context, queue 
 	}
 	used := len(sqsevent.EmptyBatchPayload)
 	var encoded [][]byte
-	region := sqsRegionFromARN(queue.ARN)
+	region := sqsRegionFromARN(queue.arn)
 	var admissionErr error
 	var deadline time.Time
 	payloadLimited := false
@@ -119,7 +128,7 @@ func (b *Broker) ReceiveSQSLambdaMappingBatchContext(ctx context.Context, queue 
 		if ctx.Err() != nil || fillingWindow && !time.Now().Before(deadline) {
 			return sqsReceiveSkip
 		}
-		record := buildSQSLambdaRecord(candidate, queue.ARN, region)
+		record := buildSQSLambdaRecord(candidate, queue.arn, region)
 		if options.Match != nil && !options.Match(record) {
 			if ctx.Err() != nil || fillingWindow && !time.Now().Before(deadline) {
 				return sqsReceiveSkip
@@ -161,7 +170,6 @@ func (b *Broker) ReceiveSQSLambdaMappingBatchContext(ctx context.Context, queue 
 		return sqsReceiveLease
 	}
 
-	receiveOptions := sqsReceiveOptions{ownedOnly: options.OwnedOnly && queue.devCustody != nil}
 	wait := options.Wait
 	for {
 		selected, failure := b.receiveSQSWithOwnership(ctx, queue, options.MaxRecords-len(batch.Records), wait, nil, "", admit, receiveOptions)

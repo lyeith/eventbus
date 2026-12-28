@@ -23,6 +23,8 @@ import (
 
 // A real child process implements either the command response channel or native
 // Runtime API. It records writes before blocking/exiting, without emulator hooks.
+// Every fixture publishes its completed PID by rename because the parent
+// reads it as soon as the started marker exists.
 func TestWorkerCrashProcess(t *testing.T) {
 	mode := os.Getenv("EVENTBUS_CRASH_FIXTURE")
 	if mode == "" {
@@ -48,7 +50,7 @@ func TestWorkerCrashProcess(t *testing.T) {
 	}
 	_ = json.Unmarshal(payload, &event)
 	path := filepath.Join(os.Getenv("DIRECTORY"), event.Label)
-	_ = os.WriteFile(path+"-started", []byte(strconv.Itoa(os.Getpid())), 0600)
+	publishFixtureMarker(t, path+"-started", []byte(strconv.Itoa(os.Getpid())))
 	if event.Exit {
 		os.Exit(23)
 	}
@@ -85,9 +87,9 @@ func crashLifecycleFunction(t *testing.T, runtime, directory string) Function {
 	}
 	command := "node"
 	filename := "crash.mjs"
-	source := `import fs from 'node:fs'; export async function handler(event,context) {
+	source := nodeMarkerSource + `export async function handler(event,context) {
  const path=process.env.DIRECTORY+'/'+event.Label;
- fs.writeFileSync(path+'-started',String(process.pid));
+ publishMarker(path+'-started', process.pid);
  if(event.Exit) process.exit(23);
  while(event.Wait && !fs.existsSync(path+'-release')) await new Promise(r=>setTimeout(r,2));
  fs.writeFileSync(path+'-done',context.awsRequestId);
@@ -99,7 +101,8 @@ func crashLifecycleFunction(t *testing.T, runtime, directory string) Function {
 		source = `import os,time
 def handler(event,context):
  path=os.environ['DIRECTORY']+'/'+event['Label']
- with open(path+'-started','w') as f: f.write(str(os.getpid()))
+ with open(path+'-started.tmp','w') as f: f.write(str(os.getpid()))
+ os.replace(path+'-started.tmp',path+'-started')
  if event.get('Exit'): os._exit(23)
  while event.get('Wait') and not os.path.exists(path+'-release'): time.sleep(.002)
  with open(path+'-done','w') as f: f.write(context.aws_request_id)

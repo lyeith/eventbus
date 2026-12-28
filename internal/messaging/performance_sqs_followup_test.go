@@ -23,7 +23,7 @@ func TestPerformanceSQSFollowupSendExpiryDelete(t *testing.T) {
 		t.Run(fmt.Sprint(depth), func(t *testing.T) {
 			broker := NewBroker("us-east-1", "123456789012", 0)
 			queue := queuePerformanceRegressionFixture(t, broker, "followup.fifo")
-			t.Cleanup(func() { broker.DeleteQueue(queue.Name) })
+			t.Cleanup(func() { broker.DeleteQueue(queue) })
 			setup := time.Now()
 			for index := range depth {
 				performanceSendQueue(t, broker, queue, index, 100)
@@ -106,32 +106,32 @@ func TestPerformanceSQSFollowupSendExpiryDelete(t *testing.T) {
 			// then expire its test timestamps. No payload/lease is synthesized.
 			// A fresh queue also exercises conservative unknown expiry bounds.
 			expiryQueue := queuePerformanceRegressionFixture(t, broker, "followup-expiry.fifo")
-			t.Cleanup(func() { broker.DeleteQueue(expiryQueue.Name) })
+			t.Cleanup(func() { broker.DeleteQueue(expiryQueue) })
 			expired := time.Now().Add(-time.Second)
-			queue.mu.Lock()
-			history := make(map[string]sqsDedupEntry, len(queue.dedup))
-			for key, entry := range queue.dedup {
-				entry.Expires = expired
+			state := lockTestQueue(t, broker, queue)
+			history := make(map[string]expiring[sqsDedupEntry], len(state.dedup.entries))
+			for key, entry := range state.dedup.entries {
+				entry.expires = expired
 				history[key] = entry
 			}
-			queue.mu.Unlock()
-			expiryQueue.mu.Lock()
-			expiryQueue.dedup = history
-			expiryQueue.mu.Unlock()
+			state.unlock()
+			expiryState := lockTestQueue(t, broker, expiryQueue)
+			expiryState.dedup.entries = history
+			expiryState.unlock()
 			started := time.Now()
 			_, err := broker.SendQueueMessage(expiryQueue, performanceQueueInput(next, 100))
 			dedupExpiryMS := performanceMessagingMS(started)
 			require.NoError(t, err)
-			expiryQueue.mu.Lock()
-			remainingDedup := len(expiryQueue.dedup)
-			expiryQueue.mu.Unlock()
+			expiryState = lockTestQueue(t, broker, expiryQueue)
+			remainingDedup := len(expiryState.dedup.entries)
+			expiryState.unlock()
 			require.Equal(t, 1, remainingDedup)
 			testperf.Report(t, name, "dedup_expiry_send_ms", []float64{dedupExpiryMS})
-			queue.mu.Lock()
-			for _, message := range queue.messages {
-				message.SentTimestamp = time.Now().Add(-queue.RetentionPeriod - time.Second)
+			state = lockTestQueue(t, broker, queue)
+			for _, message := range state.messages {
+				message.SentTimestamp = time.Now().Add(-state.retentionPeriod - time.Second)
 			}
-			queue.mu.Unlock()
+			state.unlock()
 			started = time.Now()
 			requeued := broker.RequeueExpired(queue)
 			retentionMS := performanceMessagingMS(started)
@@ -149,7 +149,7 @@ func TestPerformanceSQSFollowupBinaryProjection(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			broker := NewBroker("us-east-1", "123456789012", 0)
 			queue := queuePerformanceRegressionFixture(t, broker, "followup-binary")
-			t.Cleanup(func() { broker.DeleteQueue(queue.Name) })
+			t.Cleanup(func() { broker.DeleteQueue(queue) })
 			binary := bytes.Repeat([]byte{0, 1, 255}, 64*1024/3)
 			var wallMS, allocationBytes, allocationCount []float64
 			for sample := range performanceMessagingSamples {
@@ -171,7 +171,7 @@ func TestPerformanceSQSFollowupBinaryProjection(t *testing.T) {
 					var messages []*Message
 					messages, err = broker.ReceiveMessagesContext(context.Background(), queue, 10, 0)
 					if err == nil {
-						event = BuildSQSLambdaEvent(messages, queue.ARN)
+						event = BuildSQSLambdaEvent(messages, queue.arn)
 					}
 					payload, marshalErr = json.Marshal(event)
 				} else {
@@ -198,9 +198,9 @@ func TestPerformanceSQSFollowupBinaryProjection(t *testing.T) {
 					require.Equal(t, "1", record.Attributes["ApproximateReceiveCount"])
 					require.Equal(t, binary, record.MessageAttributes["binary"].BinaryValue)
 					record.MessageAttributes["binary"].BinaryValue[0] = 42
-					queue.mu.Lock()
-					original := queue.inFlight[record.ReceiptHandle].Attributes["binary"].BinaryValue[0]
-					queue.mu.Unlock()
+					state := lockTestQueue(t, broker, queue)
+					original := state.inFlight[record.ReceiptHandle].Attributes["binary"].BinaryValue[0]
+					state.unlock()
 					require.Zero(t, original, "wire binary snapshots must not alias native queue state")
 					require.True(t, broker.DeleteMessage(queue, record.ReceiptHandle))
 				}

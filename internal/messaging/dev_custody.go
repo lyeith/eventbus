@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lyeith/eventbus/internal/devactivity"
@@ -12,16 +13,17 @@ import (
 
 // Development custody accounts for accepted native messages while an enabled
 // Lambda mapping can execute them. It owns no receive, retry or redrive policy.
-// Broker.mu protects construction; Queue.mu protects registrations and leases.
+// Broker.mu protects construction. The queue lock protects registrations and leases.
 type devBrokerCustody struct {
-	activity devactivity.Activity
-	created  bool
+	activity    devactivity.Activity
+	created     bool
+	interrupted atomic.Bool
 }
 
 type devQueueCustody struct {
-	activity      devactivity.Activity
+	*devBrokerCustody
 	registrations int
-	messages      map[string]func(error)
+	messages      map[string]*devactivity.Lease
 }
 
 // SetDevActivity configures an optional observer before any queue exists. The
@@ -44,7 +46,33 @@ func newDevQueueCustodyLocked(b *Broker) *devQueueCustody {
 	if b.devCustody.activity == nil {
 		return nil
 	}
-	return &devQueueCustody{activity: b.devCustody.activity, messages: make(map[string]func(error))}
+	return &devQueueCustody{devBrokerCustody: b.devCustody, messages: make(map[string]*devactivity.Lease)}
+}
+
+// An interrupted observer must not stop native settlement or prevent release
+// of sibling messages. Keep the failure even after the queue is deleted.
+func (owner *devBrokerCustody) release(lease *devactivity.Lease) {
+	if lease.Join(nil) != nil {
+		owner.interrupted.Store(true)
+	}
+}
+
+// DevEvidence exposes ownership failures without waiting for pending work
+// or creating a delivery owner during inspection.
+func (b *Broker) DevEvidence() error {
+	b.mu.RLock()
+	custody, deliveries := b.devCustody, b.snsRetry
+	b.mu.RUnlock()
+	var result error
+	if custody != nil && custody.interrupted.Load() {
+		result = errors.New("SQS message custody release was interrupted")
+	}
+	if deliveries != nil {
+		deliveries.mu.Lock()
+		result = errors.Join(result, deliveries.evidenceErr)
+		deliveries.mu.Unlock()
+	}
+	return result
 }
 
 // RegisterSQSLambdaCustody binds a mapping to this exact queue instance. The
@@ -52,30 +80,27 @@ func newDevQueueCustodyLocked(b *Broker) *devQueueCustody {
 // registration. A partial observer failure leaves native queue state untouched.
 // Release only after every mapping worker joins; the final release leaves all
 // remaining native messages paused, with no autonomous mapping able to run them.
-func (b *Broker) RegisterSQSLambdaCustody(q *Queue) (func(), error) {
-	if _, err := b.QueueInfo(q); err != nil {
-		return nil, err
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.deleted {
+func (b *Broker) RegisterSQSLambdaCustody(queue *Queue) (func(), error) {
+	q := b.lockQueue(queue)
+	if q == nil {
 		return nil, ErrQueueUnavailable
 	}
+	defer q.unlock()
 	owner := q.devCustody
 	if owner == nil {
 		return func() {}, nil
 	}
 	if owner.registrations == 0 {
-		leases := make(map[string]func(error), len(q.messages)+len(q.inFlight))
+		leases := make(map[string]*devactivity.Lease, len(q.messages)+len(q.inFlight))
 		adopt := func(message *Message) error {
 			if _, exists := leases[message.ID]; exists {
 				return nil
 			}
-			complete, err := beginDevSQSMessage(owner, message.ID)
+			lease, err := beginDevSQSMessage(owner, message.ID)
 			if err != nil {
 				return err
 			}
-			leases[message.ID] = complete
+			leases[message.ID] = lease
 			return nil
 		}
 		var err error
@@ -92,8 +117,8 @@ func (b *Broker) RegisterSQSLambdaCustody(q *Queue) (func(), error) {
 			}
 		}
 		if err != nil {
-			for _, complete := range leases {
-				complete(nil)
+			for _, lease := range leases {
+				owner.release(lease)
 			}
 			return nil, err
 		}
@@ -101,33 +126,30 @@ func (b *Broker) RegisterSQSLambdaCustody(q *Queue) (func(), error) {
 	}
 	owner.registrations++
 	notifyQueueLocked(q)
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			q.mu.Lock()
-			defer q.mu.Unlock()
-			owner.registrations--
-			if owner.registrations == 0 {
-				releaseAllDevSQSCustodyLocked(q)
-			}
-			notifyQueueLocked(q)
-		})
-	}, nil
+	return sync.OnceFunc(func() {
+		q := b.lockQueue(queue)
+		if q == nil {
+			return // Deletion already released custody for this instance.
+		}
+		defer q.unlock()
+		q.devCustody.registrations--
+		if q.devCustody.registrations == 0 {
+			releaseAllDevSQSCustodyLocked(q)
+		}
+		notifyQueueLocked(q)
+	}), nil
 }
 
 // SQSLambdaCustodyState captures custody and its wake signal under the native
 // queue lock. Delays and invisible leases remain pending until native settlement
 // or removal; a queue with the same ARN after recreation is a different owner.
-func (b *Broker) SQSLambdaCustodyState(q *Queue) (bool, <-chan struct{}, error) {
-	if _, err := b.QueueInfo(q); err != nil {
-		return false, nil, err
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.deleted {
+func (b *Broker) SQSLambdaCustodyState(queue *Queue) (bool, <-chan struct{}, error) {
+	q := b.lockQueue(queue)
+	if q == nil {
 		return false, nil, ErrQueueUnavailable
 	}
-	return q.devCustody != nil && len(q.devCustody.messages) != 0, q.notify, nil
+	defer q.unlock()
+	return q.devCustody != nil && len(q.devCustody.messages) != 0, q.wakeLocked(), nil
 }
 
 // ReceiveOwnedSQSLambdaEventContext uses the canonical native receive and JSON
@@ -144,20 +166,20 @@ func (b *Broker) ReceiveOwnedSQSLambdaBatchContext(ctx context.Context, q *Queue
 	return b.ReceiveSQSLambdaMappingBatchContext(ctx, q, SQSLambdaBatchOptions{MaxRecords: max, Wait: wait, MaxPayloadBytes: budget, OwnedOnly: true})
 }
 
-func beginDevSQSMessage(owner *devQueueCustody, id string) (func(error), error) {
-	complete, err := owner.activity.BeginActivity("sqs_message", id)
+func beginDevSQSMessage(owner *devQueueCustody, id string) (*devactivity.Lease, error) {
+	lease, err := owner.activity.BeginActivity("sqs_message", id)
 	if err != nil {
 		return nil, err
 	}
-	if complete == nil {
+	if lease == nil {
 		return nil, errors.New("development SQS activity returned no completion")
 	}
-	return complete, nil
+	return lease, nil
 }
 
 // The native caller must invoke this after validation and before mutating queue
 // data. A mapped destination acquires ownership before the source releases it.
-func admitDevSQSMessageLocked(q *Queue, id string) error {
+func admitDevSQSMessageLocked(q *queueState, id string) error {
 	owner := q.devCustody
 	if owner == nil || owner.registrations == 0 {
 		return nil
@@ -165,25 +187,25 @@ func admitDevSQSMessageLocked(q *Queue, id string) error {
 	if _, exists := owner.messages[id]; exists {
 		return nil
 	}
-	complete, err := beginDevSQSMessage(owner, id)
+	lease, err := beginDevSQSMessage(owner, id)
 	if err != nil {
 		return newSQSError("ServiceUnavailable", "Development SQS ownership admission is unavailable")
 	}
-	owner.messages[id] = complete
+	owner.messages[id] = lease
 	return nil
 }
 
-func releaseDevSQSMessageLocked(q *Queue, id string) {
+func releaseDevSQSMessageLocked(q *queueState, id string) {
 	if q.devCustody == nil {
 		return
 	}
-	if complete, exists := q.devCustody.messages[id]; exists {
+	if lease, exists := q.devCustody.messages[id]; exists {
 		delete(q.devCustody.messages, id)
-		complete(nil)
+		q.devCustody.release(lease)
 	}
 }
 
-func releaseAllDevSQSCustodyLocked(q *Queue) {
+func releaseAllDevSQSCustodyLocked(q *queueState) {
 	if q.devCustody == nil {
 		return
 	}
@@ -192,11 +214,11 @@ func releaseAllDevSQSCustodyLocked(q *Queue) {
 	}
 }
 
-func hasDevSQSCustodyLocked(q *Queue) bool {
+func hasDevSQSCustodyLocked(q *queueState) bool {
 	return q.devCustody == nil || len(q.devCustody.messages) != 0
 }
 
-func ownsDevSQSMessageLocked(q *Queue, id string) bool {
+func ownsDevSQSMessageLocked(q *queueState, id string) bool {
 	if q.devCustody == nil {
 		return true // Ordinary mode retains its existing native receive behavior.
 	}

@@ -2,7 +2,6 @@ package ses
 
 import (
 	"bytes"
-	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"net/http"
@@ -11,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 const sesV1Namespace = "http://ses.amazonaws.com/doc/2010-12-01/"
@@ -239,7 +237,7 @@ func (m *SESManager) sendV1(action string, input map[string]any) (sesSendResult,
 		if html := sesObject(body["Html"]); html != nil {
 			email["html"] = sesString(html["Data"])
 		}
-		if err := sesCheckMessageSize("v1", email, nil, sesV1MaxMessageSize); err != nil {
+		if err := sesCheckMessageSize(email, 0, sesV1MaxMessageSize); err != nil {
 			return sesSendResult{}, err
 		}
 		return sesV1Success(email), nil
@@ -288,20 +286,20 @@ func (m *SESManager) sendV1(action string, input map[string]any) (sesSendResult,
 		if err := sesValidateRecipients("v1", destination); err != nil {
 			return sesSendResult{}, err
 		}
-		template, apiErr := m.sesV1Template(input, "TemplateData")
+		template, values, apiErr := m.sesV1Template(input, "TemplateData")
 		if apiErr != nil {
 			return sesSendResult{}, apiErr
 		}
 		email := sesV1Email(input, "template", destination)
 		email["template"] = sesString(input["Template"])
 		email["template_data"] = sesString(input["TemplateData"])
-		sesV1Render(email, template, sesString(input["TemplateData"]))
+		sesV1Render(email, template, values)
 		if err := sesV1CheckRenderedSize(email); err != nil {
 			return sesSendResult{}, err
 		}
 		return sesV1Success(email), nil
 	case "SendBulkTemplatedEmail":
-		template, apiErr := m.sesV1Template(input, "DefaultTemplateData")
+		template, defaults, apiErr := m.sesV1Template(input, "DefaultTemplateData")
 		if apiErr != nil {
 			return sesSendResult{}, apiErr
 		}
@@ -321,12 +319,14 @@ func (m *SESManager) sendV1(action string, input map[string]any) (sesSendResult,
 			if entryErr == nil {
 				entryErr = sesV1ValidateTags(entry["ReplacementTags"])
 			}
-			data := sesString(input["DefaultTemplateData"])
+			data, values := sesString(input["DefaultTemplateData"]), defaults
 			if replacement, exists := entry["ReplacementTemplateData"]; exists {
 				data = sesString(replacement)
-			}
-			if err := sesV1ValidateTemplateData(data, "ReplacementTemplateData"); err != nil {
-				entryErr = err
+				var invalid *sesAPIError
+				values, invalid = sesTemplateData("v1", "ReplacementTemplateData", data)
+				if invalid != nil {
+					entryErr = invalid
+				}
 			}
 			if entryErr != nil {
 				statuses = append(statuses, map[string]any{"Status": "InvalidParameterValue", "Error": entryErr.Message})
@@ -339,7 +339,7 @@ func (m *SESManager) sendV1(action string, input map[string]any) (sesSendResult,
 			email["template_data"] = data
 			email["tags"] = input["DefaultTags"]
 			email["replacement_tags"] = entry["ReplacementTags"]
-			sesV1Render(email, template, data)
+			sesV1Render(email, template, values)
 			if err := sesV1CheckRenderedSize(email); err != nil {
 				statuses = append(statuses, map[string]any{"Status": err.Code, "Error": err.Message})
 				delete(email, "message_id")
@@ -369,7 +369,7 @@ func (m *SESManager) sendV1(action string, input map[string]any) (sesSendResult,
 			return sesSendResult{}, &sesAPIError{Code: "FromEmailAddressNotVerified", Message: err.Message, Status: http.StatusBadRequest}
 		}
 		email := map[string]any{"message_id": sesMessageID(), "content_type": "custom_verification", "from": template.FromEmailAddress, "destination": map[string]any{"ToAddresses": []string{address}}, "subject": template.TemplateSubject, "html": template.TemplateContent, "template": name, "success_redirection_url": template.SuccessRedirectionURL, "failure_redirection_url": template.FailureRedirectionURL}
-		if err := sesCheckMessageSize("v1", email, nil, sesV1MaxMessageSize); err != nil {
+		if err := sesCheckMessageSize(email, 0, sesV1MaxMessageSize); err != nil {
 			return sesSendResult{}, err
 		}
 		return sesV1Success(email), nil
@@ -400,33 +400,23 @@ func (m *SESManager) sesV1Envelope(input map[string]any) *sesAPIError {
 	return sesV1ValidateTags(input["Tags"])
 }
 
-func (m *SESManager) sesV1Template(input map[string]any, dataField string) (SESTemplate, *sesAPIError) {
+func (m *SESManager) sesV1Template(input map[string]any, dataField string) (SESTemplate, map[string]any, *sesAPIError) {
 	name := sesString(input["Template"])
 	if name == "" {
-		return SESTemplate{}, sesInvalid("v1", "Template is required")
+		return SESTemplate{}, nil, sesInvalid("v1", "Template is required")
 	}
 	if _, exists := input[dataField]; !exists {
-		return SESTemplate{}, sesInvalid("v1", dataField+" is required")
+		return SESTemplate{}, nil, sesInvalid("v1", dataField+" is required")
 	}
-	if err := sesV1ValidateTemplateData(sesString(input[dataField]), dataField); err != nil {
-		return SESTemplate{}, err
+	values, err := sesTemplateData("v1", dataField, sesString(input[dataField]))
+	if err != nil {
+		return SESTemplate{}, nil, err
 	}
 	template, exists := m.template(name)
 	if !exists {
-		return SESTemplate{}, &sesAPIError{Code: "TemplateDoesNotExist", Message: "Template does not exist: " + name, Status: http.StatusBadRequest}
+		return SESTemplate{}, nil, &sesAPIError{Code: "TemplateDoesNotExist", Message: "Template does not exist: " + name, Status: http.StatusBadRequest}
 	}
-	return template, nil
-}
-
-func sesV1ValidateTemplateData(data, field string) *sesAPIError {
-	if utf8.RuneCountInString(data) > 262144 || !json.Valid([]byte(data)) {
-		return sesInvalid("v1", field+" must be valid JSON of at most 262144 characters")
-	}
-	var object map[string]any
-	if err := json.Unmarshal([]byte(data), &object); err != nil || object == nil {
-		return sesInvalid("v1", field+" must be a JSON object")
-	}
-	return nil
+	return template, values, nil
 }
 
 func sesV1CheckRenderedSize(email map[string]any) *sesAPIError {
@@ -441,11 +431,11 @@ func sesV1CheckRenderedSize(email map[string]any) *sesAPIError {
 	for _, field := range []string{"subject", "text", "html"} {
 		sizeEmail[field] = rendered[field]
 	}
-	return sesCheckMessageSize("v1", sizeEmail, nil, sesV1MaxMessageSize)
+	return sesCheckMessageSize(sizeEmail, 0, sesV1MaxMessageSize)
 }
 
-func sesV1Render(email map[string]any, template SESTemplate, data string) {
-	rendered, err := sesRenderTemplate(template, data)
+func sesV1Render(email map[string]any, template SESTemplate, values map[string]any) {
+	rendered, err := sesRenderTemplate(template, values)
 	if err != nil {
 		// SES has already accepted templated messages before rendering occurs.
 		email["capture_rendering_error"] = err.Error()
@@ -600,7 +590,7 @@ func (m *SESManager) sesV1Bounce(input map[string]any) (sesSendResult, *sesAPIEr
 		"subject": "Delivery Status Notification", "text": email["explanation"],
 		"delivery_status": status.String(),
 	}
-	if err := sesCheckMessageSize("v1", sizeEmail, nil, sesV1MaxMessageSize); err != nil {
+	if err := sesCheckMessageSize(sizeEmail, 0, sesV1MaxMessageSize); err != nil {
 		return sesSendResult{}, err
 	}
 	return sesV1Success(email), nil

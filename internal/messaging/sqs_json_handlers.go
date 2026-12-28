@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"strings"
 
 	"github.com/lyeith/eventbus/internal/awsprotocol"
 )
@@ -60,11 +59,4 @@ func (s *Handler) writeSQSError(w http.ResponseWriter, err *sqsError, jsonProtoc
 	}
 	body := `<ErrorResponse xmlns="http://queue.amazonaws.com/doc/2012-11-05/"><Error><Type>` + errorType + `</Type><Code>` + awsprotocol.XMLEscape(code) + `</Code><Message>` + awsprotocol.XMLEscape(err.Message) + `</Message></Error><RequestId>` + requestID + `</RequestId></ErrorResponse>`
 	awsprotocol.XMLResponse(w, status, body)
-}
-func extractSQSJSONAction(target string) string {
-	parts := strings.SplitN(target, ".", 2)
-	if len(parts) == 2 && parts[0] == "AmazonSQS" {
-		return parts[1]
-	}
-	return ""
 }

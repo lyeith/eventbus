@@ -68,7 +68,7 @@ func TestPartitionBuffersGZIPAndProcessingErrorPreserveOriginalRecord(t *testing
 	records := [][]byte{[]byte(`{"customer_id":"north","id":1}`), []byte(`{"customer_id":"south","id":2}`), []byte(`{"customer_id":"north","id":3}`), []byte(`not-json`)}
 	_, err = manager.AcceptRecordBatch(t.Context(), stream, records)
 	require.NoError(t, err)
-	require.NoError(t, manager.flushReady(t.Context(), stream, false))
+	require.NoError(t, manager.flush(t.Context(), stream, flushScheduled))
 	sink.mu.Lock()
 	require.Empty(t, sink.objects, "each partition is below its own buffering threshold")
 	sink.mu.Unlock()

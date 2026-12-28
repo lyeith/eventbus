@@ -52,10 +52,10 @@ func TestSNSLambdaUsesNativeEventAndSeparateAdmissionEvidence(t *testing.T) {
 	delivery := &snsTestLambdaDelivery{}
 	broker.SetLambdaDelivery(delivery)
 	topic := broker.CreateTopic("native-lambda")
-	subscription, err := broker.Subscribe(topic.ARN, "lambda", snsTestLambdaARN, nil)
+	subscription, err := broker.Subscribe(topic.arn, "lambda", snsTestLambdaARN, nil)
 	require.NoError(t, err)
 	before := time.Now().UTC()
-	result, err := broker.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Subject: "subject", Message: `{"id":1}`, RequestID: "publish-request", Attributes: map[string]MessageAttribute{
+	result, err := broker.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Subject: "subject", Message: `{"id":1}`, RequestID: "publish-request", Attributes: map[string]MessageAttribute{
 		"text": {DataType: "String", StringValue: "value"}, "number": {DataType: "Number", StringValue: "001.23000"},
 		"array": {DataType: "String.Array", StringValue: `["one",2]`}, "binary": {DataType: "Binary", BinaryValue: []byte{0, 1, 255}},
 	}})
@@ -74,7 +74,7 @@ func TestSNSLambdaUsesNativeEventAndSeparateAdmissionEvidence(t *testing.T) {
 	require.Equal(t, subscription.ARN, record.EventSubscriptionARN)
 	require.Equal(t, "Notification", record.SNS.Type)
 	require.Equal(t, result.MessageID, record.SNS.MessageID)
-	require.Equal(t, topic.ARN, record.SNS.TopicArn)
+	require.Equal(t, topic.arn, record.SNS.TopicArn)
 	require.Equal(t, "subject", record.SNS.Subject)
 	require.Equal(t, `{"id":1}`, record.SNS.Message)
 	publishedAt, err := time.Parse(time.RFC3339Nano, record.SNS.Timestamp)
@@ -106,13 +106,13 @@ func TestSNSLambdaFiltersBeforeResolvingTargetAndChoosesProtocolMessage(t *testi
 			delivery := &snsTestLambdaDelivery{validationErr: errors.New("filtered target does not exist")}
 			broker.SetLambdaDelivery(delivery)
 			topic := broker.CreateTopic("lambda-filter")
-			_, err := broker.subscribeSNS(topic.ARN, "lambda", snsTestLambdaARN, map[string]string{"FilterPolicyScope": scope, "FilterPolicy": `{"kind":["accepted"]}`}, "")
+			_, err := broker.subscribeSNS(topic.arn, "lambda", snsTestLambdaARN, map[string]string{"FilterPolicyScope": scope, "FilterPolicy": `{"kind":["accepted"]}`}, "")
 			require.NoError(t, err)
-			_, err = broker.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Message: `{"kind":"refused"}`, Attributes: map[string]MessageAttribute{"kind": {DataType: "String", StringValue: "refused"}}})
+			_, err = broker.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Message: `{"kind":"refused"}`, Attributes: map[string]MessageAttribute{"kind": {DataType: "String", StringValue: "refused"}}})
 			require.NoError(t, err)
 			require.Empty(t, delivery.validated)
 			delivery.validationErr = nil
-			input := SNSPublishInput{TopicARN: topic.ARN, Message: `{"kind":"accepted"}`, Attributes: map[string]MessageAttribute{"kind": {DataType: "String", StringValue: "accepted"}}}
+			input := SNSPublishInput{TopicARN: topic.arn, Message: `{"kind":"accepted"}`, Attributes: map[string]MessageAttribute{"kind": {DataType: "String", StringValue: "accepted"}}}
 			if scope == "MessageBody" {
 				input.MessageStructure = "json"
 				input.Message = `{"default":"default","lambda":"{\"kind\":\"accepted\"}"}`
@@ -152,11 +152,11 @@ func TestSNSLambdaDeliveryFailuresCaptureAndUseSNSAdmissionDLQ(t *testing.T) {
 				queue := broker.CreateQueue("deadletters", 0, 0)
 				attributes := map[string]string{}
 				if redrive {
-					attributes["RedrivePolicy"] = `{"deadLetterTargetArn":"` + queue.ARN + `"}`
+					attributes["RedrivePolicy"] = `{"deadLetterTargetArn":"` + queue.arn + `"}`
 				}
-				subscription, err := broker.subscribeSNS(topic.ARN, "lambda", snsTestLambdaARN, attributes, "")
+				subscription, err := broker.subscribeSNS(topic.arn, "lambda", snsTestLambdaARN, attributes, "")
 				require.NoError(t, err)
-				result, err := broker.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Message: "original"})
+				result, err := broker.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Message: "original"})
 				require.NoError(t, err, "publication acceptance is independent of fanout failure")
 				evidence := snsLambdaCaptureRecords(t, &capture)
 				require.Len(t, evidence, 2)
@@ -191,21 +191,21 @@ func TestSNSLambdaRequiresOwnedEndpointAndRejectsUnsupportedDeliveryOptions(t *t
 		"arn:aws:lambda:us-east-1:000000000000:function:bad/name", "arn:aws:lambda:us-east-1:000000000000:function:handler:alias:extra",
 		"arn:aws:lambda:us-east-1:000000000000:function:" + strings.Repeat("a", 65),
 	} {
-		_, err := broker.Subscribe(topic.ARN, "lambda", endpoint, nil)
+		_, err := broker.Subscribe(topic.arn, "lambda", endpoint, nil)
 		require.Error(t, err, endpoint)
 	}
 	for _, attributes := range []map[string]string{
 		{"RawMessageDelivery": "true"}, {"DeliveryPolicy": "{}"}, {"SubscriptionRoleArn": "arn:aws:iam::000000000000:role/native"},
 		{"ReplayPolicy": `{"StartingPoint":0}`}, {"Unsupported": "true"},
 	} {
-		_, err := broker.subscribeSNS(topic.ARN, "lambda", snsTestLambdaARN, attributes, "")
+		_, err := broker.subscribeSNS(topic.arn, "lambda", snsTestLambdaARN, attributes, "")
 		require.Error(t, err, attributes)
 	}
 	fifo := broker.CreateTopic("lambda-owned.fifo")
-	_, err := broker.Subscribe(fifo.ARN, "lambda", snsTestLambdaARN, nil)
+	_, err := broker.Subscribe(fifo.arn, "lambda", snsTestLambdaARN, nil)
 	require.Error(t, err)
 	for _, suffix := range []string{"", ":1", ":live", ":$LATEST"} {
-		_, err := broker.Subscribe(topic.ARN, "lambda", strings.TrimSuffix(snsTestLambdaARN, ":live")+suffix, nil)
+		_, err := broker.Subscribe(topic.arn, "lambda", strings.TrimSuffix(snsTestLambdaARN, ":live")+suffix, nil)
 		require.NoError(t, err)
 	}
 }
@@ -216,9 +216,9 @@ func TestSNSLambdaAdmissionNeverRunsWhenInitialCaptureFails(t *testing.T) {
 	broker.SetLambdaDelivery(delivery)
 	broker.SetSNSCapture(NewSNSCapture(&snsFailingWriter{failure: errors.New("disk full")}))
 	topic := broker.CreateTopic("capture-first")
-	_, err := broker.Subscribe(topic.ARN, "lambda", snsTestLambdaARN, nil)
+	_, err := broker.Subscribe(topic.arn, "lambda", snsTestLambdaARN, nil)
 	require.NoError(t, err)
-	_, err = broker.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Message: "body"})
+	_, err = broker.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Message: "body"})
 	require.Error(t, err)
 	require.Empty(t, delivery.admitted)
 }

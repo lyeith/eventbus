@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lyeith/eventbus/internal/awsprotocol"
+	"github.com/lyeith/eventbus/internal/devactivity"
 )
 
 type Lane string
@@ -34,7 +35,7 @@ func RequestMode(request *http.Request) AdmissionMode {
 	return mode
 }
 
-func (c *Coordinator) beginEnvelope(lane Lane) (AdmissionMode, func(error), error) {
+func (c *Coordinator) beginEnvelope(lane Lane) (AdmissionMode, *devactivity.Lease, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.used = true
@@ -45,20 +46,15 @@ func (c *Coordinator) beginEnvelope(lane Lane) (AdmissionMode, func(error), erro
 	// An app cleanup handler never gains Work mode later through resume.
 	c.cleanup++
 	c.wakeLocked()
-	var released bool
-	release := func(evidenceErr error) {
+	release := devactivity.NewLease(func(evidenceErr error) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if released {
-			return
-		}
-		released = true
 		c.cleanup--
 		if evidenceErr != nil {
 			c.failEvidenceLocked("incomplete_ownership_evidence")
 		}
 		c.wakeLocked()
-	}
+	})
 	if c.closing {
 		return CleanupOnly, release, ErrShutdown
 	}
@@ -84,30 +80,24 @@ func (c *Coordinator) Wrap(lane Lane, handler, cleanup http.Handler) http.Handle
 			return
 		}
 		mode, release, err := c.beginEnvelope(lane)
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				release(ErrEvidence)
-				panic(recovered)
+		release.Run(func() error {
+			if err != nil {
+				WriteAdmissionError(writer, request, err)
+				return nil
 			}
-			release(nil)
-		}()
-		if err != nil {
-			WriteAdmissionError(writer, request, err)
-			return
-		}
-		request = request.WithContext(context.WithValue(request.Context(), modeKey{}, mode))
-		if mode == CleanupOnly {
-			if cleanup == nil {
-				WriteAdmissionError(writer, request, ErrFenced)
-				return
+			request = request.WithContext(context.WithValue(request.Context(), modeKey{}, mode))
+			if mode == CleanupOnly {
+				if cleanup == nil {
+					WriteAdmissionError(writer, request, ErrFenced)
+					return nil
+				}
+				cleanup.ServeHTTP(writer, request)
+				// The cleanup envelope covers the final service evidence check.
+				return c.checkEvidence()
 			}
-			cleanup.ServeHTTP(writer, request)
-			// Keep the cleanup envelope held until any service-side evidence
-			// failure is sticky, even when its native response already returned.
-			release(c.checkEvidence())
-			return
-		}
-		handler.ServeHTTP(writer, request)
+			handler.ServeHTTP(writer, request)
+			return nil
+		})
 	})
 }
 

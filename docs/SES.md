@@ -239,7 +239,11 @@ Custom verification captures the request without verifying the recipient.
 Malformed requests, invalid recipients and missing resources use SES errors.
 Message quotas are 10 MiB for v1 and 40 MiB for v2. Raw quotas count decoded MIME;
 structured quotas count deterministic MIME with transfer encoding and attachment
-overhead, which can differ from AWS's private assembler. Wire limits are
+overhead, which can differ from AWS's private assembler. For v2 bulk sends,
+each recipient's 40 MiB quota includes the shared attachments, that recipient's
+rendered content and the merged headers. EventBus measures attachments once.
+A recipient can override a default header without changing other entries.
+The 15-header limit applies after merging. Wire limits are
 64 MiB, or 256 MiB for v2 bulk.
 
 The optional template capture view supports simple substitutions. Rich

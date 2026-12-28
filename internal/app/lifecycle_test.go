@@ -106,6 +106,19 @@ type closeFunc func() error
 
 func (f closeFunc) Close() error { return f() }
 
+func TestQuiesceDistinguishesCompletedWorkersFromExpiredBudget(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	done := make(chan struct{})
+	close(done)
+	for range 32 {
+		owned := &eventBusLifecycle{requeueDone: done, sessionsDone: done}
+		err := owned.Quiesce(ctx)
+		require.ErrorIs(t, err, context.Canceled)
+		require.NotContains(t, err.Error(), "join ", "both workers already returned")
+	}
+}
+
 func TestSESLifecycleClosesCaptureAfterWorkers(t *testing.T) {
 	closed := false
 	capture := closeFunc(func() error { closed = true; return errors.New("close failed") })

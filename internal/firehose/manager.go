@@ -15,12 +15,19 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lyeith/eventbus/internal/devactivity"
+	"github.com/lyeith/eventbus/internal/lifecycle"
 	"github.com/lyeith/eventbus/internal/s3delivery"
 )
 
 const maxRecordBytes = 1000 * 1024
 const maxBatchBytes = 4 * 1024 * 1024
 const maxBufferedBytes = 64 * 1024 * 1024
+
+var (
+	errStreamNotFound = errors.New("stream not found")
+	errStreamDeleting = errors.New("stream is being deleted")
+)
 
 type bufferedRecord struct {
 	source        []byte
@@ -30,7 +37,7 @@ type bufferedRecord struct {
 	group         string
 	keys          map[string]string
 	errorType     string
-	lease         *devRecordLease
+	lease         *devactivity.Lease
 }
 type deliveryObject struct {
 	key           string
@@ -91,9 +98,7 @@ type FirehoseManager struct {
 	now               func() time.Time
 	logDelivery       func(deliveryLogEvent)
 	httpClient        *http.Client
-	stopping          bool
-	done              chan struct{}
-	shutdownErr       error
+	shutdown          *lifecycle.Completion // non-nil once admission stops
 }
 
 // NewFirehoseManager preserves the static-credential construction contract.
@@ -122,7 +127,6 @@ func NewFirehoseManagerWithS3Credentials(region, accountID, s3Endpoint string, c
 		logDelivery: writeDeliveryLog,
 		buildObject: makeObject,
 		httpClient:  s3delivery.NewHTTPClient(nil),
-		done:        make(chan struct{}),
 	}
 }
 
@@ -131,7 +135,7 @@ func NewFirehoseManagerWithS3Credentials(region, accountID, s3Endpoint string, c
 func (fm *FirehoseManager) SetMetadataExtractor(extractor MetadataExtractor) error {
 	fm.mu.Lock()
 	defer fm.mu.Unlock()
-	if fm.stopping || len(fm.streams) != 0 {
+	if fm.shutdown != nil || len(fm.streams) != 0 {
 		return errors.New("metadata runtime must be configured before stream creation")
 	}
 	fm.metadata = extractor
@@ -170,10 +174,15 @@ func (fm *FirehoseManager) CreateConfiguredStream(ctx context.Context, config St
 func (fm *FirehoseManager) createStream(config StreamConfig, metadata RecordMetadataExtractor, location *time.Location) (*DeliveryStream, error) {
 	fm.mu.Lock()
 	defer fm.mu.Unlock()
-	if fm.stopping {
+	if fm.shutdown != nil {
 		return nil, errors.New("firehose is stopping")
 	}
 	if existing := fm.streams[config.Name]; existing != nil {
+		// DeleteStream sets stopping under both the registry and stream locks.
+		// A failed final flush reserves the name until a successful delete.
+		if existing.stopping {
+			return nil, errStreamDeleting
+		}
 		if !reflect.DeepEqual(existing.config, config) {
 			return nil, errors.New("stream already exists with different configuration")
 		}
@@ -299,7 +308,7 @@ func (fm *FirehoseManager) AcceptRecordBatch(ctx context.Context, ds *DeliverySt
 		return nil, err
 	}
 	fm.mu.RLock()
-	valid := !fm.stopping && ds != nil && fm.streams[ds.Name] == ds
+	valid := fm.shutdown == nil && ds != nil && fm.streams[ds.Name] == ds
 	fm.mu.RUnlock()
 	if !valid {
 		return nil, errors.New("firehose stream is unavailable")
@@ -311,7 +320,7 @@ func (fm *FirehoseManager) AcceptRecordBatch(ctx context.Context, ds *DeliverySt
 	}
 	fm.mu.RLock()
 	defer fm.mu.RUnlock()
-	if fm.stopping || fm.streams[ds.Name] != ds {
+	if fm.shutdown != nil || fm.streams[ds.Name] != ds {
 		return nil, errors.New("firehose stream is unavailable")
 	}
 	ds.mu.Lock()
@@ -385,43 +394,44 @@ func (fm *FirehoseManager) flushLoop(ctx context.Context, ds *DeliveryStream) {
 		if ctx.Err() != nil {
 			return
 		}
-		_ = fm.flushReady(ctx, ds, false)
+		_ = fm.flush(ctx, ds, flushScheduled)
 	}
 }
 
 func (fm *FirehoseManager) flushBuffer(ctx context.Context, ds *DeliveryStream) error {
 	// Explicit final/manual flushing attempts each pending object once, even if
 	// its normal retry is delayed. The result must still report retained failure.
-	return fm.flush(ctx, ds, flushOptions{forceBuffer: true, bypassRetry: true})
+	return fm.flush(ctx, ds, flushFinal)
 }
 
-type flushOptions struct {
-	forceBuffer bool
-	bypassRetry bool
-}
+// Scheduled delivery observes both thresholds and backoff. Retained drains
+// ignore thresholds. Only an explicit final flush bypasses retry delays.
+type flushMode uint8
 
-func (fm *FirehoseManager) flushReady(ctx context.Context, ds *DeliveryStream, force bool) error {
-	return fm.flush(ctx, ds, flushOptions{forceBuffer: force})
-}
+const (
+	flushScheduled flushMode = iota
+	flushDrain
+	flushFinal
+)
 
-func (fm *FirehoseManager) flush(ctx context.Context, ds *DeliveryStream, options flushOptions) (resultErr error) {
+func (fm *FirehoseManager) flush(ctx context.Context, ds *DeliveryStream, mode flushMode) (resultErr error) {
 	ctx, finishAttempt, err := fm.devAttempt(ctx)
 	if err != nil {
 		return err
 	}
 	attempted := 0
-	var acknowledged []*devRecordLease
+	var acknowledged []*devactivity.Lease
 	acquired := false
+	defer finishAttempt()
 	defer func() {
 		if acquired {
 			<-ds.flushSlot
 		}
 		// Completions cannot reenter a stream/entity lock or report safe ownership
 		// until the serialized attempt and response-body cleanup have joined.
-		for _, lease := range acknowledged {
-			lease.finish(nil)
+		if err := finishDeliveredLeases(acknowledged, mode); err != nil {
+			resultErr = errors.Join(resultErr, err)
 		}
-		finishAttempt()
 	}()
 	defer func() {
 		if acquired && ctx.Err() == nil {
@@ -440,7 +450,7 @@ func (fm *FirehoseManager) flush(ctx context.Context, ds *DeliveryStream, option
 	ds.mu.Lock()
 	if owner, ok := ctx.Value(devForceContextKey{}).(*devDelivery); ok {
 		owner.mu.Lock()
-		forcing := owner.forcing && !owner.aborted
+		forcing := owner.forcing && owner.abort == nil
 		owner.mu.Unlock()
 		if !forcing {
 			ds.mu.Unlock()
@@ -451,7 +461,7 @@ func (fm *FirehoseManager) flush(ctx context.Context, ds *DeliveryStream, option
 	// flush owns an immutable snapshot. Appends can proceed during construction.
 	buffer := append([]bufferedRecord(nil), ds.buffer...)
 	ds.mu.Unlock()
-	objects, selected, err := buildBufferedObjects(ctx, ds, buffer, options.forceBuffer)
+	objects, selected, err := buildBufferedObjects(ctx, ds, buffer, mode != flushScheduled)
 	if err != nil {
 		return err
 	}
@@ -503,7 +513,7 @@ func (fm *FirehoseManager) flush(ctx context.Context, ds *DeliveryStream, option
 			object.retryAt = time.Time{}
 			object.retryFailures = 0
 		}
-		if !options.bypassRetry && !object.retryAt.IsZero() && fm.now().Before(object.retryAt) {
+		if mode != flushFinal && !object.retryAt.IsZero() && fm.now().Before(object.retryAt) {
 			ds.mu.Unlock()
 			continue
 		}
@@ -551,14 +561,16 @@ func (fm *FirehoseManager) putS3Object(ctx context.Context, bucket, key string, 
 	return nil
 }
 
+// DeleteStream selects and fences the stream in one registry operation.
+// A concurrent delete may finish first and free the name for another stream.
 func (fm *FirehoseManager) DeleteStream(ctx context.Context, name string) error {
 	fm.mu.Lock()
 	ds := fm.streams[name]
 	if ds == nil {
 		fm.mu.Unlock()
-		return nil
+		return errStreamNotFound
 	}
-	if fm.stopping {
+	if fm.shutdown != nil {
 		fm.mu.Unlock()
 		return errors.New("firehose is stopping")
 	}
@@ -567,12 +579,7 @@ func (fm *FirehoseManager) DeleteStream(ctx context.Context, name string) error 
 	ds.mu.Unlock()
 	fm.mu.Unlock()
 	ds.cancel()
-	select {
-	case <-ds.done:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	if err := fm.flushBuffer(ctx, ds); err != nil {
+	if err := fm.finishStream(ctx, ds); err != nil {
 		return err
 	}
 	fm.mu.Lock()
@@ -582,6 +589,16 @@ func (fm *FirehoseManager) DeleteStream(ctx context.Context, name string) error 
 	fm.mu.Unlock()
 	return nil
 }
+
+// Final delivery is required after the worker joins. Even if the budget
+// expires between these steps, a skipped flush cannot be a success.
+func (fm *FirehoseManager) finishStream(ctx context.Context, ds *DeliveryStream) error {
+	if err := lifecycle.Wait(ctx, ds.done); err != nil {
+		return err
+	}
+	return fm.flushBuffer(ctx, ds)
+}
+
 func (fm *FirehoseManager) Shutdown() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -589,45 +606,42 @@ func (fm *FirehoseManager) Shutdown() error {
 }
 func (fm *FirehoseManager) ShutdownContext(ctx context.Context) error {
 	fm.mu.Lock()
-	if fm.stopping {
+	if shutdown := fm.shutdown; shutdown != nil {
 		fm.mu.Unlock()
-		select {
-		case <-fm.done:
-			return fm.shutdownErr
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		return shutdown.Wait(ctx)
 	}
-	fm.stopping = true
+	shutdown := lifecycle.NewCompletion()
+	fm.shutdown = shutdown
+	streams := fm.stopStreamsLocked()
+	fm.mu.Unlock()
+	return shutdown.Run(func() error {
+		var failures []error
+		if err := fm.devStopForce(ctx); err != nil {
+			failures = append(failures, err)
+		}
+		for _, ds := range streams {
+			if err := fm.finishStream(ctx, ds); err != nil {
+				failures = append(failures, err)
+			}
+		}
+		result := errors.Join(failures...)
+		if fm.dev != nil {
+			if result == nil {
+				fm.httpClient.CloseIdleConnections()
+			}
+			if evidence := fm.DevEvidence(); evidence != nil && !errors.Is(result, evidence) {
+				result = errors.Join(result, evidence)
+			}
+		}
+		return result
+	})
+}
+
+func (fm *FirehoseManager) stopStreamsLocked() []*DeliveryStream {
 	streams := make([]*DeliveryStream, 0, len(fm.streams))
 	for _, ds := range fm.streams {
 		streams = append(streams, ds)
 		ds.cancel()
 	}
-	fm.mu.Unlock()
-	var failures []error
-	if err := fm.devStopForce(ctx); err != nil {
-		failures = append(failures, err)
-	}
-	for _, ds := range streams {
-		select {
-		case <-ds.done:
-		case <-ctx.Done():
-			failures = append(failures, ctx.Err())
-		}
-		if ctx.Err() == nil {
-			if err := fm.flushBuffer(ctx, ds); err != nil {
-				failures = append(failures, err)
-			}
-		}
-	}
-	result := errors.Join(failures...)
-	if result == nil && fm.dev != nil {
-		fm.httpClient.CloseIdleConnections()
-	}
-	fm.mu.Lock()
-	fm.shutdownErr = result
-	close(fm.done)
-	fm.mu.Unlock()
-	return result
+	return streams
 }

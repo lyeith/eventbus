@@ -7,12 +7,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/devactivity"
 	"github.com/lyeith/eventbus/internal/devquiescence"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -22,14 +25,14 @@ type firehoseTestActivity struct {
 	refuseAfter               int
 }
 
-func (activity *firehoseTestActivity) BeginActivity(_, _ string) (func(error), error) {
+func (activity *firehoseTestActivity) BeginActivity(_, _ string) (*devactivity.Lease, error) {
 	activity.mu.Lock()
 	defer activity.mu.Unlock()
 	if activity.refuseAfter > 0 && activity.count >= activity.refuseAfter {
 		return nil, errors.New("test activity admission refused")
 	}
 	activity.count++
-	return func(err error) {
+	return devactivity.NewLease(func(err error) {
 		activity.mu.Lock()
 		defer activity.mu.Unlock()
 		activity.count--
@@ -37,7 +40,7 @@ func (activity *firehoseTestActivity) BeginActivity(_, _ string) (func(error), e
 		if err != nil {
 			activity.dirty++
 		}
-	}, nil
+	}), nil
 }
 
 func (activity *firehoseTestActivity) counts() (int, int, int) {
@@ -84,6 +87,23 @@ func newDevFirehose(t *testing.T, transport http.RoundTripper) (*FirehoseManager
 	stream, err := manager.CreateStream("retained", "bucket", "", "", 100, 3600)
 	require.NoError(t, err)
 	return manager, stream, activity
+}
+
+func TestFirehoseRecordLeaseReleasesOwnerAndObserverOnce(t *testing.T) {
+	manager, _, activity := newDevFirehose(t, nil)
+	t.Cleanup(func() { require.NoError(t, manager.Shutdown()) })
+	lease, err := manager.dev.beginRecord("record")
+	require.NoError(t, err)
+	require.Error(t, manager.DevResume(), "a newly accepted record must hold drain open")
+
+	finishDevLeases([]*devactivity.Lease{lease, lease}, nil)
+	finishDevLeases([]*devactivity.Lease{lease}, errors.New("late abort"))
+	require.NoError(t, manager.DevEvidence(), "a late abort cannot change an acknowledged record")
+	require.NoError(t, manager.DevResume(), "duplicate settlement must not decrement ownership twice")
+	count, completed, dirty := activity.counts()
+	require.Zero(t, count)
+	require.Equal(t, 1, completed)
+	require.Zero(t, dirty)
 }
 
 func TestDevDrainForcesBelowThresholdAndCleanupPutsThenResumesSameStream(t *testing.T) {
@@ -154,7 +174,7 @@ func TestDevResumeDoesNotLetQueuedForceFlushNewNormalRecords(t *testing.T) {
 	require.NoError(t, manager.DevBeginDrain())
 	stream.flushSlot <- struct{}{}
 	finished := make(chan error, 1)
-	go func() { finished <- manager.flushReady(manager.dev.forceContext, stream, true) }()
+	go func() { finished <- manager.flush(manager.dev.forceContext, stream, flushDrain) }()
 	require.Eventually(t, func() bool {
 		manager.dev.mu.Lock()
 		defer manager.dev.mu.Unlock()
@@ -313,9 +333,10 @@ func TestDevDrainTimeoutKeepsLeaseThroughResponseBodyCleanup(t *testing.T) {
 		}),
 		http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 			require.Equal(t, devquiescence.CleanupOnly, devquiescence.RequestMode(request))
-			complete, err := coordinator.BeginCleanup(snapshot.Generation, "cleanup", "fixture")
+			lease, err := coordinator.BeginCleanup(snapshot.Generation, "cleanup", "fixture")
 			require.NoError(t, err)
-			defer complete(nil)
+			var interrupted error
+			defer lease.Release(nil, &interrupted)
 			_, err = manager.PutRecord(stream, []byte("declared cleanup continuation"))
 			require.NoError(t, err)
 			writer.WriteHeader(http.StatusNoContent)
@@ -505,6 +526,96 @@ func TestDevShutdownJoinsForceOwnerAndSettlesFinalBufferedLease(t *testing.T) {
 	require.Zero(t, dirty)
 	require.NoError(t, manager.DevEvidence())
 	require.NoError(t, manager.Shutdown())
+}
+
+type interruptedReleases struct {
+	released   atomic.Int32
+	panicFirst bool
+}
+
+func (activity *interruptedReleases) BeginActivity(_, _ string) (*devactivity.Lease, error) {
+	return devactivity.NewLease(func(error) {
+		// Interrupt both the normal loop and the first outstanding release.
+		n := activity.released.Add(1)
+		if n == 1 && activity.panicFirst {
+			panic("private release failure")
+		}
+		if n <= 2 {
+			runtime.Goexit()
+		}
+	}), nil
+}
+
+func TestBackgroundFlushSurvivesInterruptedReleases(t *testing.T) {
+	for _, panicFirst := range []bool{false, true} {
+		manager := NewFirehoseManager("us-east-1", "000000000000", "http://127.0.0.1:1", "test", "test")
+		var requests atomic.Int32
+		manager.httpClient.Transport = firehoseTestTransport(func(*http.Request) (*http.Response, error) {
+			requests.Add(1)
+			return firehoseTestResponse(http.NoBody), nil
+		})
+		activity := &interruptedReleases{panicFirst: panicFirst}
+		require.NoError(t, manager.SetDevActivity(activity))
+		stream := dormantRetryStream(t, manager, "background")
+		_, err := manager.PutRecordBatch(stream, [][]byte{[]byte("first"), []byte("second"), []byte("third")})
+		require.NoError(t, err)
+		// A worker must survive the batch and never resend acknowledged records.
+		finished := make(chan error, 1)
+		go func() {
+			defer close(finished)
+			defer func() { _ = recover() }()
+			finished <- manager.flush(t.Context(), stream, flushDrain)
+		}()
+		err, returned := <-finished
+		assert.True(t, returned, "release terminated the flush worker")
+		assert.ErrorContains(t, err, "interrupted")
+		assert.ErrorContains(t, manager.DevEvidence(), "interrupted")
+		assert.ErrorContains(t, manager.Shutdown(), "interrupted")
+		require.Equal(t, int32(3), activity.released.Load())
+		require.Equal(t, int32(1), requests.Load())
+	}
+}
+
+func TestFirehoseInterruptedReleasePublishesTerminalResult(t *testing.T) {
+	for _, first := range []string{"shutdown", "abort"} {
+		t.Run(first, func(t *testing.T) {
+			manager := NewFirehoseManager("us-east-1", "000000000000", "http://127.0.0.1:1", "test", "test")
+			manager.httpClient.Transport = firehoseTestTransport(func(*http.Request) (*http.Response, error) {
+				return firehoseTestResponse(http.NoBody), nil
+			})
+			activity := &interruptedReleases{}
+			require.NoError(t, manager.SetDevActivity(activity))
+			stream, err := manager.CreateStream("interrupted", "bucket", "", "", 100, 3600)
+			require.NoError(t, err)
+			_, err = manager.PutRecordBatch(stream, [][]byte{[]byte("first"), []byte("second"), []byte("third")})
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if first == "shutdown" {
+				exited := make(chan struct{})
+				go func() {
+					defer close(exited)
+					_ = manager.ShutdownContext(ctx)
+					t.Error("synchronous shutdown swallowed Goexit")
+				}()
+				awaitFirehoseSignal(t, exited)
+			} else {
+				require.ErrorContains(t, manager.DevAbortJoin(ctx), "interrupted")
+			}
+			require.ErrorContains(t, manager.ShutdownContext(ctx), "interrupted")
+			require.Equal(t, int32(3), activity.released.Load(), "all owned releases must run")
+			if first == "abort" {
+				require.ErrorContains(t, manager.DevAbortJoin(ctx), "interrupted")
+				require.ErrorContains(t, manager.DevEvidence(), "3 retained records")
+			} else {
+				// The independent abort must be able to join the interrupted
+				// flush without losing the original shutdown result.
+				require.ErrorContains(t, manager.DevEvidence(), "interrupted")
+				require.NoError(t, manager.DevAbortJoin(ctx))
+				require.ErrorContains(t, manager.ShutdownContext(ctx), "interrupted")
+			}
+		})
+	}
 }
 
 func TestDevActivityOwnsDefaultTransportBeforeAnyStream(t *testing.T) {

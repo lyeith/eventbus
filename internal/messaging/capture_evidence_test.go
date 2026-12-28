@@ -48,7 +48,7 @@ func TestSNSCaptureErrReportsPostAcceptanceAdmissionEvidenceFailure(t *testing.T
 	delivery := &snsTestLambdaDelivery{}
 	broker.SetLambdaDelivery(delivery)
 	topic := broker.CreateTopic("retained-evidence")
-	_, err := broker.Subscribe(topic.ARN, "lambda", snsTestLambdaARN, nil)
+	_, err := broker.Subscribe(topic.arn, "lambda", snsTestLambdaARN, nil)
 	require.NoError(t, err)
 	failure := errors.New("admission capture unavailable")
 	writer := &snsAdmissionEvidenceWriter{failure: failure}
@@ -56,7 +56,7 @@ func TestSNSCaptureErrReportsPostAcceptanceAdmissionEvidenceFailure(t *testing.T
 	broker.SetSNSCapture(capture)
 	require.NoError(t, capture.Err())
 
-	result, err := broker.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Message: "accepted before outcome capture failed"})
+	result, err := broker.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Message: "accepted before outcome capture failed"})
 	require.NoError(t, err, "native Publish acceptance is retained after outcome capture failure")
 	require.NotEmpty(t, result.MessageID)
 	require.Len(t, delivery.admitted, 1)
@@ -68,7 +68,7 @@ func TestSNSCaptureErrReportsPostAcceptanceAdmissionEvidenceFailure(t *testing.T
 	require.Equal(t, result.MessageID, records[0].MessageID)
 	require.Equal(t, "scheduled", records[0].Deliveries[0].Status)
 
-	_, err = broker.PublishSNS(SNSPublishInput{TopicARN: topic.ARN, Message: "later refusal"})
+	_, err = broker.PublishSNS(SNSPublishInput{TopicARN: topic.arn, Message: "later refusal"})
 	require.Error(t, err, "terminal sink failure rejects a later publication before admission")
 	require.Len(t, delivery.admitted, 1)
 	require.Equal(t, 2, writer.calls, "failed sink is not written again")

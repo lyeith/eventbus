@@ -31,11 +31,6 @@ type DevIAMCredential struct {
 	Policy             map[string]any    `yaml:"policy,omitempty"`
 }
 
-func (cfg *Config) validateDevIAM() error {
-	_, err := compileDevIAMCredentials(cfg.IAMCredentials)
-	return err
-}
-
 func compileDevIAMCredentials(entries map[string]DevIAMCredential) (map[string]iamCredential, error) {
 	credentials := make(map[string]iamCredential, len(entries))
 	for key, fixture := range entries {

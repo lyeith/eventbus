@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -86,7 +87,7 @@ type admissionError bool
 
 func (e admissionError) Error() string   { return "private admission failure" }
 func (e admissionError) Retryable() bool { return bool(e) }
-func serviceFor(t *testing.T, clock *fakeClock, inv TargetInvoker, dev DevOptions) *Service {
+func serviceFor(t testing.TB, clock *fakeClock, inv TargetInvoker, dev DevOptions) *Service {
 	t.Helper()
 	dev.Clock = clock
 	service, err := New(Options{Region: "us-east-1", AccountID: "000000000000", Dev: dev}, inv)
@@ -94,13 +95,13 @@ func serviceFor(t *testing.T, clock *fakeClock, inv TargetInvoker, dev DevOption
 	t.Cleanup(func() { _ = service.Close(context.Background()) })
 	return service
 }
-func putRule(t *testing.T, s *Service, name string) string {
+func putRule(t testing.TB, s *Service, name string) string {
 	t.Helper()
 	arn, err := s.PutRule(t.Context(), PutRuleInput{Name: name, ScheduleExpression: "rate(1 minute)"})
 	require.NoError(t, err)
 	return arn
 }
-func putTarget(t *testing.T, s *Service, name string, target Target) {
+func putTarget(t testing.TB, s *Service, name string, target Target) {
 	t.Helper()
 	if target.Id == "" {
 		target.Id = "target"
@@ -112,7 +113,7 @@ func putTarget(t *testing.T, s *Service, name string, target Target) {
 	require.NoError(t, err)
 	require.Zero(t, result.FailedEntryCount)
 }
-func await[T any](t *testing.T, ch <-chan T) T {
+func await[T any](t testing.TB, ch <-chan T) T {
 	t.Helper()
 	select {
 	case value := <-ch:
@@ -155,16 +156,107 @@ func TestRateContractMinimumUnitsAndOverflow(t *testing.T) {
 		nativeError(t, err, "ValidationException")
 	}
 }
+func TestPutTargetsOwnsWholeBatchBeforeRegistrationCheck(t *testing.T) {
+	payload := `{"kind":"original"}`
+	attempts := 2
+	targets := []Target{
+		{Id: "first", Arn: testARN, Input: &payload, RetryPolicy: &RetryPolicy{MaximumRetryAttempts: &attempts}},
+		{Id: "second", Arn: testARN + ":live"},
+	}
+	var validated []string
+	s := serviceFor(t, newClock(), invoker{validate: func(_ context.Context, arn string) error {
+		validated = append(validated, arn)
+		if len(validated) == 1 {
+			// The integration can synchronously reuse the caller's entire
+			// batch, including a target whose registration is still to come.
+			payload, attempts = "invalid JSON", -1
+			targets[1].Id, targets[1].Arn = "changed", testARN+":other"
+		}
+		return nil
+	}}, DevOptions{})
+	putRule(t, s, "original")
+	result, err := s.PutTargets(t.Context(), PutTargetsInput{Rule: "original", Targets: targets})
+	require.NoError(t, err)
+	require.Zero(t, result.FailedEntryCount)
+	assert.Equal(t, []string{testARN, testARN + ":live"}, validated)
+	stored, err := s.ListTargetsByRule(ListTargetsInput{Rule: "original"})
+	require.NoError(t, err)
+	original, retries := `{"kind":"original"}`, 2
+	assert.Equal(t, []Target{
+		{Id: "first", Arn: testARN, Input: &original, RetryPolicy: &RetryPolicy{MaximumRetryAttempts: &retries}},
+		{Id: "second", Arn: testARN + ":live"},
+	}, stored.Targets)
+}
+
+func TestTargetRecipeSnapshotPreservesFieldPresence(t *testing.T) {
+	s := serviceFor(t, newClock(), invoker{}, DevOptions{})
+	putRule(t, s, "snapshot")
+	target := Target{Id: "target", Arn: testARN, RetryPolicy: &RetryPolicy{},
+		InputTransformer: &InputTransformer{InputPathsMap: map[string]string{}, InputTemplate: `{"ok":true}`}}
+	putTarget(t, s, "snapshot", target)
+	listed, err := s.ListTargetsByRule(ListTargetsInput{Rule: "snapshot"})
+	require.NoError(t, err)
+	require.Len(t, listed.Targets, 1)
+	// The typed view retains an explicitly supplied empty map. Native
+	// JSON still omits it and includes the explicitly supplied policy.
+	assert.Equal(t, target, listed.Targets[0])
+	wire, err := json.Marshal(listed.Targets[0])
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"Id":"target","Arn":"`+testARN+`","RetryPolicy":{},"InputTransformer":{"InputTemplate":"{\"ok\":true}"}}`, string(wire))
+}
+
+func TestTargetRecipeFollowsWholeReplacementAndFreshEvents(t *testing.T) {
+	clock := newClock()
+	payloads := make(chan string, 1)
+	s := serviceFor(t, clock, invoker{admit: func(_ context.Context, _ string, payload []byte) error {
+		payloads <- string(payload)
+		return nil
+	}}, DevOptions{})
+	putRule(t, s, "recipe")
+	target := Target{InputTransformer: &InputTransformer{
+		InputPathsMap: map[string]string{"when": "$.time"},
+		InputTemplate: `{"at":<when>,"rule":<aws.events.rule-name>}`,
+	}}
+	putTarget(t, s, "recipe", target)
+	target.InputTransformer.InputPathsMap["when"] = "$.id"
+	target.InputTransformer.InputTemplate = "{}"
+	listed, err := s.ListTargetsByRule(ListTargetsInput{Rule: "recipe"})
+	require.NoError(t, err)
+	require.Len(t, listed.Targets, 1)
+	recipe := listed.Targets[0].InputTransformer
+	require.Equal(t, "$.time", recipe.InputPathsMap["when"])
+	require.Equal(t, `{"at":<when>,"rule":<aws.events.rule-name>}`, recipe.InputTemplate)
+	recipe.InputPathsMap["when"], recipe.InputTemplate = "$.source", "true"
+	fire := func() string {
+		await(t, clock.registered)
+		clock.advance(time.Minute)
+		return await(t, payloads)
+	}
+	assert.Equal(t, `{"at":"2030-01-02T03:05:05Z","rule":"recipe"}`, fire())
+	assert.Equal(t, `{"at":"2030-01-02T03:06:05Z","rule":"recipe"}`, fire())
+	path := "$.source"
+	putTarget(t, s, "recipe", Target{InputPath: &path})
+	path = "$.region"
+	assert.Equal(t, `"aws.events"`, fire())
+	putTarget(t, s, "recipe", Target{Input: pointer(" 123 ")})
+	assert.Equal(t, " 123 ", fire())
+	putTarget(t, s, "recipe", Target{})
+	var event scheduledEvent
+	require.NoError(t, json.Unmarshal([]byte(fire()), &event))
+	assert.Equal(t, "2030-01-02T03:09:05Z", event.Time)
+}
+
 func TestRuleUpdatesRetainTargetsAndReplaceOmittedMetadata(t *testing.T) {
 	clock := newClock()
 	s := serviceFor(t, clock, invoker{}, DevOptions{})
 	arn, err := s.PutRule(t.Context(), PutRuleInput{Name: "owned", Description: "prior", ScheduleExpression: "rate(1 minute)", State: "DISABLED", EventBusName: "arn:aws:events:us-east-1:000000000000:event-bus/default"})
 	require.NoError(t, err)
 	assert.Equal(t, "arn:aws:events:us-east-1:000000000000:rule/owned", arn)
-	target := Target{Id: "target", Arn: testARN, Input: pointer(`{"original":true}`), RetryPolicy: &RetryPolicy{MaximumRetryAttempts: pointer(2)}}
+	target := Target{Id: "target", Arn: testARN, Input: pointer(`{"original":true}`), RetryPolicy: &RetryPolicy{MaximumRetryAttempts: pointer(2), MaximumEventAgeInSeconds: pointer(60)}}
 	putTarget(t, s, "owned", target)
 	*target.Input = "{}"
 	*target.RetryPolicy.MaximumRetryAttempts = 0
+	*target.RetryPolicy.MaximumEventAgeInSeconds = 120
 	_, err = s.PutRule(t.Context(), PutRuleInput{Name: "owned", ScheduleExpression: "rate(2 minutes)"})
 	require.NoError(t, err)
 	rule, err := s.DescribeRule(RuleInput{Name: "owned"})
@@ -177,11 +269,14 @@ func TestRuleUpdatesRetainTargetsAndReplaceOmittedMetadata(t *testing.T) {
 	require.Len(t, targets.Targets, 1)
 	assert.Equal(t, `{"original":true}`, *targets.Targets[0].Input)
 	assert.Equal(t, 2, *targets.Targets[0].RetryPolicy.MaximumRetryAttempts)
+	assert.Equal(t, 60, *targets.Targets[0].RetryPolicy.MaximumEventAgeInSeconds)
 	*targets.Targets[0].Input = "changed"
 	*targets.Targets[0].RetryPolicy.MaximumRetryAttempts = 100
+	*targets.Targets[0].RetryPolicy.MaximumEventAgeInSeconds = 300
 	targets, err = s.ListTargetsByRule(ListTargetsInput{Rule: "owned"})
 	require.NoError(t, err)
 	assert.Equal(t, 2, *targets.Targets[0].RetryPolicy.MaximumRetryAttempts)
+	assert.Equal(t, 60, *targets.Targets[0].RetryPolicy.MaximumEventAgeInSeconds)
 	putTarget(t, s, "owned", Target{Id: "target", Arn: testARN})
 	targets, err = s.ListTargetsByRule(ListTargetsInput{Rule: "owned"})
 	require.NoError(t, err)
@@ -374,6 +469,8 @@ func TestAcceptedAdmissionRetryRetainsPayloadAcrossDisableRemovalAndClose(t *tes
 		mu.Unlock()
 		if attempt == 1 {
 			initial <- append([]byte(nil), payload...)
+			// An invoker can reuse its buffer even when it fails.
+			clear(payload)
 			return admissionError(true)
 		}
 		retry <- append([]byte(nil), payload...)
@@ -397,7 +494,7 @@ func TestAcceptedAdmissionRetryRetainsPayloadAcrossDisableRemovalAndClose(t *tes
 	go func() { closing <- s.Close(context.Background()) }()
 	clock.advance(time.Second)
 	retried := await(t, retry)
-	assert.JSONEq(t, string(original), string(retried))
+	assert.Equal(t, original, retried)
 	select {
 	case err := <-closing:
 		t.Fatalf("close returned before accepted retry joined: %v", err)
@@ -410,6 +507,115 @@ func TestAcceptedAdmissionRetryRetainsPayloadAcrossDisableRemovalAndClose(t *tes
 	assert.Equal(t, "accepted", out.Status)
 	require.NoError(t, s.DevEvidence())
 }
+
+func TestRetryAttemptsOwnTheirPayloads(t *testing.T) {
+	clock := newClock()
+	const input = `{ "price" : 1.20 }`
+	attempts := make(chan string, 3)
+	outcomes := make(chan Outcome, 1)
+	s := serviceFor(t, clock, invoker{admit: func(_ context.Context, _ string, payload []byte) error {
+		attempts <- string(payload)
+		clear(payload)
+		return admissionError(true)
+	}}, DevOptions{Observe: func(out Outcome) { outcomes <- out }})
+	putRule(t, s, "mutating")
+	putTarget(t, s, "mutating", Target{Input: pointer(input), RetryPolicy: &RetryPolicy{MaximumRetryAttempts: pointer(2)}})
+	await(t, clock.registered)
+	clock.advance(time.Minute)
+	assert.Equal(t, input, await(t, attempts))
+	for _, backoff := range []time.Duration{time.Second, 2 * time.Second} {
+		// The next cadence can be armed before the first retry timer.
+		for await(t, clock.registered) > backoff {
+		}
+		clock.advance(backoff)
+		assert.Equal(t, input, await(t, attempts))
+	}
+	outcome := await(t, outcomes)
+	assert.Equal(t, 3, outcome.Attempts)
+	assert.Equal(t, "failed", outcome.Status)
+	assert.Equal(t, "TargetAdmissionFailed", outcome.Code)
+}
+
+func TestTargetDeliveryRetryLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		retries int
+		code    string
+	}{
+		{"no retries", 0, "TargetAdmissionFailed"},
+		{"age reached during first admission", 1, "EventAgeExceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newClock()
+			s := serviceFor(t, clock, invoker{admit: func(_ context.Context, _ string, payload []byte) error {
+				clear(payload)
+				clock.advance(time.Minute)
+				return admissionError(true)
+			}}, DevOptions{})
+			target := Target{Arn: testARN, RetryPolicy: &RetryPolicy{MaximumRetryAttempts: &tc.retries, MaximumEventAgeInSeconds: pointer(60)}}
+			delivery := newTargetDelivery(target, "rule", "event", clock.Now())
+			delivery.payload = []byte("{}")
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			delivery.admit(ctx, s.invoker)
+			s.retry(ctx, &delivery)
+			assert.Equal(t, 1, delivery.outcome.Attempts)
+			assert.Equal(t, tc.code, delivery.outcome.Code)
+		})
+	}
+}
+
+func benchmarkTransformedTarget() Target {
+	return Target{Id: "target", Arn: testARN, InputTransformer: &InputTransformer{
+		InputPathsMap: map[string]string{"id": "$.id", "at": "$.time", "resource": "$.resources[0]"},
+		InputTemplate: `{"type":"scheduled","id":<id>,"at":<at>,"resource":<resource>,"context":{"rule":<aws.events.rule-name>}}`,
+	}}
+}
+
+func BenchmarkEventBridgeTargetRegistration(b *testing.B) {
+	s := serviceFor(b, newClock(), invoker{}, DevOptions{})
+	putRule(b, s, "measure")
+	input := PutTargetsInput{Rule: "measure", Targets: []Target{benchmarkTransformedTarget()}}
+	b.ReportAllocs()
+	for b.Loop() {
+		result, err := s.PutTargets(b.Context(), input)
+		if err != nil || result.FailedEntryCount != 0 {
+			b.Fatalf("registration failed %+v, %v", result, err)
+		}
+	}
+}
+
+// Measure one firing through accepted admission, including the fake clock
+// and observation. An invoker that succeeds immediately isolates local work.
+func BenchmarkEventBridgeTargetDelivery(b *testing.B) {
+	input := pointer(`"` + strings.Repeat("x", 8190) + `"`)
+	for _, tc := range []struct {
+		name   string
+		target Target
+	}{
+		{"event", Target{}},
+		{"transformer", benchmarkTransformedTarget()},
+		{"input_8KiB", Target{Input: input}},
+		{"input_8KiB_no_retries", Target{Input: input, RetryPolicy: &RetryPolicy{MaximumRetryAttempts: pointer(0)}}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			clock := newClock()
+			outcomes := make(chan Outcome, 1)
+			s := serviceFor(b, clock, invoker{}, DevOptions{Observe: func(out Outcome) { outcomes <- out }})
+			putRule(b, s, "measure")
+			putTarget(b, s, "measure", tc.target)
+			b.ReportAllocs()
+			for b.Loop() {
+				await(b, clock.registered)
+				clock.advance(time.Minute)
+				if out := await(b, outcomes); out.Status != "accepted" || out.Attempts != 1 {
+					b.Fatalf("unexpected outcome %+v", out)
+				}
+			}
+		})
+	}
+}
+
 func TestCloseCancellationStillJoinsCallbackAndRetainsUncertainty(t *testing.T) {
 	clock := newClock()
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -438,6 +644,54 @@ func TestCloseCancellationStillJoinsCallbackAndRetainsUncertainty(t *testing.T) 
 	releaseCallback()
 	require.ErrorIs(t, await(t, closed), context.Canceled)
 	require.ErrorIs(t, s.Close(context.Background()), context.Canceled)
+}
+
+func TestCloseFollowerCannotAbortAcceptedRetry(t *testing.T) {
+	clock := newClock()
+	attempts := make(chan int, 2)
+	outcomes := make(chan Outcome, 1)
+	n := 0
+	s := serviceFor(t, clock, invoker{admit: func(context.Context, string, []byte) error {
+		n++
+		attempts <- n
+		if n == 1 {
+			return admissionError(true)
+		}
+		return nil
+	}}, DevOptions{Observe: func(o Outcome) { outcomes <- o }})
+	t.Cleanup(s.DevDiscardPendingAdmissions)
+	putRule(t, s, "first-close")
+	putTarget(t, s, "first-close", Target{})
+	await(t, clock.registered)
+	clock.advance(time.Minute)
+	require.Equal(t, 1, await(t, attempts))
+	for await(t, clock.registered) >= time.Minute {
+	}
+	const peers = 16
+	results := make(chan error, peers+1)
+	go func() { results <- s.Close(t.Context()) }()
+	await(t, s.ctx.Done()) // Intake stopped, accepted retry still owned.
+	expired, cancel := context.WithCancel(t.Context())
+	cancel()
+	entered := make(chan struct{})
+	for range peers {
+		go func() {
+			entered <- struct{}{}
+			results <- s.Close(expired)
+		}()
+	}
+	for range peers {
+		await(t, entered)
+	}
+	require.NoError(t, s.deliveryCtx.Err(), "a follower canceled the original admission")
+	require.Empty(t, results)
+	clock.advance(time.Second)
+	require.Equal(t, 2, await(t, attempts))
+	require.Equal(t, "accepted", await(t, outcomes).Status)
+	for range peers + 1 {
+		require.NoError(t, await(t, results))
+	}
+	require.NoError(t, s.DevEvidence())
 }
 func TestInterruptedDeliveryOwnershipIsSticky(t *testing.T) {
 	for _, interrupt := range []func(){func() { panic("private panic") }, runtime.Goexit} {
@@ -499,4 +753,40 @@ func TestTargetRetryFailureDoesNotDelayOtherTargetRetry(t *testing.T) {
 	assert.Equal(t, 2, outcome.Attempts)
 	releaseCallback()
 	require.NoError(t, s.Close(t.Context()))
+}
+
+// Signal after taking the initial cancellation snapshot so the caller can
+// cancel while the registry still prevents publication.
+type initialRuleCheck struct {
+	context.Context
+	checked chan struct{}
+	once    sync.Once
+}
+
+func (ctx *initialRuleCheck) Err() error {
+	err := ctx.Context.Err()
+	ctx.once.Do(func() { close(ctx.checked) })
+	return err
+}
+
+func TestPutRuleCanceledBeforePublicationDoesNotCreate(t *testing.T) {
+	s := serviceFor(t, newClock(), invoker{}, DevOptions{})
+	parent, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ctx := &initialRuleCheck{Context: parent, checked: make(chan struct{})}
+	input := PutRuleInput{Name: "canceled", ScheduleExpression: "rate(1 minute)"}
+	done := make(chan error, 1)
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		go func() {
+			_, err := s.PutRule(ctx, input)
+			done <- err
+		}()
+		await(t, ctx.checked)
+		cancel()
+	}()
+	require.ErrorIs(t, await(t, done), context.Canceled)
+	_, err := s.DescribeRule(RuleInput{Name: input.Name})
+	nativeError(t, err, "ResourceNotFoundException")
 }

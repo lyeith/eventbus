@@ -19,12 +19,12 @@ func TestSNSFIFOExpiryKeepsNativeGroupScopeAndDuplicateCapture(t *testing.T) {
 			require.NoError(t, err)
 			var capture bytes.Buffer
 			broker.SetSNSCapture(NewSNSCapture(&capture))
-			input := SNSPublishInput{TopicARN: topic.ARN, Message: "body", MessageGroupID: "east", MessageDeduplicationID: "same"}
+			input := SNSPublishInput{TopicARN: topic.arn, Message: "body", MessageGroupID: "east", MessageDeduplicationID: "same"}
 			first, err := broker.PublishSNS(input)
 			require.NoError(t, err)
-			topic.publishMu.Lock()
-			originalBound := topic.dedupExpiry
-			topic.publishMu.Unlock()
+			state := lockTestTopic(t, broker, topic)
+			originalBound := state.dedup.earliest
+			state.unlock()
 			require.WithinDuration(t, time.Now().Add(5*time.Minute), originalBound, time.Second)
 
 			input.MessageGroupID = "west"
@@ -41,24 +41,26 @@ func TestSNSFIFOExpiryKeepsNativeGroupScopeAndDuplicateCapture(t *testing.T) {
 			duplicate, err := broker.PublishSNS(input)
 			require.NoError(t, err)
 			require.Equal(t, second, duplicate)
-			topic.publishMu.Lock()
-			require.Equal(t, originalBound, topic.dedupExpiry, "duplicates cannot extend the five-minute window")
+			state = lockTestTopic(t, broker, topic)
+			duplicateBound := state.dedup.earliest
 			expired := time.Now().Add(-time.Second)
-			for key, entry := range topic.dedup {
-				entry.Expires = expired
-				topic.dedup[key] = entry
+			for key, entry := range state.dedup.entries {
+				entry.expires = expired
+				state.dedup.entries[key] = entry
 			}
-			topic.dedupExpiry = time.Time{}
-			topic.publishMu.Unlock()
+			state.dedup.earliest = time.Time{}
+			state.unlock()
+			require.Equal(t, originalBound, duplicateBound, "duplicates cannot extend the five-minute window")
 
 			afterExpiry, err := broker.PublishSNS(input)
 			require.NoError(t, err)
 			require.NotEqual(t, second.MessageID, afterExpiry.MessageID)
 			require.Equal(t, fmt.Sprint(sequence+1), afterExpiry.SequenceNumber)
-			topic.publishMu.Lock()
-			require.Len(t, topic.dedup, 1)
-			require.True(t, topic.dedupExpiry.After(time.Now()))
-			topic.publishMu.Unlock()
+			state = lockTestTopic(t, broker, topic)
+			remaining, nextBound := len(state.dedup.entries), state.dedup.earliest
+			state.unlock()
+			require.Equal(t, 1, remaining)
+			require.True(t, nextBound.After(time.Now()))
 			records := snsLambdaCaptureRecords(t, &capture)
 			require.Len(t, records, 4)
 			require.Equal(t, true, records[2].Details["deduplicated"])
@@ -69,29 +71,27 @@ func TestSNSFIFOExpiryKeepsNativeGroupScopeAndDuplicateCapture(t *testing.T) {
 	}
 }
 
-func TestMessagingDedupExpiryConservativeBoundAndInclusiveExpiry(t *testing.T) {
+func TestMessagingExpiryConservativeBoundAndInclusiveExpiry(t *testing.T) {
 	now := time.Now()
-	entries := map[string]snsDeduplication{
-		"expired": {Expires: now},
-		"live":    {Expires: now.Add(time.Minute)},
-	}
-	var bound time.Time
-	expires := func(entry snsDeduplication) time.Time { return entry.Expires }
-	pruneDedupEntries(entries, &bound, now, expires)
-	require.NotContains(t, entries, "expired")
-	require.Equal(t, now.Add(time.Minute), bound)
-	entries["live"] = snsDeduplication{Expires: now.Add(5 * time.Minute)}
-	lowerDedupExpiry(&bound, entries["live"].Expires)
-	require.Equal(t, now.Add(time.Minute), bound, "replacement can leave an early bound")
-	entries["earlier"] = snsDeduplication{Expires: now.Add(30 * time.Second)}
-	lowerDedupExpiry(&bound, entries["earlier"].Expires)
-	require.Equal(t, now.Add(30*time.Second), bound)
-	pruneDedupEntries(entries, &bound, now.Add(30*time.Second-time.Nanosecond), expires)
-	require.Contains(t, entries, "earlier")
-	pruneDedupEntries(entries, &bound, now.Add(30*time.Second), expires)
-	require.NotContains(t, entries, "earlier")
-	require.Equal(t, now.Add(5*time.Minute), bound)
-	pruneDedupEntries(entries, &bound, now.Add(5*time.Minute), expires)
-	require.Empty(t, entries)
-	require.True(t, bound.IsZero())
+	var history expiryMap[string]
+	history.put("expired", "old", now)
+	history.put("live", "first", now.Add(time.Minute))
+	history.prune(now)
+	require.NotContains(t, history.entries, "expired")
+	require.Equal(t, now.Add(time.Minute), history.earliest)
+	history.put("live", "replacement", now.Add(5*time.Minute))
+	require.Equal(t, now.Add(time.Minute), history.earliest, "replacement can leave an early bound")
+	history.put("earlier", "out of order", now.Add(30*time.Second))
+	require.Equal(t, now.Add(30*time.Second), history.earliest)
+	history.prune(now.Add(30*time.Second - time.Nanosecond))
+	require.Contains(t, history.entries, "earlier")
+	_, current := history.get("earlier", now.Add(30*time.Second))
+	require.False(t, current, "lookup respects expiry without housekeeping")
+	require.Contains(t, history.entries, "earlier")
+	history.prune(now.Add(30 * time.Second))
+	require.NotContains(t, history.entries, "earlier")
+	require.Equal(t, now.Add(5*time.Minute), history.earliest)
+	history.prune(now.Add(5 * time.Minute))
+	require.Empty(t, history.entries)
+	require.True(t, history.earliest.IsZero())
 }

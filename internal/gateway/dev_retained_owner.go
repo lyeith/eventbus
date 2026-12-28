@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/lyeith/eventbus/internal/devquiescence"
+	"github.com/lyeith/eventbus/internal/lifecycle"
 )
 
 // This opt-in harness adapter transfers HTTP ownership to the retained broker
@@ -76,12 +77,13 @@ func newRetainedGateway(cfg Config, options Options) (*retainedGateway, error) {
 	if options.FrontendProxy != "" {
 		return nil, errors.New("retained gateway does not support an unjoined frontend proxy")
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	dialer := &net.Dialer{Timeout: retainedControlBudget, KeepAlive: 30 * time.Second}
+	client, transport := newGatewayClient(dialer.DialContext)
 	transport.Proxy = nil // The exclusive loopback control plane must not use environment proxies.
 	owner := &retainedGateway{url: cfg.RetainedOwnerControlURL, transport: transport, budget: retainedControlBudget,
 		continuations: cfg.RetainedOwnerContinuationPort != 0,
 		pending:       make(map[string]retainedPending), wake: make(chan struct{}), reconcileGate: make(chan struct{}, 1), shutdownSignal: make(chan struct{})}
-	owner.client = &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	owner.client = client
 	ctx, cancel := context.WithTimeout(context.Background(), owner.controlBudget())
 	defer cancel()
 	snapshot, err := owner.snapshot(ctx)
@@ -482,11 +484,10 @@ func retainedGatewaySnapshotAllows(snapshot devquiescence.Snapshot, kind string)
 }
 
 func (owner *retainedGateway) close(ctx context.Context) error {
+	defer owner.transport.CloseIdleConnections()
 	if owner.monitorCancel != nil {
 		owner.monitorCancel()
-		select {
-		case <-owner.monitorDone:
-		case <-ctx.Done():
+		if lifecycle.Wait(ctx, owner.monitorDone) != nil {
 			return errRetainedOwnership
 		}
 	}
@@ -509,7 +510,6 @@ func (owner *retainedGateway) close(ctx context.Context) error {
 	owner.mu.Lock()
 	fatal := owner.fatal
 	owner.mu.Unlock()
-	owner.transport.CloseIdleConnections()
 	return fatal
 }
 

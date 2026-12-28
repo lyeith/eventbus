@@ -14,14 +14,20 @@ import (
 	"time"
 )
 
+const hangingNodeWithDescendant = `import {spawn} from 'node:child_process';
+` + nodeMarkerSource + `export async function handler(event) {
+  const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], {stdio:'inherit'});
+  publishMarker(process.env.PIDS, [process.pid, child.pid]);
+  await new Promise(()=>{});
+}`
+
 func TestEventCloseDeadlineCancelsQueuedAndJoinsDescendants(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("Node unavailable")
 	}
 	directory := t.TempDir()
 	marker := filepath.Join(directory, "pids")
-	writeFixture(t, directory, "hang.mjs", `import {spawn} from 'node:child_process'; import fs from 'node:fs';
-export async function handler(event) { const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'inherit'}); fs.writeFileSync(process.env.PIDS,JSON.stringify([process.pid,child.pid])); await new Promise(()=>{}); }`)
+	writeFixture(t, directory, "hang.mjs", hangingNodeWithDescendant)
 	service := newAsyncTestService(t, map[string]Function{"hang": {Runtime: "node", Handler: "hang.mjs.handler", Timeout: time.Minute, Environment: map[string]string{"PIDS": marker}}}, directory, &DevAsyncConfig{Workers: 1, Capacity: 2, RetryDelays: []time.Duration{0, 0}})
 	first, err := service.Admit(context.Background(), InvokeInput{FunctionName: "hang", Payload: []byte(`{"first":true}`)})
 	if err != nil {

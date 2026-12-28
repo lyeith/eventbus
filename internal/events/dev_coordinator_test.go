@@ -3,15 +3,16 @@ package events
 import (
 	"context"
 	"encoding/json"
-	"github.com/lyeith/eventbus/internal/devactivity"
-	"github.com/lyeith/eventbus/internal/devquiescence"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lyeith/eventbus/internal/devactivity"
+	"github.com/lyeith/eventbus/internal/devquiescence"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type sourceAttempt struct {
@@ -29,22 +30,22 @@ type realSourceProbe struct {
 func newRealSource(source devactivity.Source) *realSourceProbe {
 	return &realSourceProbe{source: source, attempts: make(chan sourceAttempt, 30), completed: make(chan error, 30)}
 }
-func (p *realSourceProbe) BeginSource(kind, id string) (func(error), <-chan struct{}, error) {
-	complete, changed, err := p.source.BeginSource(kind, id)
+func (p *realSourceProbe) BeginSource(kind, id string) (*devactivity.Lease, <-chan struct{}, error) {
+	lease, changed, err := p.source.BeginSource(kind, id)
 	p.attempts <- sourceAttempt{kind, id, err}
 	if err != nil && p.refused != nil {
 		p.refused()
 	}
-	if complete == nil {
+	if lease == nil {
 		return nil, changed, err
 	}
-	return func(failure error) {
-		complete(failure)
+	return devactivity.NewLease(func(failure error) {
+		lease.Release(failure, &failure)
 		p.completed <- failure
 		if p.release != nil {
 			p.release()
 		}
-	}, changed, err
+	}), changed, err
 }
 func hold(t *testing.T, owner *devquiescence.Coordinator) devquiescence.Snapshot {
 	t.Helper()
@@ -248,21 +249,21 @@ func TestCapacityParksDueOccurrenceAndWakesWithoutDiscarding(t *testing.T) {
 	assert.Zero(t, owner.Snapshot().WorkCount)
 }
 
-type brokenSource struct {
-	admit func() (func(error), <-chan struct{}, error)
-}
+type brokenSource func() (*devactivity.Lease, <-chan struct{}, error)
 
-func (s brokenSource) BeginSource(string, string) (func(error), <-chan struct{}, error) {
-	return s.admit()
+func (s brokenSource) BeginSource(string, string) (*devactivity.Lease, <-chan struct{}, error) {
+	return s()
 }
 func TestBrokenSourceContractsRetainStickyEvidenceAndJoin(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		source brokenSource
 	}{
-		{"nil-completion", brokenSource{admit: func() (func(error), <-chan struct{}, error) { return nil, make(chan struct{}), nil }}},
-		{"panic-admission", brokenSource{admit: func() (func(error), <-chan struct{}, error) { panic("private") }}},
-		{"panic-release", brokenSource{admit: func() (func(error), <-chan struct{}, error) { return func(error) { panic("private") }, nil, nil }}},
+		{"nil-completion", func() (*devactivity.Lease, <-chan struct{}, error) { return nil, make(chan struct{}), nil }},
+		{"panic-admission", func() (*devactivity.Lease, <-chan struct{}, error) { panic("private") }},
+		{"panic-release", func() (*devactivity.Lease, <-chan struct{}, error) {
+			return devactivity.NewLease(func(error) { panic("private") }), nil, nil
+		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			clock := newClock()
@@ -341,4 +342,16 @@ func TestCloseJoinsSourceCompletionAfterNativePublication(t *testing.T) {
 	}
 	releaseCallback()
 	require.NoError(t, await(t, closed))
+}
+
+func TestRecurringSourceReleaseCannotEndIntake(t *testing.T) {
+	s := &Service{}
+	finished := make(chan bool, 1)
+	go func() {
+		defer close(finished)
+		s.releaseSource(devactivity.NewLease(func(error) { runtime.Goexit() }), nil)
+		finished <- true
+	}()
+	require.True(t, <-finished, "a release ended the intake goroutine")
+	require.ErrorContains(t, s.DevEvidence(), "interrupted")
 }

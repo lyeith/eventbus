@@ -11,8 +11,9 @@ internal/
   server/                AWS protocol selection, routing and /health
   awsprotocol/           Shared wire mechanics, target extraction and request IDs
   devcapture/            Harness JSONL append/sync, failure and file ownership
-  devactivity/           Optional typed source/descendant ownership ports
+  devactivity/           Optional source and descendant leases with one release
   devquiescence/         Retained-owner fence, source leases, cleanup and resumable generations
+  lifecycle/             Single cleanup result and bounded waits on another owner's completion
   listen/                The -host flag: which address listeners bind and the origin that reaches it
   localexec/             Shared process groups, descendant cleanup and capped output
   gateway/               REQUEST/IAM request authentication and HTTP/Lambda proxy
@@ -20,6 +21,7 @@ internal/
   cognito/               SQLite identities, lifecycle, shared challenge state, SRP/auth and JWT/JWKS
   cognitotrigger/        Configured trigger events, responses, deadlines and execution port
   messaging/             Shared registry; separate queue and topic engines/adapters
+  registration/          Owner check, exclusive state access and retirement of a handle
   eventsource/           Native SQS mapping state, bounded workers and completion-based ack
   sqsevent/              Shared native SQS Lambda wire types
   consumer/              Dev recipe configuration, polling, settlement and processes
@@ -198,7 +200,7 @@ and [ticket ownership](ISSUE-TRIAGE.md).
   before joining file closure. Services own schemas, timestamps and acceptance.
 - `devquiescence` owns the process-exclusive source fence, counted HTTP envelopes,
   non-expiring gateway leases, declared cleanup epochs, held proof and resume.
-  `devactivity` owns optional source/descendant ports, not service policy. Native
+  `devactivity` owns the optional source and descendant lease types. Native
   owners retain execution, SQS custody/settlement and Firehose retry/force-flush;
   app composes the profile, gateway leases ingress before auth/body/Invoke.
   Applications own callback configuration, authentication and exact cleanup.
@@ -214,16 +216,63 @@ and [ticket ownership](ISSUE-TRIAGE.md).
   signal 0 while the runner reaps. Only ESRCH resolves that error; a remaining
   group or another probe error preserves ownership uncertainty.
 
-Production import rules are enforced by `tests/architecture_test.go`, including
-platform and optional-build sources. New state owners require explicit
-classification; composition tests may import multiple real services. PR/main CI
-runs this guard with unit race checks, while SDK checks run only their owner
-and the tagged unchanged Swagger proof.
+[`tests/architecture_test.go`](../tests/architecture_test.go) checks direct
+internal imports in non-test Go files at the module root and under `cmd` and
+`internal`, including platform and optional builds. New commands and state
+owners require classification. Composition tests may import several services.
+The guard runs in the CI race suite. It cannot detect two owners of the same
+decision inside one package. [The source count](../scripts/measure.sh) uses
+the same roots and file exclusions.
 
 Add an interface at a real consumer boundary; keep store implementation details
 private. Application acceptance behavior belongs in the consuming application.
 
+## Resource ownership
+
+Decide what a request selects before sharing code. A name can be reused.
+A handle identifies one registration. An admitted delivery can outlive both.
+
+| Operation | What survives a change of owner |
+| --- | --- |
+| [SQS](../internal/messaging/sqs_queue.go) and [SNS](../internal/messaging/sns_topic.go) | A selected handle can access only its original state. The next independent request may look up a new resource by name. |
+| [Queue mappings](../internal/eventsource/service.go) and consumers | A mapping retains its queue through updates. A new consumer poll may resolve a new queue. Settlement always uses the queue that issued the lease. |
+| [SNS delivery](../internal/messaging/sns_delivery.go) | The publication selects routes once. Standard topics release the lock for planning, verify the original registration at intent capture and deliver independently. FIFO topics serialize their SQS submissions. The retry owner keeps accepted payloads. |
+| [Gateway](../internal/gateway/gateway.go) | One compiled route selects the integration. A request retains its captured path components through projection. Closing the socket pool is final. Unresolved retained-owner receipts can be reconciled again. |
+| [Firehose](../internal/firehose/manager.go) | A stopping stream keeps its name and records until a successful final flush. Delete can retry a failed flush. Manager shutdown publishes a single result. |
+| [EventBridge](../internal/events/service.go) | Rule writes can retry selection by name. First admissions serialize with writes. Reads can proceed during admission. An occurrence keeps its target and input through retries. Each invocation owns the bytes it receives. |
+| [Scheduler](../internal/scheduler/service.go) | Create snapshots the target and rechecks token and time after registration checks. Each retry substitutes its own execution ID and attempt number. A completed schedule removes only itself. |
+| [SSM](../internal/ssm/store.go) | The store keeps the latest 100 revisions per normalized name. A reused slot must still match the requested version. Readers receive detached values. |
+| [SES](../internal/ses/events.go) | Send selects destinations before capture. Later outcomes select current destinations on the original configuration set. |
+| [Lambda](../internal/lambda/dev_registration.go) | Publishing a replacement retires the old generation from warm reuse before joining its workers. Already admitted work keeps its selected function. Only final close releases synchronous execution and capture. |
+
+Use [registration.Entry](../internal/registration/entry.go) for a handle
+with one owner, exclusive access to mutable state and irreversible retirement.
+The service owns its indexes and decides when retirement is legal. Look up
+the handle, release the index lock, then acquire the entry with its owner.
+Keep state inside that acquisition. A transfer acquires both queues in name
+order. Retirement takes the entry first and briefly holds the index lock
+while removing the resource and revoking access. The broker never waits for
+an entry while holding its registry lock. Use the original handle through
+settlement.
+
 ## Common patterns and their owners
+
+Use [`lifecycle.Once`](../internal/lifecycle/join.go) when cleanup is final
+and every caller must join it. The first caller owns the budget. Later callers
+receive that result, including failure. Use `lifecycle.Completion` for a final
+operation whose followers can stop waiting. The listener and Firehose run
+it on the initiating caller. The trigger runner starts a background owner.
+Use `lifecycle.Wait` for a signal that the service already owns. Completion
+has priority over simultaneous cancellation. Keep retryable stream deletion
+and retained receipt reconciliation outside the once guard.
+
+An optional [activity lease](../internal/devactivity/ports.go) holds the
+observer callback privately. Call `Release` with the service's error slot
+for inline completion. Use `Join` when a worker must survive an interrupted
+callback and settle its peers. Save the returned error. Use `Run` around
+HTTP work whose return determines whether the envelope completed cleanly.
+All paths release the same lease at most once. The owner must keep the
+lease through the last actual operation, even after cancellation.
 
 | Pattern | Owner and boundary |
 | --- | --- |
@@ -236,12 +285,12 @@ private. Application acceptance behavior belongs in the consuming application.
 | MFA enrollment and preferences | Cognito `mfa_store.go` owns atomic authorization and exact-secret promotion; HTTP maps refusals |
 | Shared challenge continuation state | Cognito `challenge_state.go`; custom trigger decisions stay in `custom_auth.go` |
 | Password policy and credential revision | Cognito `password_policy.go` and store lifecycle; keep existing distinct error formatting |
-| SQS/SNS dedup expiry | Messaging `dedup_expiry.go` shares conservative earliest-expiry bookkeeping; queue/topic owners retain native identity and sequence policy |
+| SQS and SNS expiry | Messaging `expiry.go` tracks deadlines for FIFO deduplication, receipts, receive attempts and queue name reuse. Each owner chooses the lifetime and holds its lock. |
 | SQS expiry, native deletion and field projection | Messaging queue/receipt owners preserve leases, strict settlement and detached views; no peer reads private state |
-| SSM ordered names | Store mutates its name index with versions; pagination selects raw-name prefix/cursor ranges |
+| SSM names and history | The store normalizes names, maintains the ordered index and owns bounded revision history. Pagination selects raw-name prefix and cursor ranges. |
 | SNS filter inputs | Each publication lazily owns decoded attributes/selected bodies; subscription policy remains SNS-owned |
 | Firehose prepared queries/timezones and buffered delivery | Stream owns immutable jq plans, timezone and quota counters; flush owner builds outside the admission lock and publishes its captured prefix atomically |
-| Static gateway mappings and authorizer flights | Gateway owns immutable compiled recipes/cache entries, bounded joined flights and per-caller ARN decisions |
+| Gateway routing, mappings and authorizer flights | One compiler checks readiness, routes and bindings. The gateway owns the compiled recipe, cache, joined flights and per-caller ARN decisions. |
 | Secret identity and rotation generations | SecretsStore indexes name/canonical ARN to one state; rotation binds the resolved ARN before external validation |
 | SQS Lambda wire records and encoded batches | `sqsevent` owns framing; messaging owns snapshots, exact admission, leases and settlement; eventsource reuses admitted bytes |
 | Synchronous completion and asynchronous admission adapters | `app`; narrow consumer ports retain service policy, Lambda owns children |

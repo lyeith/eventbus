@@ -137,7 +137,7 @@ func TestPerformanceConsumerPythonStartup(t *testing.T) {
 		"UV_NO_SYNC": "true", "UV_OFFLINE": "true", "UV_FROZEN": "true",
 		"PYTHONPATH": directory, "PYTHONDONTWRITEBYTECODE": "1",
 		"PERF_EXPECTED_PYTHON": python, "PERF_EXPECTED_PREFIX": prefix, "PERF_ENDPOINT": serving.URL,
-		"PERF_CHECKPOINT_QUEUE": checkpoint.URL, "PERF_DATABASE": filepath.Join(directory, "effects.sqlite"),
+		"PERF_CHECKPOINT_QUEUE": checkpoint.URL(), "PERF_DATABASE": filepath.Join(directory, "effects.sqlite"),
 		"PERF_TRACE":                filepath.Join(directory, "trace.json"),
 		"AWS_EC2_METADATA_DISABLED": "true", "NO_PROXY": "*",
 	} {

@@ -16,6 +16,26 @@ import (
 	"github.com/lyeith/eventbus/internal/testperf"
 )
 
+func BenchmarkSSMRetainedOverwrite(b *testing.B) {
+	store := NewSSMStore()
+	const name = "/benchmark/retained"
+	for range 100 {
+		if err := store.PutParameter(name, "value", "String", true); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := store.PutParameter(name, "value", "String", true); err != nil {
+			b.Fatal(err)
+		}
+	}
+	latest, err := store.GetParameter(name)
+	if err != nil || latest.Version != int64(100+b.N) {
+		b.Fatalf("latest=%v err=%v", latest, err)
+	}
+}
+
 func TestPerformanceRound2SSMPagination(t *testing.T) {
 	traversals := 3
 	if testing.Short() {

@@ -110,7 +110,7 @@ func (service *Service) RegisterFunction(ctx context.Context, name string, funct
 		retired = service.warm.retireGeneration(previous.generation)
 	}
 	service.mu.Unlock()
-	return service.joinRetiredWorkers(ctx, retired)
+	return errors.Join(service.warm.joinRetiredWorkers(ctx, retired))
 }
 
 // ReloadFunction resolves the existing local target again and retires its
@@ -146,21 +146,5 @@ func (service *Service) ReloadFunction(ctx context.Context, name string) error {
 		retired = service.warm.retireGeneration(previous.generation)
 	}
 	service.mu.Unlock()
-	return service.joinRetiredWorkers(ctx, retired)
-}
-
-func (service *Service) joinRetiredWorkers(ctx context.Context, workers []*warmWorker) error {
-	var result error
-	for _, worker := range workers {
-		select {
-		case <-worker.retired:
-			// close() signals the joined lifetime before retire() publishes
-			// pool removal. Join that publication through the existing owner
-			// so a successful reload has also released its reservation.
-			result = errors.Join(result, service.warm.retire(worker))
-		case <-ctx.Done():
-			return errors.Join(result, ctx.Err())
-		}
-	}
-	return result
+	return errors.Join(service.warm.joinRetiredWorkers(ctx, retired))
 }

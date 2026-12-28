@@ -5,7 +5,6 @@ package cognitotrigger
 import (
 	"context"
 	"errors"
-	"fmt"
 )
 
 type DevReloadErrorKind string
@@ -50,49 +49,24 @@ func (runner *Runner) DevReloadTrigger(ctx context.Context, poolID, triggerName 
 	if !supported {
 		return &DevReloadError{Kind: DevReloadUnsupported}
 	}
-	wait, cancel := context.WithCancel(ctx)
-	defer cancel()
-	runner.mu.Lock()
-	if runner.closed {
-		runner.mu.Unlock()
+	a := runner.begin(ctx, poolID, triggerName, true)
+	if a == nil {
 		return &DevReloadError{Kind: DevReloadClosed}
 	}
-	runner.next++
-	id := runner.next
-	var release func(error)
-	if runner.devActivity != nil {
-		var err error
-		release, err = runner.devActivity.BeginActivity("cognito_trigger_reload", fmt.Sprintf("trigger-reload-%d", id))
-		if err != nil || release == nil {
-			runner.mu.Unlock()
-			return &DevReloadError{Kind: DevReloadClosed}
-		}
-	}
-	runner.active[id] = cancel
-	runner.inflight.Add(1)
-	runner.mu.Unlock()
 	returned := false
 	defer func() {
 		// Even panic/Goexit must release admission and retain interruption as
 		// dirty ownership. Normal waiter cancellation is clean: the runtime
 		// still owns every published/retiring generation.
-		var ownershipErr error
 		if !returned {
-			ownershipErr = errors.New("Cognito trigger reload ownership did not complete")
+			a.ownershipErr = errors.New("Cognito trigger reload ownership did not complete")
 		}
-		runner.mu.Lock()
-		delete(runner.active, id)
-		runner.ownershipErr = errors.Join(runner.ownershipErr, ownershipErr)
-		if release != nil {
-			release(ownershipErr)
-		}
-		runner.inflight.Done()
-		runner.mu.Unlock()
+		a.finish()
 	}()
-	err := execution.DevReloadTrigger(wait, poolID, triggerName)
+	err := execution.DevReloadTrigger(a.ctx, poolID, triggerName)
 	returned = true
-	if wait.Err() != nil {
-		return &DevReloadError{Kind: DevReloadWaitInterrupted, Cause: wait.Err()}
+	if err := a.ctx.Err(); err != nil {
+		return &DevReloadError{Kind: DevReloadWaitInterrupted, Cause: err}
 	}
 	if err != nil {
 		var failure *DevReloadError

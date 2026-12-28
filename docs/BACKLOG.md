@@ -103,6 +103,25 @@ AWS-managed autoscaling, CloudWatch metrics, IAM/KMS enforcement, cross-account
 delivery, managed notification signing, and external provider behavior remain
 outside the local coverage scope.
 
+## Remaining SQS and SNS behavior
+
+All 23 SQS and 42 SNS actions are routed. The remaining gaps below affect
+applications testing against those actions locally.
+
+| Area | Remaining behavior |
+| --- | --- |
+| SQS FIFO receives | AWS prefers filling a batch from one group before taking a second group's records. Interleaved local sends can lock several groups in one batch while another consumer has no work. [AWS FIFO delivery logic](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/FIFO-queues-understanding-logic.html) |
+| SQS DLQ redrive | Older records returned from visibility can move after newer records. AWS redrive starts with the oldest records. [AWS DLQ redrive](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-configure-dead-letter-queue-redrive.html) |
+| SQS Lambda mappings | Local workers lack failure and throttle-specific backoff. AWS reduces polling concurrency after errors, with a polling exception when `ReportBatchItemFailures` is enabled. [AWS Lambda error handling](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-errorhandling.html) |
+| SNS to SQS | Local SNS delivery applies the destination's configurable `MaximumMessageSize`. AWS applies the SNS topic limit and the SQS service limit. Local topic attributes also expose the default size when AWS would omit it. [AWS SNS payload limits](https://docs.aws.amazon.com/sns/latest/dg/large-message-payloads.html) |
+| SNS to Firehose | Firehose admission throttles go directly to failure handling in EventBus. AWS retries those throttles on the customer-managed delivery schedule. [AWS SNS delivery retries](https://docs.aws.amazon.com/sns/latest/dg/sns-message-delivery-retries.html) |
+| SNS envelope and replay | Wrapped SQS notifications omit `UnsubscribeURL`, and FIFO archive replays are synchronous locally. AWS exposes asynchronous replay progress. [AWS SQS notification envelope](https://docs.aws.amazon.com/sns/latest/dg/sns-sqs-as-subscriber.html), [AWS FIFO replay](https://docs.aws.amazon.com/sns/latest/dg/message-archiving-and-replay-subscriber.html) |
+
+Mapping requests with `MetricsConfig` or `KMSKeyArn` currently fail field
+validation. Applications that share AWS provisioning definitions may need those
+fields to round-trip locally even with managed telemetry and encryption out of
+scope. [AWS mapping fields](https://docs.aws.amazon.com/lambda/latest/api/API_CreateEventSourceMapping.html)
+
 ## Separate gateway and Lambda work
 
 Request gateway contracts are covered in GATEWAY.md. API Gateway management/deployment

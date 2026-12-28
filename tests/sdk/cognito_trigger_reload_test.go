@@ -62,14 +62,11 @@ func startCognitoTriggerReloadFixture(t *testing.T, node, directory, module, obs
 	t.Helper()
 	serving := httptest.NewUnstartedServer(nil)
 	endpoint := "http://" + serving.Listener.Addr().String()
-	entry := &cognitotrigger.Entry{
-		Handler: module + "#handler", TimeoutSeconds: 5,
-		Env: map[string]string{
-			"SES_ENDPOINT_URL": endpoint, "RELOAD_OBSERVATIONS": observations,
-			"RELOAD_SETTING":     "unchanged",
-			"RELOAD_SES_PACKAGE": fixturePath("javascript", "node_modules", "@aws-sdk", "client-sesv2", "dist-cjs", "index.js"),
-		},
-	}
+	env := sdkSESTriggerEnvironment(directory, endpoint)
+	env["RELOAD_OBSERVATIONS"] = observations
+	env["RELOAD_SETTING"] = "unchanged"
+	env["RELOAD_SES_PACKAGE"] = fixturePath("javascript", "node_modules", "@aws-sdk", "client-sesv2", "dist-cjs", "index.js")
+	entry := &cognitotrigger.Entry{Handler: module + "#handler", TimeoutSeconds: 5, Env: env}
 	pool := cognitotrigger.Pool{DefineAuthChallenge: entry, CreateAuthChallenge: entry, VerifyAuthChallengeResponse: entry}
 	triggersConfig := &cognitotrigger.Config{
 		Node: node, DevWarm: &cognitotrigger.DevWarmConfig{MaxWorkers: 2},
