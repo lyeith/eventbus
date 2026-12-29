@@ -14,7 +14,6 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // postCognito builds an X-Amz-Target Cognito request and returns the parsed
@@ -95,11 +94,11 @@ func TestAdminCreateUser_HappyPath(t *testing.T) {
 	assertAttribute(t, user["Attributes"], "email", "alice@example.com")
 	assertAttribute(t, user["Attributes"], "email_verified", "true")
 
-	// DB state: user row + attribute rows present, password is bcrypt hash.
+	// The account and attributes must be usable as stored.
 	got, err := store.LookupUserByEmail(context.Background(), poolID, "alice@example.com")
 	require.NoError(t, err)
 	assert.Equal(t, "FORCE_CHANGE_PASSWORD", got.Status)
-	assert.NoError(t, bcrypt.CompareHashAndPassword([]byte(got.PasswordHash), []byte("TempPass1!")))
+	assert.True(t, store.passwordMatches(got, "TempPass1!"))
 
 	attrs, err := store.LoadUserAttributes(context.Background(), got.Sub)
 	require.NoError(t, err)

@@ -5,7 +5,6 @@ package cognito
 import (
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/lyeith/eventbus/internal/testperf"
 )
@@ -14,7 +13,7 @@ func TestPerformanceSigningKeyReuse(t *testing.T) {
 	store, user := cognitoPerformanceNativeFixture(t)
 	grant := tokenGrant{AuthTime: store.now(), OriginJTI: newJTI(), AuthVersion: user.AuthVersion}
 	const issuer = "http://performance.invalid"
-	token, err := SignAccessToken(t.Context(), store, issuer, user.PoolID, cognitoPerformanceClient, user.Sub, user.Email, grant, time.Hour)
+	token, err := performanceAccessToken(t.Context(), store, issuer, user, grant)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +34,7 @@ func TestPerformanceSigningKeyReuse(t *testing.T) {
 		}},
 		{"verify_native_access_token", func() error { _, err := VerifyAccessToken(t.Context(), store, issuer, token); return err }},
 		{"sign_native_access_token", func() error {
-			_, err := SignAccessToken(t.Context(), store, issuer, user.PoolID, cognitoPerformanceClient, user.Sub, user.Email, grant, time.Hour)
+			_, err := performanceAccessToken(t.Context(), store, issuer, user, grant)
 			return err
 		}},
 	}

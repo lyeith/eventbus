@@ -235,11 +235,9 @@ func TestAdminRefreshAuth_InvalidExpiredRevokedAndForeignPool(t *testing.T) {
 	refresh := readAuthResult(t, body)["RefreshToken"].(string)
 	grant := newTokenGrant()
 	grant.AuthVersion = user.AuthVersion
-	expired, err := SignRefreshToken(t.Context(), store, "http://localhost:4100", adminAuthPool, adminAuthClient, user.Sub, grant, -time.Hour)
-	require.NoError(t, err)
+	expired := fixtureRefreshToken(t, store, adminAuthPool, adminAuthClient, user.Sub, grant, -time.Hour)
 	require.NoError(t, store.UpsertPool(t.Context(), "foreign-pool", "us-east-1"))
-	foreign, err := SignRefreshToken(t.Context(), store, "http://localhost:4100", "foreign-pool", adminAuthClient, user.Sub, grant, time.Hour)
-	require.NoError(t, err)
+	foreign := fixtureRefreshToken(t, store, "foreign-pool", adminAuthClient, user.Sub, grant, time.Hour)
 	for name, token := range map[string]string{"malformed": "not-a-token", "tampered": refresh[:len(refresh)-10] + strings.Repeat("A", 10), "expired": expired, "foreign-pool": foreign} {
 		status, body = adminRefreshAuth(t, ts.URL, "AdminInitiateAuth", authFlowRefreshToken, token, "")
 		assert.Equal(t, http.StatusBadRequest, status, "name=%s body=%v", name, body)
@@ -279,7 +277,9 @@ func TestWriteAuthenticated_RejectsStaleAccountSnapshot(t *testing.T) {
 				require.NoError(t, err)
 			}
 			response := httptest.NewRecorder()
-			handler.writeAuthenticated(response, httptest.NewRequest(http.MethodPost, "/", nil), adminAuthPool, adminAuthClient, user, nil, "test")
+			client, err := store.LookupClient(t.Context(), adminAuthClient)
+			require.NoError(t, err)
+			handler.writeAuthenticated(response, httptest.NewRequest(http.MethodPost, "/", nil), client, user, nil, "test")
 			assert.Equal(t, http.StatusBadRequest, response.Code)
 			assert.Contains(t, response.Body.String(), "NotAuthorizedException")
 			assert.NotContains(t, response.Body.String(), "AuthenticationResult")

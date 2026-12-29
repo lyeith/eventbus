@@ -125,10 +125,17 @@ and [ticket ownership](ISSUE-TRIAGE.md).
   definitions in one transaction. `lifecycle_store.go` resolves admin,
   sign-in and seed names under one read snapshot. `user_page.go` selects
   public directory fields and authoritative subjects without credentials.
-  `credential.go` derives passwords before taking the store lock and
-  checks the observed pool inside every password write. The
-  `dev_seed_store.go` adapter uses that owner.
-  Managed login: `oauth.go` owns discovery, authorization validation, codes,
+  `OpenCognitoStore` selects the direct password verifier once. Files use
+  bcrypt. Only the private disposable store uses `dev_memory_passwords.go`.
+  `credential.go` owns direct checks, paired SRP derivation, unissued
+  invitations and password transitions. It does expensive work before the
+  lock and checks the observed pool in the write transaction. Seeds and
+  ordinary test fixtures use these same operations.
+  `auth.go` prepares a profile snapshot for the admitted client. The
+  `tokenIssue` signers in `jwt.go` share one grant, key and clock reading.
+  Returning tokens and inserting a challenge both require the original
+  client settings and current account revision for a known user.
+  `oauth.go` owns discovery, authorization validation, codes,
   token/userInfo/revoke/logout and calls the shared password check and token
   minting in `auth.go`; `dev_managed_login.go` is only the local sign-in form.
   `server` routes `/oauth2/*`, `/login`, `/logout` and discovery to Cognito

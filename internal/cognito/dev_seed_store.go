@@ -35,31 +35,11 @@ func (s *CognitoStore) UpsertSeedUser(ctx context.Context, poolID, username, ema
 	if err != nil {
 		return "", err
 	}
-	// Successful creation already persisted bcrypt and SRP credentials for this
-	// password. Existing users (including concurrent-create retries) still need
-	// comparison before preserving lifecycle state or replacing credentials.
-	samePassword := created || compareUserPasswordHash(user.PasswordHash, plaintext) == nil
-	if !samePassword {
-		if err = s.SetUserPassword(ctx, user.Sub, plaintext, "CONFIRMED"); err != nil {
+	// The winner already wrote the requested credential. An existing
+	// identity, including the winner of a concurrent create, needs a check.
+	if !created {
+		if err = s.ensureUserPassword(ctx, user, plaintext); err != nil {
 			return "", err
-		}
-	} else if user.SRPSalt == "" || user.SRPVerifier == "" {
-		// Adding a verifier for an unchanged legacy password must not renew its
-		// temporary lifetime, change profile timestamps or revoke existing grants.
-		salt, verifier, err := makeSRPCredentials(user.PoolID, user.Username, plaintext)
-		if err != nil {
-			return "", err
-		}
-		result, err := s.db.ExecContext(ctx, `UPDATE users SET srp_salt=?,srp_verifier=? WHERE sub=? AND password_hash=? AND auth_version=?`, salt, verifier, user.Sub, user.PasswordHash, user.AuthVersion)
-		if err != nil {
-			return "", err
-		}
-		changed, err := result.RowsAffected()
-		if err != nil {
-			return "", err
-		}
-		if changed == 0 {
-			return "", errTokenRevoked
 		}
 	}
 	if !created && email != "" && normalizeSignIn(email, config) != user.Email {

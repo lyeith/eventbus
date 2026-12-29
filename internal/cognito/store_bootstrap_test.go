@@ -129,7 +129,7 @@ func TestCognitoBootstrapRollsBackLegacySchemaAndIdentityOnFailure(t *testing.T)
 		}
 		require.Equal(t, "durable-sub-one", users[0].Sub)
 		require.Equal(t, "durable-sub-two", users[1].Sub)
-		require.Equal(t, "durable-hash-one", users[0].PasswordHash)
+		require.Equal(t, "durable-hash-one", users[0].credential.hash)
 		require.Equal(t, "FORCE_CHANGE_PASSWORD", users[0].Status)
 		require.True(t, users[0].MFAEnabled)
 		attributes, err := store.LoadUserAttributes(t.Context(), users[0].Sub)

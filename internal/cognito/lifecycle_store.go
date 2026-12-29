@@ -253,7 +253,7 @@ func (s *CognitoStore) ResolveSignInUser(ctx context.Context, poolID, login stri
 }
 
 // CreateUserIdentity stores the immutable username/sub and all initial
-// attributes together with bcrypt and SRP credentials in one transaction.
+// attributes together with its password and SRP credentials in one transaction.
 func (s *CognitoStore) CreateUserIdentity(ctx context.Context, poolID, username, email, plaintext, status string, attributes map[string]string) (*CognitoUser, error) {
 	if plaintext == "" {
 		return nil, errors.New("password required")
@@ -264,6 +264,9 @@ func (s *CognitoStore) CreateUserIdentity(ctx context.Context, poolID, username,
 // CreatePasswordlessUser stores an account that no password matches. Its
 // caller has established that the pool offers another way to sign in.
 func (s *CognitoStore) CreatePasswordlessUser(ctx context.Context, poolID, username, email, status string, attributes map[string]string) (*CognitoUser, error) {
+	if status == "FORCE_CHANGE_PASSWORD" {
+		return nil, errors.New("passwordless account cannot require a password change")
+	}
 	return s.createUser(ctx, poolID, username, email, "", status, attributes)
 }
 
@@ -288,8 +291,8 @@ type accountSnapshot struct {
 }
 
 // createInPool commits against the exact settings used to admit the request.
-// A generated password and an explicit password follow the same path. Only
-// callers that have admitted passwordless creation may pass an empty one.
+// An empty password with FORCE_CHANGE_PASSWORD is an unissued invitation.
+// Other empty passwords are for accounts admitted with a passwordless factor.
 func (s *CognitoStore) createInPool(ctx context.Context, pool *CognitoPool, username, email, plaintext, status string, attributes map[string]string) (*accountSnapshot, error) {
 	if pool.ID == "" || username == "" {
 		return nil, errors.New("pool and username required")
@@ -301,7 +304,7 @@ func (s *CognitoStore) createInPool(ctx context.Context, pool *CognitoPool, user
 	username = normalizeSignIn(username, config)
 	email = normalizeSignIn(email, config)
 	verified := attributes["email_verified"] == "true"
-	if plaintext != "" {
+	if plaintext != "" || status == "FORCE_CHANGE_PASSWORD" {
 		if err := config.checkNewIdentity(ctx, s.db, poolID, username, email, verified); err != nil {
 			return nil, err
 		}
@@ -310,13 +313,7 @@ func (s *CognitoStore) createInPool(ctx context.Context, pool *CognitoPool, user
 	if config.EmailAsUsername {
 		username = sub
 	}
-	var write *credentialWrite
-	var err error
-	if plaintext == "" {
-		write, err = s.beginAccountWrite(ctx, pool, credentialWrite{})
-	} else {
-		write, err = s.beginPasswordWrite(ctx, pool, username, plaintext)
-	}
+	write, err := s.beginInitialWrite(ctx, pool, username, plaintext, status)
 	if err != nil {
 		return nil, err
 	}
@@ -354,29 +351,27 @@ func (s *CognitoStore) createInPool(ctx context.Context, pool *CognitoPool, user
 	return &accountSnapshot{user: user, attributes: stored}, nil
 }
 
-// An administrative reset changes status and revokes existing grants together.
-// A self-service password change has no reset and preserves both.
-type passwordReset struct {
-	status     string
-	invitation *resendInvitation
-}
-
 type resendInvitation struct {
 	contacts []string
 }
 
 // Only RESEND needs a response profile. Read it before commit, so a missing
 // destination rolls back the password change and delivery uses that revision.
-func (s *CognitoStore) replaceUserPassword(ctx context.Context, pool *CognitoPool, user *CognitoUser, plaintext string, reset *passwordReset, expectedVersion *int64) (*accountSnapshot, error) {
+func (s *CognitoStore) replaceUserPassword(ctx context.Context, pool *CognitoPool, user *CognitoUser, plaintext string, change passwordChange, invitation *resendInvitation) (*accountSnapshot, error) {
 	if user.PoolID != pool.ID {
 		return nil, sql.ErrNoRows
 	}
-	status := user.Status
-	if reset != nil {
-		status = reset.status
+	switch change {
+	case selfServiceChange:
+		if user.Status != "CONFIRMED" && user.Status != "FORCE_CHANGE_PASSWORD" {
+			return nil, errors.New("unsupported user status")
+		}
+	case adminTemporary, adminPermanent:
+	default:
+		return nil, errors.New("password completion requires its workflow proof")
 	}
-	if status != "CONFIRMED" && status != "FORCE_CHANGE_PASSWORD" {
-		return nil, errors.New("unsupported user status")
+	if invitation != nil && change != adminTemporary {
+		return nil, errors.New("only a temporary password can be resent")
 	}
 	write, err := s.beginPasswordWrite(ctx, pool, user.Username, plaintext)
 	if err != nil {
@@ -384,37 +379,11 @@ func (s *CognitoStore) replaceUserPassword(ctx context.Context, pool *CognitoPoo
 	}
 	defer write.close()
 	tx := write.tx
-	revision := boolToInt(reset != nil)
-	query := `UPDATE users SET password_hash=?,srp_salt=?,srp_verifier=?,status=?,updated_at=MAX(updated_at,?),password_changed_at=?,
-	password_failures=0,password_locked_until=0,auth_version=auth_version+? WHERE sub=? AND pool_id=? AND username=?`
-	now := s.now().Unix()
-	arguments := []any{write.hash, write.salt, write.verifier, status, now, now, revision, user.Sub, user.PoolID, user.Username}
-	if expectedVersion != nil {
-		query += ` AND enabled=1 AND auth_version=?`
-		arguments = append(arguments, *expectedVersion)
-	}
-	result, err := tx.ExecContext(ctx, query, arguments...)
-	if err != nil {
+	if err := write.replace(ctx, user, change); err != nil {
 		return nil, err
-	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if count == 0 {
-		if expectedVersion != nil {
-			return nil, errTokenRevoked
-		}
-		return nil, sql.ErrNoRows
-	}
-
-	if reset != nil {
-		if _, err = tx.ExecContext(ctx, `DELETE FROM challenge_sessions WHERE sub=?`, user.Sub); err != nil {
-			return nil, err
-		}
 	}
 	var snapshot *accountSnapshot
-	if reset != nil && reset.invitation != nil {
+	if invitation != nil {
 		current, err := scanUserRow(tx.QueryRowContext(ctx, "SELECT "+userColumns+" FROM users WHERE sub=?", user.Sub))
 		if err != nil {
 			return nil, err
@@ -423,7 +392,7 @@ func (s *CognitoStore) replaceUserPassword(ctx context.Context, pool *CognitoPoo
 		if err != nil {
 			return nil, err
 		}
-		if err := checkInvitationContacts(reset.invitation.contacts, attributes); err != nil {
+		if err := checkInvitationContacts(invitation.contacts, attributes); err != nil {
 			return nil, err
 		}
 		snapshot = &accountSnapshot{user: current, attributes: attributes}
@@ -434,7 +403,9 @@ func (s *CognitoStore) replaceUserPassword(ctx context.Context, pool *CognitoPoo
 	return snapshot, nil
 }
 
-func (s *CognitoStore) changePasswordBySub(ctx context.Context, sub, plaintext string, reset *passwordReset, expectedVersion *int64) error {
+// SetUserPassword is an administrative credential replacement that invalidates
+// outstanding challenge sessions and previously issued emulator grants.
+func (s *CognitoStore) SetUserPassword(ctx context.Context, sub, plaintext, status string) error {
 	user, err := s.LookupUserBySub(ctx, sub)
 	if err != nil {
 		return err
@@ -443,19 +414,16 @@ func (s *CognitoStore) changePasswordBySub(ctx context.Context, sub, plaintext s
 	if err != nil {
 		return err
 	}
-	_, err = s.replaceUserPassword(ctx, pool, user, plaintext, reset, expectedVersion)
+	change := adminPermanent
+	switch status {
+	case "FORCE_CHANGE_PASSWORD":
+		change = adminTemporary
+	case "CONFIRMED":
+	default:
+		return errors.New("unsupported user status")
+	}
+	_, err = s.replaceUserPassword(ctx, pool, user, plaintext, change, nil)
 	return err
-}
-
-// SetUserPassword is an administrative credential replacement that invalidates
-// outstanding challenge sessions and previously issued emulator grants.
-func (s *CognitoStore) SetUserPassword(ctx context.Context, sub, plaintext, status string) error {
-	return s.changePasswordBySub(ctx, sub, plaintext, &passwordReset{status: status}, nil)
-}
-
-// ChangeUserPasswordPlaintext preserves grants during self-service changes.
-func (s *CognitoStore) ChangeUserPasswordPlaintext(ctx context.Context, sub, plaintext string) error {
-	return s.changePasswordBySub(ctx, sub, plaintext, nil, nil)
 }
 
 func (s *CognitoStore) SetUserEnabled(ctx context.Context, sub string, enabled bool) error {
@@ -652,16 +620,4 @@ func (s *CognitoStore) GetPoolRegion(ctx context.Context, poolID string) (string
 	var region string
 	err := s.db.QueryRowContext(ctx, `SELECT region FROM pools WHERE id=?`, poolID).Scan(&region)
 	return region, err
-}
-
-// ChangeUserPasswordAtVersion rejects a proof made stale by a concurrent
-// administrator reset or disable, while preserving valid current grants.
-func (s *CognitoStore) ChangeUserPasswordAtVersion(ctx context.Context, sub, plaintext string, expectedVersion int64) error {
-	return s.changePasswordBySub(ctx, sub, plaintext, nil, &expectedVersion)
-}
-
-// SetUserPasswordAtVersion completes a temporary-password challenge only while
-// its authenticated user revision remains current and enabled.
-func (s *CognitoStore) SetUserPasswordAtVersion(ctx context.Context, sub, plaintext, status string, expectedVersion int64) error {
-	return s.changePasswordBySub(ctx, sub, plaintext, &passwordReset{status: status}, &expectedVersion)
 }

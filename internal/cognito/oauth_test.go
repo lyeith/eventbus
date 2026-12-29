@@ -36,7 +36,7 @@ type managedLoginFixture struct {
 // and provisions a native pool plus a confidential code-grant client.
 func newManagedLoginFixture(t *testing.T, clientSettings map[string]any) *managedLoginFixture {
 	t.Helper()
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	f := &managedLoginFixture{store: store}
 	f.clock.Store(time.Now().Unix())
 	f.server = httptest.NewUnstartedServer(nil)
@@ -469,7 +469,7 @@ func TestManagedLoginLogout(t *testing.T) {
 }
 
 func TestManagedLoginSeedConfiguresOAuthClient(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	seed := &CognitoSeedFile{Pools: []CognitoSeedPool{{ID: "local-pool", Region: "us-east-1", Clients: []CognitoSeedClient{{
 		ID: "local-bff", Secret: "local-secret-0123456789abcdef",
 		OAuth: &CognitoSeedOAuth{AllowedOAuthFlows: []string{"code"}, AllowedOAuthScopes: []string{"openid", "email"}, CallbackURLs: []string{"http://localhost:5173/auth/callback"}},

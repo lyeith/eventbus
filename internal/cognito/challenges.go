@@ -34,15 +34,6 @@ type adminInitiateAuthRequest struct {
 	ClientMetadata map[string]string `json:"ClientMetadata"`
 }
 
-func (s *Handler) issueMFAChallenge(w http.ResponseWriter, r *http.Request, poolID, clientID string, user *CognitoUser) {
-	client, err := s.cognito.LookupClient(r.Context(), clientID)
-	if err != nil || client.PoolID != poolID {
-		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Invalid client")
-		return
-	}
-	s.issueMFAStateChallenge(w, r, client, user, nil)
-}
-
 func (s *Handler) issueMFAStateChallenge(w http.ResponseWriter, r *http.Request, client *CognitoClient, user *CognitoUser, state *authChallengeState) {
 	s.issueStateChallenge(w, r, client, user, "SOFTWARE_TOKEN_MFA",
 		map[string]string{"USER_ID_FOR_SRP": user.Username, "USERNAME": user.Username}, state)
@@ -188,7 +179,7 @@ func (s *Handler) respondToAuthChallenge(w http.ResponseWriter, r *http.Request,
 		state.History = append(state.History, challengeResult{Name: req.ChallengeName, Result: true})
 		s.advanceCustomAuth(w, r, client, user, state, req.ClientMetadata)
 	} else {
-		s.writeAuthenticated(w, r, row.PoolID, row.ClientID, user, completedFactors(factorPassword, factor), "RespondToAuthChallenge")
+		s.writeAuthenticated(w, r, client, user, completedFactors(factorPassword, factor), "RespondToAuthChallenge")
 	}
 }
 
@@ -271,7 +262,7 @@ func (s *Handler) respondNewPassword(w http.ResponseWriter, r *http.Request, req
 	} else if row.StateJSON != "" && state.Mode == "custom" {
 		s.advanceCustomAuth(w, r, client, user, state, req.ClientMetadata)
 	} else {
-		s.writeAuthenticated(w, r, user.PoolID, client.ID, user, completedFactors(factorPassword), "RespondToAuthChallenge")
+		s.writeAuthenticated(w, r, client, user, completedFactors(factorPassword), "RespondToAuthChallenge")
 	}
 }
 

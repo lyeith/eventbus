@@ -151,7 +151,7 @@ func TestPerformanceReviewCognitoStartup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if reopenedUser.Sub != user.Sub || reopenedUser.PasswordHash != user.PasswordHash || reopenedUser.CreatedAt != user.CreatedAt || reopenedUser.UpdatedAt != user.UpdatedAt || reopenedUser.AuthVersion != user.AuthVersion || reopenedKey.Kid != key.Kid || reopenedKey.Private.N.Cmp(key.Private.N) != 0 {
+		if reopenedUser.Sub != user.Sub || reopenedUser.credential.hash != user.credential.hash || reopenedUser.CreatedAt != user.CreatedAt || reopenedUser.UpdatedAt != user.UpdatedAt || reopenedUser.AuthVersion != user.AuthVersion || reopenedKey.Kid != key.Kid || reopenedKey.Private.N.Cmp(key.Private.N) != 0 {
 			t.Fatal("reopen/reapply changed durable identity, credentials or signing key")
 		}
 		for _, table := range []string{"pools", "clients", "users", "signing_keys"} {
@@ -194,6 +194,21 @@ func cognitoPerformanceNativeFixture(t *testing.T) (*CognitoStore, *CognitoUser)
 	return store, user
 }
 
+func performanceAccessToken(ctx context.Context, store *CognitoStore, issuer string, user *CognitoUser, grant tokenGrant) (string, error) {
+	// Measure an access-only grant without fetching ID attributes.
+	grant.Scope = defaultAPIScope
+	h := NewHandler(store, Options{IssuerBase: issuer})
+	client, err := store.LookupClient(ctx, cognitoPerformanceClient)
+	if err != nil {
+		return "", err
+	}
+	issue, err := h.prepareTokenIssue(ctx, client, user, grant)
+	if err != nil {
+		return "", err
+	}
+	return issue.access(time.Hour)
+}
+
 func TestPerformanceReviewCognitoKeysAndJWT(t *testing.T) {
 	store, user := cognitoPerformanceNativeFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -212,7 +227,7 @@ func TestPerformanceReviewCognitoKeysAndJWT(t *testing.T) {
 	}
 	grant := tokenGrant{AuthTime: store.now(), OriginJTI: newJTI(), AuthVersion: user.AuthVersion}
 	const issuer = "http://performance.invalid"
-	access, err := SignAccessToken(ctx, store, issuer, user.PoolID, cognitoPerformanceClient, user.Sub, user.Email, grant, time.Hour)
+	access, err := performanceAccessToken(ctx, store, issuer, user, grant)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,8 +238,13 @@ func TestPerformanceReviewCognitoKeysAndJWT(t *testing.T) {
 		run   func() error
 	}{
 		{"rsa2048_generate_only", cognitoPerformanceStartupSamples, func() error { _, err := rsa.GenerateKey(rand.Reader, rsaKeySize); return err }},
-		{"bcrypt_hash_only", cognitoPerformanceStartupSamples, func() error { _, err := hashUserPassword(cognitoPerformancePassword); return err }},
-		{"bcrypt_compare_only", cognitoPerformanceStartupSamples, func() error { return compareUserPasswordHash(user.PasswordHash, cognitoPerformancePassword) }},
+		{"bcrypt_hash_only", cognitoPerformanceStartupSamples, func() error { _, err := store.passwordVerifier().hash(cognitoPerformancePassword); return err }},
+		{"bcrypt_compare_only", cognitoPerformanceStartupSamples, func() error {
+			if !store.passwordMatches(user, cognitoPerformancePassword) {
+				return fmt.Errorf("fixture password did not match")
+			}
+			return nil
+		}},
 		{"srp_verifier_only", cognitoPerformanceStartupSamples, func() error {
 			_, _, err := makeSRPCredentials(user.PoolID, user.Username, cognitoPerformancePassword)
 			return err
@@ -266,11 +286,20 @@ func TestPerformanceReviewCognitoKeysAndJWT(t *testing.T) {
 			return nil
 		}},
 		{"sign_native_access_token", cognitoPerformanceWarmSamples, func() error {
-			_, err := SignAccessToken(ctx, store, issuer, user.PoolID, cognitoPerformanceClient, user.Sub, user.Email, grant, time.Hour)
+			_, err := performanceAccessToken(ctx, store, issuer, user, grant)
 			return err
 		}},
 		{"sign_native_id_token", cognitoPerformanceWarmSamples, func() error {
-			_, err := SignIDToken(ctx, store, issuer, user.PoolID, cognitoPerformanceClient, user, grant, time.Hour)
+			h := NewHandler(store, Options{IssuerBase: issuer})
+			client, err := store.LookupClient(ctx, cognitoPerformanceClient)
+			if err != nil {
+				return err
+			}
+			issue, err := h.prepareTokenIssue(ctx, client, user, grant)
+			if err != nil {
+				return err
+			}
+			_, err = issue.id(time.Hour)
 			return err
 		}},
 		{"verify_native_access_token", cognitoPerformanceWarmSamples, func() error { _, err := VerifyAccessToken(ctx, store, issuer, access); return err }},
@@ -317,7 +346,7 @@ func TestPerformanceReviewCognitoConcurrentStore(t *testing.T) {
 		{"load_key", func() error { _, err := store.LoadSigningKey(ctx, user.PoolID); return err }},
 		{"build_jwks", func() error { _, err := store.BuildJWKS(ctx, user.PoolID); return err }},
 		{"sign_native_access", func() error {
-			_, err := SignAccessToken(ctx, store, "http://performance.invalid", user.PoolID, cognitoPerformanceClient, user.Sub, user.Email, grant, time.Hour)
+			_, err := performanceAccessToken(ctx, store, "http://performance.invalid", user, grant)
 			return err
 		}},
 	}

@@ -63,8 +63,8 @@ func TestChangePassword_ReplacesThePasswordAndKeepsSessions(t *testing.T) {
 	user, err := store.LookupUserByEmail(t.Context(), factorPool, factorEmail)
 	require.NoError(t, err)
 	assert.Zero(t, user.AuthVersion, "self-service changes preserve grants")
-	assert.NotEmpty(t, user.SRPSalt)
-	assert.NotEmpty(t, user.SRPVerifier, "self-service updates password and SRP credentials together")
+	assert.NotEmpty(t, user.credential.salt)
+	assert.NotEmpty(t, user.credential.verifier, "self-service updates password and SRP credentials together")
 }
 
 func TestChangePassword_LongPasswordUpdatesSRPAndPreservesGrants(t *testing.T) {
@@ -79,10 +79,10 @@ func TestChangePassword_LongPasswordUpdatesSRPAndPreservesGrants(t *testing.T) {
 	updated, err := store.LookupUserBySub(t.Context(), user.Sub)
 	require.NoError(t, err)
 	assert.Equal(t, user.AuthVersion, updated.AuthVersion)
-	assert.NotEqual(t, user.SRPVerifier, updated.SRPVerifier)
-	assert.NotEmpty(t, updated.SRPSalt)
-	require.NoError(t, compareUserPasswordHash(updated.PasswordHash, proposed))
-	assert.Error(t, compareUserPasswordHash(updated.PasswordHash, adminAuthPassword))
+	assert.NotEqual(t, user.credential.verifier, updated.credential.verifier)
+	assert.NotEmpty(t, updated.credential.salt)
+	require.True(t, store.passwordMatches(updated, proposed))
+	assert.False(t, store.passwordMatches(updated, adminAuthPassword))
 	status, body = adminPasswordAuth(t, ts.URL, authFlowAdminUserPassword, user.Username, "", proposed)
 	require.Equal(t, http.StatusOK, status, "body=%v", body)
 	status, body = adminRefreshAuth(t, ts.URL, "AdminInitiateAuth", authFlowRefreshToken, result["RefreshToken"].(string), "")

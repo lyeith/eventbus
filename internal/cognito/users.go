@@ -3,7 +3,6 @@ package cognito
 import (
 	"crypto/rand"
 	"database/sql"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -151,16 +150,15 @@ func (s *Handler) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) 
 			writeWorkflowError(w, workflowCodeError("InvalidParameterException", "A user without TemporaryPassword needs an email address and MessageAction=SUPPRESS in a pool that allows EMAIL_OTP"))
 			return
 		}
-	} else if password == "" {
-		password, err = generatePolicyPassword(policy)
-		if err != nil {
-			cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", "failed to generate temporary password")
-			return
-		}
-	}
-	if !passwordless {
+	} else if password != "" {
 		if message := lifecyclePasswordValidation(password, policy); message != "" {
 			cognitoJSONError(w, http.StatusBadRequest, "InvalidPasswordException", message)
+			return
+		}
+	} else if req.MessageAction != "SUPPRESS" {
+		password, err = generatePolicyPassword(policy)
+		if err != nil {
+			writeWorkflowError(w, err)
 			return
 		}
 	}
@@ -170,10 +168,7 @@ func (s *Handler) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) 
 			resendUser, err = s.cognito.LookupPoolUser(r.Context(), req.UserPoolID, req.Username)
 		}
 		if err == nil {
-			account, err = s.cognito.replaceUserPassword(r.Context(), pool, resendUser, password, &passwordReset{
-				status:     "FORCE_CHANGE_PASSWORD",
-				invitation: &resendInvitation{contacts: contacts},
-			}, nil)
+			account, err = s.cognito.replaceUserPassword(r.Context(), pool, resendUser, password, adminTemporary, &resendInvitation{contacts: contacts})
 		}
 	} else {
 		status := "FORCE_CHANGE_PASSWORD"
@@ -256,21 +251,6 @@ func (s *Handler) handleGetUser(w http.ResponseWriter, r *http.Request) {
 		body["PreferredMfaSetting"] = "SOFTWARE_TOKEN_MFA"
 	}
 	cognitoJSONResponse(w, http.StatusOK, body)
-}
-
-func generatePolicyPassword(policy *PasswordPolicy) (string, error) {
-	length := 24
-	if policy != nil && policy.MinLength > length {
-		length = policy.MinLength
-	}
-	if length > 256 {
-		return "", errors.New("password policy exceeds the password length limit")
-	}
-	entropy := make([]byte, length)
-	if _, err := rand.Read(entropy); err != nil {
-		return "", err
-	}
-	return "Aa1!" + base64.RawURLEncoding.EncodeToString(entropy)[:length-4], nil
 }
 
 // orderedAttributes returns the attribute map as a slice, with the platform-

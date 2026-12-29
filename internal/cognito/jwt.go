@@ -325,119 +325,58 @@ func (grant tokenGrant) valid() error {
 	return nil
 }
 
-// SignAccessToken mints an RS256 access token for the given user/client. The
-// `iss` claim is `<issuerBase>/<poolID>` (matches what the JWKS path implies)
-// and `aud` is the client id the SDK called with. Required claims for the
-// Lambda authorizer are sub/email/exp/iat (lambda_authorizer.py:74); the
-// extras (`username`, `client_id`, `auth_time`, `origin_jti`, `jti`,
-// `token_use`) match what real Cognito emits so platform code reading any of
-// these keeps working.
-//
-// `auth_time` is the grant's authentication time, not the mint time (`iat`).
-//
-// `jti` is a ULID — collision-resistant and the project standard for sortable
-// IDs (GO_TECHSPEC.md). `kid` is set in the JWT header so consumers can pick
-// the right JWKS entry.
-func SignAccessToken(
-	ctx context.Context,
-	store *CognitoStore,
-	issuerBase, poolID, clientID, sub, email string,
-	grant tokenGrant,
-	ttl time.Duration,
-) (string, error) {
-	if store == nil {
-		return "", errors.New("nil cognito store")
-	}
-	if err := grant.valid(); err != nil {
-		return "", err
-	}
-	user, err := store.LookupUserBySub(ctx, sub)
+// tokenIssue is one response. Signing receives a single profile, key and
+// timestamp, with no store or clock from which to read a different revision.
+type tokenIssue struct {
+	issuer, sub, username, email string
+	client                       *CognitoClient
+	attributes                   map[string]string
+	grant                        tokenGrant
+	key                          *SigningKey
+	issuedAt                     time.Time
+}
+
+// The caller supplies token-specific claims. Identity and grant fields
+// always take precedence over mutable profile attributes.
+func (i *tokenIssue) sign(use string, ttl time.Duration, claims jwt.MapClaims) (string, error) {
+	claims["sub"] = i.sub
+	claims["iss"] = i.issuer
+	claims["iat"] = i.issuedAt.Unix()
+	claims["exp"] = i.issuedAt.Add(ttl).Unix()
+	claims["token_use"] = use
+	claims["auth_time"] = i.grant.AuthTime.Unix()
+	claims[authVersionClaim] = i.grant.AuthVersion
+	i.grant.setAMR(claims)
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	token.Header["kid"] = i.key.Kid
+	signed, err := token.SignedString(i.key.Private)
 	if err != nil {
-		return "", fmt.Errorf("load token identity: %w", err)
-	}
-	if user.PoolID != poolID {
-		return "", errors.New("user does not belong to token pool")
-	}
-	signing, err := store.ensureSigningKey(ctx, poolID)
-	if err != nil {
-		return "", fmt.Errorf("ensure signing key: %w", err)
-	}
-	now := store.now()
-	claims := jwt.MapClaims{
-		"sub":            sub,
-		"email":          user.Email,
-		"iss":            strings.TrimRight(issuerBase, "/") + "/" + poolID,
-		"aud":            clientID,
-		"iat":            now.Unix(),
-		"exp":            now.Add(ttl).Unix(),
-		"token_use":      "access",
-		"username":       user.Username,
-		"client_id":      clientID,
-		"auth_time":      grant.AuthTime.Unix(),
-		"origin_jti":     grant.OriginJTI,
-		"jti":            newJTI(),
-		authVersionClaim: grant.AuthVersion,
-	}
-	client, err := store.LookupClient(ctx, clientID)
-	if err != nil {
-		return "", fmt.Errorf("load access token client: %w", err)
-	}
-	if client.PoolID != poolID {
-		return "", errors.New("client does not belong to token pool")
-	}
-	claims["scope"] = grant.accessScope()
-	grant.setAMR(claims)
-	if client.Native {
-		delete(claims, "email")
-		delete(claims, "aud")
-	}
-	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-	tok.Header["kid"] = signing.Kid
-	signed, err := tok.SignedString(signing.Private)
-	if err != nil {
-		return "", fmt.Errorf("sign access token: %w", err)
+		return "", fmt.Errorf("sign %s token: %w", use, err)
 	}
 	return signed, nil
 }
 
-// SignIDToken exposes user attributes with the Cognito identity-token claims.
-// Reserved claims always come from the authenticated account and grant; a
-// mutable user attribute cannot replace the issuer, audience or token purpose.
-func SignIDToken(ctx context.Context, store *CognitoStore, issuerBase, poolID, clientID string, user *CognitoUser, grant tokenGrant, ttl time.Duration) (string, error) {
-	if store == nil || user == nil {
-		return "", errors.New("store and user required")
+func (i *tokenIssue) access(ttl time.Duration) (string, error) {
+	claims := jwt.MapClaims{
+		"username":   i.username,
+		"client_id":  i.client.ID,
+		"scope":      i.grant.accessScope(),
+		"origin_jti": i.grant.OriginJTI,
+		"jti":        newJTI(),
 	}
-	if user.PoolID != poolID {
-		return "", errors.New("user does not belong to token pool")
+	if !i.client.Native {
+		claims["email"] = i.email
+		claims["aud"] = i.client.ID
 	}
-	if err := grant.valid(); err != nil {
-		return "", err
-	}
-	attributes, err := store.LoadUserAttributes(ctx, user.Sub)
-	if err != nil {
-		return "", fmt.Errorf("load ID token attributes: %w", err)
-	}
-	client, err := store.LookupClient(ctx, clientID)
-	if err != nil {
-		return "", fmt.Errorf("load ID token client: %w", err)
-	}
-	if client.PoolID != poolID {
-		return "", errors.New("client does not belong to token pool")
-	}
-	projected := client.Native || client.ReadAttributes != nil
-	if projected {
-		pool, err := store.LookupPool(ctx, poolID)
-		if err != nil {
-			return "", err
+	return i.sign("access", ttl, claims)
+}
+
+func (i *tokenIssue) id(ttl time.Duration) (string, error) {
+	claims := make(jwt.MapClaims, len(i.attributes)+13)
+	for name, value := range i.attributes {
+		if IsReservedTokenClaim(name) {
+			continue
 		}
-		attributes = FilterClientReadAttributes(pool.SchemaAttributes, client.ReadAttributes, attributes)
-	}
-	signing, err := store.ensureSigningKey(ctx, poolID)
-	if err != nil {
-		return "", fmt.Errorf("ensure signing key: %w", err)
-	}
-	claims := jwt.MapClaims{}
-	for name, value := range attributes {
 		switch name {
 		case "email_verified", "phone_number_verified":
 			if verified, err := strconv.ParseBool(value); err == nil {
@@ -447,89 +386,27 @@ func SignIDToken(ctx context.Context, store *CognitoStore, issuerBase, poolID, c
 			claims[name] = value
 		}
 	}
-	if user.Email != "" && !projected {
-		claims["email"] = user.Email
+	claims["aud"] = i.client.ID
+	claims["cognito:username"] = i.username
+	claims["origin_jti"] = i.grant.OriginJTI
+	claims["jti"] = newJTI()
+	if i.grant.Nonce != "" {
+		claims["nonce"] = i.grant.Nonce
 	}
-	now := store.now()
-	for name, value := range (jwt.MapClaims{
-		"sub":              user.Sub,
-		"iss":              strings.TrimRight(issuerBase, "/") + "/" + poolID,
-		"aud":              clientID,
-		"iat":              now.Unix(),
-		"exp":              now.Add(ttl).Unix(),
-		"token_use":        "id",
-		"cognito:username": user.Username,
-		"auth_time":        grant.AuthTime.Unix(),
-		"origin_jti":       grant.OriginJTI,
-		"jti":              newJTI(),
-		authVersionClaim:   grant.AuthVersion,
-	}) {
-		claims[name] = value
-	}
-	grant.setAMR(claims)
-	if grant.Nonce != "" {
-		claims["nonce"] = grant.Nonce
-	}
-	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-	tok.Header["kid"] = signing.Kid
-	signed, err := tok.SignedString(signing.Private)
-	if err != nil {
-		return "", fmt.Errorf("sign ID token: %w", err)
-	}
-	return signed, nil
+	return i.sign("id", ttl, claims)
 }
 
-// SignRefreshToken mints an RS256 refresh token. `email` is intentionally
-// omitted from the refresh-token claims — the platform never reads anything
-// from the refresh token's body other than verifying it round-trips
-// (cognito.py:99 falls back to the existing refresh on REFRESH_TOKEN_AUTH).
-// Keeping it tighter than the access token reduces info leakage if the
-// refresh ever shows up in a log.
-//
-// Its `jti` is the grant's OriginJTI and its `auth_time` the grant's
-// authentication time, so every access token minted from it (grantOf)
-// belongs to the same authentication.
-func SignRefreshToken(
-	ctx context.Context,
-	store *CognitoStore,
-	issuerBase, poolID, clientID, sub string,
-	grant tokenGrant,
-	ttl time.Duration,
-) (string, error) {
-	if store == nil {
-		return "", errors.New("nil cognito store")
-	}
-	if err := grant.valid(); err != nil {
-		return "", err
-	}
-	signing, err := store.ensureSigningKey(ctx, poolID)
-	if err != nil {
-		return "", fmt.Errorf("ensure signing key: %w", err)
-	}
-	now := store.now()
+// Renewals retain the original authentication time and refresh identifier.
+func (i *tokenIssue) refresh(ttl time.Duration) (string, error) {
 	claims := jwt.MapClaims{
-		"sub":            sub,
-		"iss":            strings.TrimRight(issuerBase, "/") + "/" + poolID,
-		"aud":            clientID,
-		"iat":            now.Unix(),
-		"exp":            now.Add(ttl).Unix(),
-		"token_use":      "refresh",
-		"client_id":      clientID,
-		"auth_time":      grant.AuthTime.Unix(),
-		"jti":            grant.OriginJTI,
-		authVersionClaim: grant.AuthVersion,
+		"aud":       i.client.ID,
+		"client_id": i.client.ID,
+		"jti":       i.grant.OriginJTI,
 	}
-	if grant.Scope != "" {
-		claims["scope"] = grant.Scope
+	if i.grant.Scope != "" {
+		claims["scope"] = i.grant.Scope
 	}
-	grant.setAMR(claims)
-	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-	tok.Header["kid"] = signing.Kid
-	signed, err := tok.SignedString(signing.Private)
-	if err != nil {
-		return "", fmt.Errorf("sign refresh token: %w", err)
-	}
-	return signed, nil
+	return i.sign("refresh", ttl, claims)
 }
 
 // VerifyRefreshToken verifies a refresh JWT minted by this service for
@@ -622,12 +499,16 @@ func authVersionOf(claims jwt.MapClaims) (int64, error) {
 // AdminUserGlobalSignOut or RevokeToken.
 var errTokenRevoked = errors.New("token has been revoked")
 
+func revokedByCutoff(version, cutoff, authTime int64) bool {
+	return version == 0 && cutoff > 0 && authTime <= cutoff
+}
+
 // checkNotRevoked checks the legacy timestamp cutoff for version-zero accounts
 // and per-grant refresh revocation. Versioned accounts use the callers' exact
 // AuthVersion comparison, allowing fresh authentication in the same second as
 // global sign-out. Offline JWT verification does not consult either state.
 func (s *CognitoStore) checkNotRevoked(ctx context.Context, user *CognitoUser, authTime int64, originJTI string) error {
-	if user.AuthVersion == 0 && user.TokensRevokedBefore > 0 && authTime <= user.TokensRevokedBefore {
+	if revokedByCutoff(user.AuthVersion, user.TokensRevokedBefore, authTime) {
 		return errTokenRevoked
 	}
 	revoked, err := s.RefreshTokenRevoked(ctx, originJTI)

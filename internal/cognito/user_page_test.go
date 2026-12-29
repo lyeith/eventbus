@@ -13,7 +13,7 @@ import (
 )
 
 func TestDirectoryProjection(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := t.Context()
 	require.NoError(t, store.UpsertPool(ctx, "pool", "us-east-1"))
 	_, err := store.db.ExecContext(ctx, `
@@ -84,7 +84,7 @@ func TestDirectoryValidationOrder(t *testing.T) {
 }
 
 func TestDirectoryReadsOneSnapshot(t *testing.T) {
-	store, path := newCognitoTestStore(t)
+	store, path := newFileCognitoTestStore(t)
 	ctx := t.Context()
 	require.NoError(t, store.UpsertPool(ctx, "pool", "us-east-1"))
 	writer, err := OpenCognitoStore(path)
@@ -127,7 +127,7 @@ func TestIdentityResolutionKeepsPoolNamingRulesWithUser(t *testing.T) {
 		{"seed", PoolSignInConfig{EmailAsUsername: true}, identityLookup{use: seedName, identifier: "Alice", seedEmail: strings.ToUpper(email)}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store, path := newCognitoTestStore(t)
+			store, path := newFileCognitoTestStore(t)
 			ctx := t.Context()
 			require.NoError(t, store.UpsertPool(ctx, "pool", "us-east-1"))
 			require.NoError(t, store.SetPoolSignInConfig(ctx, "pool", tc.config))

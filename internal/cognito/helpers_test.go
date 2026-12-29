@@ -13,15 +13,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newCognitoTestStore returns a CognitoStore backed by a fresh per-test
-// SQLite file under t.TempDir, so tests are fully isolated.
-func newCognitoTestStore(t *testing.T) (*CognitoStore, string) {
+// A test that owns one store needs no path. Only file-format, restart
+// and multi-connection tests opt into a persistent database.
+func newCognitoTestStore(t testing.TB) *CognitoStore {
+	t.Helper()
+	return openCognitoTestStore(t, InMemoryDB)
+}
+
+func newFileCognitoTestStore(t testing.TB) (*CognitoStore, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "cognito-test.db")
+	return openCognitoTestStore(t, path), path
+}
+
+func openCognitoTestStore(t testing.TB, path string) *CognitoStore {
+	t.Helper()
 	store, err := OpenCognitoStore(path)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
-	return store, path
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	return store
 }
 
 // newCognitoTestServer runs only the Cognito handler against owned SQLite state.
@@ -31,7 +41,7 @@ func newCognitoTestServer(t *testing.T) (*Handler, *httptest.Server, *CognitoSto
 
 func newCognitoTestServerWithTTL(t *testing.T, accessTTL, refreshTTL time.Duration) (*Handler, *httptest.Server, *CognitoStore) {
 	t.Helper()
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	handler := NewHandler(store, Options{DevProfile: DevProfileLegacyFixtures, IssuerBase: "http://localhost:4100", AccessTokenTTL: accessTTL, RefreshTokenTTL: refreshTTL})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/.well-known/jwks.json") {

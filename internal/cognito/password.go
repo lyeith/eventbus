@@ -88,8 +88,7 @@ func (s *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 			"Attempt limit exceeded, please try after some time.")
 		return
 	}
-	if req.PreviousPassword == nil ||
-		compareUserPasswordHash(user.PasswordHash, *req.PreviousPassword) != nil {
+	if req.PreviousPassword == nil || !s.cognito.passwordMatches(user, *req.PreviousPassword) {
 		if err := s.cognito.RecordPasswordFailure(ctx, user.Sub, now, changePasswordAttemptLimit, changePasswordLockout); err != nil {
 			log.Error().Err(err).Msg("RecordPasswordFailure failed in ChangePassword")
 			cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
@@ -108,7 +107,7 @@ func (s *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		cognitoJSONError(w, http.StatusBadRequest, "InvalidPasswordException", changePasswordPolicyPrefix+rule)
 		return
 	}
-	if _, err := s.cognito.replaceUserPassword(ctx, pool, user, req.ProposedPassword, nil, &user.AuthVersion); err != nil {
+	if _, err := s.cognito.replaceUserPassword(ctx, pool, user, req.ProposedPassword, selfServiceChange, nil); err != nil {
 		if errors.Is(err, errTokenRevoked) {
 			cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Access Token has been revoked")
 			return

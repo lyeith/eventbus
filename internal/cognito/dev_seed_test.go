@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/yaml.v3"
 )
 
@@ -89,7 +88,7 @@ pools:
 // duplicate rows. We assert pool/client/user counts stay constant on the
 // second apply.
 func TestApplyCognitoSeed_Idempotent(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := context.Background()
 
 	seed, err := LoadCognitoSeed(writeSeedFile(t, sampleSeedYAML))
@@ -115,27 +114,26 @@ func TestApplyCognitoSeed_Idempotent(t *testing.T) {
 }
 
 // TestApplyCognitoSeed_HashesPasswords ensures plaintext never lands in DB
-// and bcrypt verifies cleanly.
+// and the store can verify the original password.
 func TestApplyCognitoSeed_HashesPasswords(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store, _ := newFileCognitoTestStore(t)
 	ctx := context.Background()
 
 	seed, err := LoadCognitoSeed(writeSeedFile(t, sampleSeedYAML))
 	require.NoError(t, err)
 	require.NoError(t, ApplyCognitoSeed(ctx, store, seed))
 
-	var hash string
-	require.NoError(t, store.DB().QueryRowContext(ctx,
-		`SELECT password_hash FROM users WHERE email = ?`, "admin@platform.local",
-	).Scan(&hash))
-	assert.NotEqual(t, "dev", hash, "password must not be stored in cleartext")
-	assert.NoError(t, bcrypt.CompareHashAndPassword([]byte(hash), []byte("dev")))
+	user, err := store.LookupUserByEmail(ctx, seed.Pools[0].ID, "admin@platform.local")
+	require.NoError(t, err)
+	requireStoredPassword(t, user)
+	assert.NotEqual(t, "dev", user.credential.hash, "password must not be stored in cleartext")
+	assert.True(t, store.passwordMatches(user, "dev"))
 }
 
 // TestApplyCognitoSeed_CreatesSigningKey ensures pools are immediately ready
 // to publish JWKS without a separate first-use call.
 func TestApplyCognitoSeed_CreatesSigningKey(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := context.Background()
 
 	seed, err := LoadCognitoSeed(writeSeedFile(t, sampleSeedYAML))
@@ -148,17 +146,17 @@ func TestApplyCognitoSeed_CreatesSigningKey(t *testing.T) {
 }
 
 func TestApplyCognitoSeed_BackfillsLegacyVerifierWithoutRenewingLifecycle(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store, _ := newFileCognitoTestStore(t)
 	ctx := t.Context()
 	require.NoError(t, store.UpsertPool(ctx, "legacy-seed", "us-east-1"))
-	hash, err := hashUserPassword("LegacyPass1!")
+	user, err := store.CreateUserIdentity(ctx, "legacy-seed", "legacy@example.test", "legacy@example.test", "LegacyPass1!", "FORCE_CHANGE_PASSWORD", nil)
 	require.NoError(t, err)
-	sub, err := store.UpsertUser(ctx, "legacy-seed", "legacy@example.test", hash, false)
-	require.NoError(t, err)
+	requireStoredPassword(t, user)
+	sub := user.Sub
 	require.NoError(t, store.SetUserAttribute(ctx, sub, "email", "legacy@example.test"))
 	require.NoError(t, store.SetUserAttribute(ctx, sub, "email_verified", "true"))
 	require.NoError(t, store.SetUserEnabled(ctx, sub, false))
-	_, err = store.DB().ExecContext(ctx, `UPDATE users SET status='FORCE_CHANGE_PASSWORD',created_at=100,updated_at=101,password_changed_at=102 WHERE sub=?`, sub)
+	_, err = store.DB().ExecContext(ctx, `UPDATE users SET srp_salt='',srp_verifier='',created_at=100,updated_at=101,password_changed_at=102 WHERE sub=?`, sub)
 	require.NoError(t, err)
 	before, err := store.LookupUserBySub(ctx, sub)
 	require.NoError(t, err)
@@ -166,9 +164,9 @@ func TestApplyCognitoSeed_BackfillsLegacyVerifierWithoutRenewingLifecycle(t *tes
 	require.NoError(t, ApplyCognitoSeed(ctx, store, seed))
 	after, err := store.LookupUserBySub(ctx, sub)
 	require.NoError(t, err)
-	require.NotEmpty(t, after.SRPSalt)
-	require.NotEmpty(t, after.SRPVerifier)
-	before.SRPSalt, before.SRPVerifier = after.SRPSalt, after.SRPVerifier
+	require.NotEmpty(t, after.credential.salt)
+	require.NotEmpty(t, after.credential.verifier)
+	before.credential.salt, before.credential.verifier = after.credential.salt, after.credential.verifier
 	require.Equal(t, before, after, "same-password verifier backfill must preserve disabled state, temporary expiry and grant revision")
 	require.NoError(t, ApplyCognitoSeed(ctx, store, seed))
 	again, err := store.LookupUserBySub(ctx, sub)
@@ -177,7 +175,7 @@ func TestApplyCognitoSeed_BackfillsLegacyVerifierWithoutRenewingLifecycle(t *tes
 }
 
 func TestApplyCognitoSeed_ExplicitUsernameAndAliasConfiguration(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := t.Context()
 	seed, err := LoadCognitoSeed(writeSeedFile(t, `
 pools:
@@ -215,7 +213,7 @@ pools:
 }
 
 func TestApplyCognitoSeed_EmailUsernameKeepsGeneratedIdentity(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	seed := &CognitoSeedFile{Pools: []CognitoSeedPool{{ID: "email-seed", Region: "us-east-1", SignIn: &CognitoSeedSignIn{EmailAsUsername: true}, Users: []CognitoSeedUser{{Email: "email@example.test", Password: "SeedPass1!"}}}}}
 	require.NoError(t, ApplyCognitoSeed(t.Context(), store, seed))
 	user, err := store.ResolveSignInUser(t.Context(), "email-seed", "email@example.test")

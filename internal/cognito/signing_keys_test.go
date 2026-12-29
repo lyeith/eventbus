@@ -15,7 +15,7 @@ import (
 )
 
 func TestSigningKeyCacheReusesDecodedKeysWithoutSQL(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	require.NoError(t, store.UpsertPool(t.Context(), "cached-pool", "us-east-1"))
 	first, err := store.ensureSigningKey(t.Context(), "cached-pool")
 	require.NoError(t, err)
@@ -40,7 +40,7 @@ func TestSigningKeyCacheReusesDecodedKeysWithoutSQL(t *testing.T) {
 }
 
 func TestSigningKeySnapshotsCannotMutateCachedMaterial(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	require.NoError(t, store.UpsertPool(t.Context(), "snapshot-pool", "us-east-1"))
 	key, err := store.ensureSigningKey(t.Context(), "snapshot-pool")
 	require.NoError(t, err)
@@ -83,7 +83,7 @@ func TestSigningKeySnapshotsCannotMutateCachedMaterial(t *testing.T) {
 }
 
 func TestSigningKeyDeleteRollbackRetainsCacheAndGeneration(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	require.NoError(t, store.UpsertPool(t.Context(), "cached-pool", "us-east-1"))
 	require.NoError(t, store.UpsertPool(t.Context(), "pending-pool", "us-east-1"))
 	cached, err := store.ensureSigningKey(t.Context(), "cached-pool")
@@ -123,7 +123,7 @@ func TestSigningKeyDeleteRollbackRetainsCacheAndGeneration(t *testing.T) {
 func TestSigningKeyGenerationInvalidation(t *testing.T) {
 	for _, state := range []string{"deleted", "reseeded", "replacement-generation", "closed", "cancelled"} {
 		t.Run(state, func(t *testing.T) {
-			store, _ := newCognitoTestStore(t)
+			store := newCognitoTestStore(t)
 			const pool = "generation-pool"
 			require.NoError(t, store.UpsertPool(t.Context(), pool, "us-east-1"))
 			pending := &signingKeyGeneration{done: make(chan struct{})}
@@ -192,7 +192,7 @@ func TestSigningKeyGenerationInvalidation(t *testing.T) {
 }
 
 func TestSigningKeyConcurrentFirstUseAndCancelledWaiter(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	require.NoError(t, store.UpsertPool(t.Context(), "concurrent-pool", "us-east-1"))
 	const callers = 16
 	keys := make([]*SigningKey, callers)
@@ -248,7 +248,7 @@ func (ctx *signingKeyObservedContext) Err() error {
 }
 
 func TestSigningKeyLiveWaiterRetriesCancelledOrigin(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	const pool = "cancelled-origin-pool"
 	require.NoError(t, store.UpsertPool(t.Context(), pool, "us-east-1"))
 	pending := &signingKeyGeneration{done: make(chan struct{})}
@@ -279,7 +279,7 @@ func TestSigningKeyLiveWaiterRetriesCancelledOrigin(t *testing.T) {
 }
 
 func TestSigningKeyCloseJoinsGenerationAndRejectsItsResult(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	const pool = "closing-pool"
 	require.NoError(t, store.UpsertPool(t.Context(), pool, "us-east-1"))
 	pending := &signingKeyGeneration{done: make(chan struct{})}

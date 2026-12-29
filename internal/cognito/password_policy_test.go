@@ -1,11 +1,9 @@
 package cognito
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -14,12 +12,11 @@ import (
 // seedPoolWithPolicy sets up a pool with the given password policy applied.
 func seedPoolWithPolicy(t *testing.T, store *CognitoStore, poolID string, policy *PasswordPolicy) {
 	t.Helper()
-	ctx := context.Background()
-	require.NoError(t, store.UpsertPool(ctx, poolID, "us-east-1"))
+	seedPool(t, store, poolID)
 	if policy != nil {
 		raw, err := json.Marshal(policy)
 		require.NoError(t, err)
-		require.NoError(t, store.SetPoolPasswordPolicy(ctx, poolID, string(raw)))
+		require.NoError(t, store.SetPoolPasswordPolicy(t.Context(), poolID, string(raw)))
 	}
 }
 
@@ -104,11 +101,7 @@ func TestRespondToAuthChallenge_NewPasswordRequired_PolicyViolation(t *testing.T
 		MinLength:     12,
 		RequireDigits: true,
 	})
-	ctx := context.Background()
-	require.NoError(t, store.UpsertClient(ctx, clientID, poolID, ""))
-	sub, err := store.UpsertUser(ctx, poolID, email, "", false)
-	require.NoError(t, err)
-	session := seedSessionRow(t, store, sub, poolID, clientID, "NEW_PASSWORD_REQUIRED", time.Minute)
+	session := seedNewPasswordSession(t, store, poolID, clientID, email, "TemporaryPass1!")
 
 	status, body := postCognito(t, ts.URL, "RespondToAuthChallenge", map[string]interface{}{
 		"ChallengeName": "NEW_PASSWORD_REQUIRED",
@@ -130,7 +123,7 @@ func TestRespondToAuthChallenge_NewPasswordRequired_PolicyViolation(t *testing.T
 func TestPasswordPolicy_NoPolicyMeansAccept(t *testing.T) {
 	_, ts, store := newCognitoTestServer(t)
 	const poolID = "p-policy-none"
-	require.NoError(t, store.UpsertPool(context.Background(), poolID, "us-east-1"))
+	seedPool(t, store, poolID)
 
 	// Even a single-character password should be accepted when no
 	// policy is configured. (Empty password is still rejected, matching

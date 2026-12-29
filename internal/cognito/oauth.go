@@ -461,7 +461,7 @@ func (s *Handler) redeemRefreshToken(w http.ResponseWriter, r *http.Request, cli
 }
 
 func (s *Handler) writeOAuthTokens(w http.ResponseWriter, r *http.Request, client *CognitoClient, user *CognitoUser, grant tokenGrant, includeRefresh bool) {
-	tokens, err := s.mintTokens(r.Context(), client.ID, user, grant, includeRefresh)
+	tokens, err := s.mintTokens(r.Context(), client, user, grant, includeRefresh)
 	if errors.Is(err, errAuthenticationInvalid) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "")
 		return

@@ -20,7 +20,7 @@ func (c observingCapture) Deliver(ctx context.Context, n Notification) error {
 }
 
 func TestVerificationCaptureOutsideTransaction(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	require.NoError(t, store.UpsertPool(t.Context(), "capture", "us-east-1"))
 	user, err := store.CreateUserIdentity(t.Context(), "capture", "person", "mail@example.test", "InitialPass1!", "UNCONFIRMED", map[string]string{"email": "mail@example.test"})
 	require.NoError(t, err)
@@ -53,7 +53,7 @@ func TestWorkflowVerificationPersistsAcrossStoreRestart(t *testing.T) {
 }
 
 func TestWorkflowCodeAttemptLimitDoesNotConfirmUser(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	require.NoError(t, store.UpsertPool(t.Context(), "attempts-pool", "us-east-1"))
 	user, err := store.CreateUserIdentity(t.Context(), "attempts-pool", "attempt-user", "mail@example.test", "InitialPass1!", "UNCONFIRMED", map[string]string{"email": "mail@example.test"})
 	require.NoError(t, err)

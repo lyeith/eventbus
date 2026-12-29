@@ -20,13 +20,16 @@ import (
 const (
 	// DefaultCognitoDBPath is the default on-disk location for the dev Cognito DB.
 	DefaultCognitoDBPath = "/tmp/cognito-dev.db"
+	// InMemoryDB selects a private, disposable store for synthetic identities.
+	InMemoryDB = ":memory:"
 )
 
 // CognitoStore is the SQLite-backed store for the local Cognito dev service.
 type CognitoStore struct {
-	db      *sql.DB
-	clockMu sync.RWMutex
-	clock   func() time.Time
+	db        *sql.DB
+	passwords passwordVerifier
+	clockMu   sync.RWMutex
+	clock     func() time.Time
 	// mu serialises read-modify-write paths (e.g. ensure-signing-key).
 	// Plain reads/writes go through the WAL-enabled connection pool directly.
 	mu sync.Mutex
@@ -55,7 +58,10 @@ func OpenCognitoStore(path string) (*CognitoStore, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	store := &CognitoStore{db: db, signingKeys: make(map[string]*SigningKey), signingKeyGenerations: make(map[string]*signingKeyGeneration)}
+	store := &CognitoStore{db: db, passwords: storedPasswords{}, signingKeys: make(map[string]*SigningKey), signingKeyGenerations: make(map[string]*signingKeyGeneration)}
+	if path == InMemoryDB {
+		store.passwords = newMemoryPasswords()
+	}
 	if err := store.bootstrap(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("bootstrap cognito schema: %w", err)
@@ -70,6 +76,7 @@ func (s *CognitoStore) Close() error {
 	}
 	s.mu.Lock()
 	s.closed = true
+	s.passwords = nil
 	clear(s.signingKeys)
 	clear(s.signingKeyGenerations)
 	s.mu.Unlock()
@@ -439,8 +446,15 @@ func (s *CognitoStore) UpsertClient(ctx context.Context, id, poolID, secret stri
 	return nil
 }
 
+// These are the exact stored settings used at client admission. A timestamp
+// alone cannot distinguish edits in one second or a legacy secret update.
+type clientSource struct {
+	flows, metadata sql.NullString
+}
+
 // CognitoClient is a thin row representation of the clients table.
 type CognitoClient struct {
+	source              clientSource
 	Name                string
 	CreatedAt           int64
 	ModifiedAt          int64
@@ -457,6 +471,15 @@ type CognitoClient struct {
 	// PreventUserExistenceErrors is "ENABLED", "LEGACY", or empty for clients
 	// stored before it was kept, which behave as LEGACY.
 	PreventUserExistenceErrors string
+}
+
+// Match the exact client that authenticated a token or challenge request.
+// Both statements bind the client table as c. Use the persisted metadata
+// directly, including NULL for fixture clients predating native settings.
+func (c *CognitoClient) admission() (string, []any) {
+	return `c.id=? AND c.pool_id=? AND c.created_at=? AND c.secret=?
+		AND c.auth_session_validity=? AND c.explicit_auth_flows IS ? AND c.metadata IS ?`,
+		[]any{c.ID, c.PoolID, c.CreatedAt, c.Secret, c.AuthSessionValidity, c.source.flows, c.source.metadata}
 }
 
 // LookupClient returns the client row keyed on id. Returns sql.ErrNoRows if
@@ -486,6 +509,7 @@ func (s *CognitoStore) LookupClient(ctx context.Context, id string) (*CognitoCli
 			return nil, err
 		}
 	}
+	c.source = clientSource{flows: flows, metadata: metadata}
 	return &c, nil
 }
 
@@ -500,11 +524,9 @@ type CognitoUser struct {
 	Email             string
 	Enabled           bool
 	UpdatedAt         int64
-	SRPSalt           string
-	SRPVerifier       string
+	credential        passwordCredential
 	PasswordChangedAt int64
 	AuthVersion       int64
-	PasswordHash      string
 	MFAEnabled        bool
 	TOTPSecret        string
 	Status            string
@@ -571,16 +593,6 @@ func (s *CognitoStore) RevokeUserTokens(ctx context.Context, sub string, at int6
 	return tx.Commit()
 }
 
-// ChangeUserPassword stores a new password hash, as a successful
-// ChangePassword does, and clears the attempt limit. It revokes nothing:
-// Cognito keeps the user's tokens valid across a password change.
-func (s *CognitoStore) ChangeUserPassword(ctx context.Context, sub, passwordHash string) error {
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE users SET password_hash = ?, password_failures = 0, password_locked_until = 0 WHERE sub = ?
-	`, passwordHash, sub)
-	return err
-}
-
 // RecordPasswordFailure counts one ChangePassword call with a wrong previous
 // password at now. The limit-th failure locks ChangePassword for lockout and
 // starts the count again; a lock that has passed starts it again too.
@@ -641,24 +653,6 @@ func (s *CognitoStore) SetUserTOTPSecret(ctx context.Context, sub, secret string
 	return err
 }
 
-// CreateUser is the legacy hash-only test helper with username=email identity.
-// New HTTP operations and seeds use plaintext provisioning for SRP credentials.
-func (s *CognitoStore) CreateUser(ctx context.Context, sub, poolID, email, passwordHash string, mfaEnabled bool) error {
-	if sub == "" || poolID == "" || email == "" {
-		return errors.New("sub, pool id, and email required")
-	}
-	config, err := s.GetPoolSignInConfig(ctx, poolID)
-	if err != nil {
-		return err
-	}
-	username := normalizeSignIn(email, config)
-	now := s.now().Unix()
-	_, err = s.db.ExecContext(ctx, `INSERT INTO users
-		(sub,pool_id,username,username_key,email,password_hash,mfa_enabled,status,created_at,updated_at,password_changed_at)
-		VALUES (?,?,?,?,?,?,?,'CONFIRMED',?,?,?)`, sub, poolID, username, username, email, passwordHash, boolToInt(mfaEnabled), now, now, now)
-	return err
-}
-
 // DeleteUserByEmail removes the user (and via FK cascade, their attributes)
 // with the given (pool_id, email). Returns (false, nil) when no row matched —
 // AdminDeleteUser is idempotent on missing user (design §5d, cognito.py:240-243,
@@ -680,9 +674,9 @@ func scanUserRow(row interface{ Scan(...interface{}) error }) (*CognitoUser, err
 	var u CognitoUser
 	var mfa, verified, enabled int
 	if err := row.Scan(
-		&u.Sub, &u.PoolID, &u.Email, &u.PasswordHash, &mfa, &u.TOTPSecret, &u.Status, &u.CreatedAt,
+		&u.Sub, &u.PoolID, &u.Email, &u.credential.hash, &mfa, &u.TOTPSecret, &u.Status, &u.CreatedAt,
 		&u.PendingTOTPSecret, &verified, &u.TokensRevokedBefore, &u.PasswordFailures, &u.PasswordLockedUntil,
-		&u.Username, &enabled, &u.UpdatedAt, &u.SRPSalt, &u.SRPVerifier, &u.PasswordChangedAt, &u.AuthVersion,
+		&u.Username, &enabled, &u.UpdatedAt, &u.credential.salt, &u.credential.verifier, &u.PasswordChangedAt, &u.AuthVersion,
 	); err != nil {
 		return nil, err
 	}
@@ -803,29 +797,33 @@ type CognitoChallengeSession struct {
 	AuthVersion   int64
 }
 
-// CreateChallengeSession inserts a new challenge_sessions row. The opaque
-// session id is generated by the caller (see EncodeChallengeSession in
-// cognito_session.go) so the HMAC stamp is bound to the pool's signing key.
-//
-// `ttl` is the wall-clock validity window; rows are reaped by the 60s
-// cleanup goroutine after expires_at < now.
-func (s *CognitoStore) CreateChallengeSession(ctx context.Context, sessionID, sub, poolID, clientID, challengeName string, ttl time.Duration) error {
-	return s.CreateChallengeSessionWithState(ctx, sessionID, sub, poolID, clientID, challengeName, ttl, "")
-}
-
-// CreateChallengeSessionWithState atomically binds trigger history and the
-// enabled user's current grant revision to the opaque challenge session.
-func (s *CognitoStore) CreateChallengeSessionWithState(ctx context.Context, sessionID, sub, poolID, clientID, challengeName string, ttl time.Duration, stateJSON string) error {
-	if sessionID == "" || sub == "" || poolID == "" || clientID == "" || challengeName == "" {
-		return errors.New("session,sub,pool,client and challenge required")
+// A challenge inherits the admitted client and the actual proof revision.
+// Hidden accounts have no subject. Both use the same conditional insert,
+// so a stale request never publishes a row that needs compensation.
+func (s *CognitoStore) insertChallenge(ctx context.Context, session string, client *CognitoClient, user *CognitoUser, name string, ttl time.Duration, state string) error {
+	if session == "" || name == "" || (state != "" && !json.Valid([]byte(state))) {
+		return errors.New("invalid challenge session")
 	}
-	if stateJSON != "" && !json.Valid([]byte(stateJSON)) {
-		return errors.New("session state must be JSON")
+	var sub string
+	var version int64
+	if user != nil {
+		if user.Sub == "" || user.PoolID != client.PoolID {
+			return errTokenRevoked
+		}
+		sub, version = user.Sub, user.AuthVersion
 	}
-	now := s.now().Unix()
-	result, err := s.db.ExecContext(ctx, `INSERT INTO challenge_sessions
+	now := s.now()
+	match, clientArgs := client.admission()
+	query := `INSERT INTO challenge_sessions
 		(session,sub,pool_id,client_id,challenge_name,used,created_at,expires_at,state_json,auth_version)
-		SELECT ?,sub,pool_id,?,?,0,?,?,?,auth_version FROM users WHERE sub=? AND pool_id=? AND enabled=1`, sessionID, clientID, challengeName, now, now+int64(ttl.Seconds()), stateJSON, sub, poolID)
+		SELECT ?,?,c.pool_id,c.id,?,0,?,?,?,? FROM clients c WHERE ` + match
+	args := append([]any{session, sub, name, now.Unix(), now.Add(ttl).Unix(), state, version}, clientArgs...)
+	if user != nil {
+		query += ` AND EXISTS(SELECT 1 FROM users u WHERE u.pool_id=c.pool_id
+			AND u.sub=? AND u.enabled=1 AND u.auth_version=?)`
+		args = append(args, sub, version)
+	}
+	result, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -833,15 +831,8 @@ func (s *CognitoStore) CreateChallengeSessionWithState(ctx context.Context, sess
 	if err != nil {
 		return err
 	}
-	if count == 0 {
-		user, err := s.LookupUserBySub(ctx, sub)
-		if err != nil {
-			return err
-		}
-		if user.PoolID != poolID {
-			return sql.ErrNoRows
-		}
-		return errUserDisabled
+	if count != 1 {
+		return errTokenRevoked
 	}
 	return nil
 }

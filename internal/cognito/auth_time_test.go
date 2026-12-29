@@ -73,11 +73,10 @@ func TestAuthTime_RefreshPreservesOriginalAuthentication(t *testing.T) {
 	sub := seedClientPoolUser(t, store, poolID, clientID, email, "TempPass1!")
 
 	authenticatedAt := time.Now().Add(-11 * time.Hour).Truncate(time.Second)
-	refresh, err := SignRefreshToken(
-		t.Context(), store, "http://localhost:4100", poolID, clientID, sub,
+	refresh := fixtureRefreshToken(
+		t, store, poolID, clientID, sub,
 		tokenGrant{AuthTime: authenticatedAt, OriginJTI: newJTI()}, 24*time.Hour,
 	)
-	require.NoError(t, err)
 
 	first := refreshWith(t, ts.URL, clientID, refresh)
 	assert.Equal(t, authenticatedAt.Unix(), claimUnix(t, first, "auth_time"),

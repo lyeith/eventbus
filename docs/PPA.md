@@ -797,3 +797,192 @@ gain. Email resolution spends more allocations for a consistent snapshot.
 The new email and subject indexes used 512,000 and 598,016 bytes in a
 separate 10,000-row fixture with 26-character subjects. They add index
 maintenance to user writes. A new password still incurs bcrypt and SRP.
+
+## First sign-in, 29 December 2026
+
+**Design class, unissued invitations.** AdminCreateUser discarded whether
+the temporary password was supplied, generated for a recipient or generated
+under SUPPRESS. The store treated every nonempty input alike. Conversely,
+USER_AUTH inferred availability of both password challenges from the bcrypt
+field alone. Dropping all credentials would turn a pending invitation into
+a passwordless account and lose the SRP challenge.
+
+An email-pool caller creates a user with SUPPRESS and no password, sets a
+permanent password and signs in. On the laptop, the component fixture measured
+56.9 ms per bcrypt hash, 56.8 ms per comparison and 0.70 ms per SRP verifier.
+The first hash checks a random value that nobody receives and the second
+write replaces. Keep an unissued invitation distinct from both a usable
+password and an EMAIL_OTP account. Preserve request validation, the
+transactional ownership check, the temporary status, a unique SRP verifier
+and the existing password challenge list. Only the unissued invitation
+can omit the direct check for an undisclosed temporary password. Supplied
+and delivered passwords, resets, recovery and seeds use both the store's
+direct verifier and SRP.
+
+`beginInitialWrite` now generates the suppressed password inside the
+credential owner. It writes only the random SRP salt and verifier.
+`offersPassword` recognizes this case and old bcrypt-only rows.
+Passwordless creation refuses FORCE_CHANGE_PASSWORD. Tests cover the
+challenge list, refusal before password assignment, restart, recovery,
+explicit passwords, delivery and RESEND. There is no schema change.
+On rollback to v0.28.1, USER_AUTH omits password choices on a still
+unissued invitation until a password is set or resent.
+
+## Credential ownership, 29 December 2026
+
+**Design class, password verification and fixtures.** The six ordinary
+setups in `auth_test.go`, `secret_hash_test.go` and `challenges_test.go`
+picked a bcrypt cost and wrote a hash through a test-only upsert. That
+upsert erased SRP credentials. The store also exposed a raw-hash creation
+method used only by tests and an unused raw-hash change method. Login,
+ChangePassword and seed reconciliation each reached into a user row to
+check the hash. Three update statements wrote the same credential fields
+for replacements, recovery and challenge completion.
+
+The store owns the lifetime of an identity, the choice of verifier and
+derivation of a complete credential. Only that owner can distinguish
+durable accounts from synthetic accounts in a private in-memory database.
+The latter have no existing database to read and nothing to restore on
+close. File-backed identities must retain normal bcrypt, including legacy
+and long-password encodings. All flows must still verify the supplied
+password, enforce pool policy and account state, and provision real SRP.
+Ordinary fixtures should pass plaintext to the same owner. Reserve raw
+rows for tests of old schemas or malformed data.
+
+**Design class, fixture lifetime.** The generic Go fixture opened a file
+and returned its path. Of 39 callers that discarded the path, four exercise
+the durable password format or legacy credentials. The other 35 need only
+one store. A separate in-memory helper left each new test to rediscover
+that distinction. Make the generic fixture disposable and give tests of
+storage, reopening or a second connection an explicit file owner. Only
+the file helper should return a path.
+
+`OpenCognitoStore` chooses one verifier at open. Every file uses the
+existing bcrypt encodings at the normal write cost. Only the literal
+`:memory:` selects the [disposable test store](COGNITO.md#disposable-test-accounts).
+Its verifier uses a fresh key per store and a separate random salt per
+password. Neither requests nor stored bytes choose an algorithm. A file
+whose basename is `:memory:` still uses bcrypt. Tests check the actual
+SQLite filename, isolation across stores, wrong passwords, long passwords,
+close, reopen and the stored bcrypt cost.
+
+The six fixtures now provision identities through store operations. The
+raw-hash creation, upsert and change APIs are gone. Only the legacy hash
+compatibility test constructs a bcrypt input with a different cost. The
+ordinary fixture returns one store. File fixtures assert the stored format
+or share a path with a second connection. The SDK tests that discard their
+accounts use the same store selection. Restart fixtures keep a file.
+
+`credentialWrite.replace` updates direct and SRP credentials together.
+The transition owns the account revision, enabled check, attempt limit
+and session invalidation. Recovery and invitation completion call it
+inside their code or challenge transaction. Tests check that a consumed
+invitation preserves the ChangePassword limit and a stale pool leaves
+the code, session and grant untouched. Reapplying an unchanged seed
+can fill in missing SRP material without renewing a password or grant.
+
+## Token issuance, 29 December 2026
+
+**Design class, one grant with several readers.** After the password
+work, a warm in-memory login spent most of its time issuing tokens.
+`mintTokens` and the access and ID signers fetched the client three
+times between them. The access signer reloaded the account. The ID
+signer mixed freshly read attributes with the earlier account, and
+each signer looked up a key and read the clock. A profile edit between
+authentication and issuance produced two different emails in a single
+response. An advancing test clock also produced three issue times.
+`TestTokenSetUsesOneProfileAndIssueTime` failed on both counts.
+
+`readTokenProfile` reads the public profile and, when needed, the
+attributes and pool schema in one transaction for the admitted client.
+It releases the transaction before fetching the signing key. All signers
+receive a single `tokenIssue` with one key, grant and issue time. They
+have no store or clock. The tokens retain their own claims and lifetimes.
+
+**Design class, client lifetime.** Password, challenge and OAuth handlers
+already authenticated a client, but passed only its name to the issuer.
+The last check covered only the account and grant. A client removal or
+configuration change during signing could therefore return a token set
+for a client that no longer matched the request. Carry the admitted client
+through issuance and check its stored settings in the final decision.
+
+**Local closure, ID claim projection.** Only ID signing copies arbitrary
+profile fields into a JWT. Native clients already filter reserved claims,
+but an unprojected legacy profile could supply a nonce or another optional
+claim absent from the grant. Apply the existing reserved-name rule at the
+ID claim copy, including the authentication method and revision.
+
+**Design class, challenge admission.** Two password branches discarded
+the admitted client and loaded it again. Ordinary challenge creation
+selected the latest account revision when inserting, then reloaded the
+user and tried to consume a mismatched row. Hidden challenges skipped
+the client check altogether. Check the same client settings used to
+issue tokens in the insert itself. For a known user require the enabled
+account and the proof's revision in that statement. A stale attempt
+must leave no session row.
+
+The client comparison uses the persisted settings, including nullable
+flow and metadata fields. Timestamps alone miss changes within a second.
+`checkTokenIssue` checks them together with the enabled user, grant
+revision, legacy cutoff and refresh revocation after signing. The same
+client predicate guards `insertChallenge`. Tests change or remove the
+client, revoke grants, change the profile, advance the clock and attempt
+stale known and hidden challenges. The rejected inserts leave zero rows.
+Legacy ID attributes cannot provide absent reserved grant claims.
+
+The guards live in [credential lifetime](../internal/cognito/credential_test.go),
+[invitation](../internal/cognito/invitation_credentials_test.go),
+[issuance](../internal/cognito/jwt_test.go) and
+[challenge](../internal/cognito/challenges_test.go) tests. Removing the
+raw writers prevents other packages from supplying a hash. Go still lets
+code inside Cognito issue its own SQL. The tests guard the existing paths.
+
+### Sign-in measurements
+
+Compare the released v0.28.1 Linux amd64 CLI with this source build
+(Go 1.26.4). Each pair used the same storage mode on the same host.
+Run order alternated. The client used loopback HTTP, an email-username
+pool, a client secret and USER_PASSWORD_AUTH. It checked the duplicate
+error and the subject and email of every ID token.
+
+Setup means AdminCreateUser with SUPPRESS and no TemporaryPassword,
+then AdminSetUserPassword with Permanent=true. First sign-in includes
+setup, the repeated create and InitiateAuth. Each of ten pairs measured
+the first account in a new pool, then eight accounts in sequence and
+eight concurrently. Values are medians across runs, using each run's
+median for individual warm accounts.
+
+| Work | Store | v0.28.1 | Source build |
+| --- | --- | ---: | ---: |
+| Setup, warm | Memory | 103.03 ms | 3.62 ms |
+| First sign-in, warm | Memory | 157.69 ms | 8.00 ms |
+| First sign-in including key generation | Memory | 210.66 ms | 51.74 ms |
+| Eight concurrent first sign-ins, elapsed | Memory | 251.70 ms | 34.02 ms |
+| Setup, warm | File | 112.13 ms | 61.30 ms |
+| First sign-in, warm | File | 166.91 ms | 116.32 ms |
+| Eight concurrent first sign-ins, elapsed | File | 293.85 ms | 233.43 ms |
+
+The file path saves one discarded hash. Signing in with an existing
+file-backed password still takes about 54 ms. Key generation varies. The new pool's
+first in-memory sign-in ranged from 23 to 85 ms.
+
+A separate four-pair run used eight existing users in memory. Each client
+repeated the duplicate check and sign-in 125 times over one connection.
+Serial latency came from one client. Eight concurrent clients completed
+1,000 pairs of calls per run. CPU is the EventBus process's user plus
+system time during the parallel batch, excluding provisioning and the
+driver. These timings cover the API only.
+
+| Existing accounts | v0.28.1 | Source build |
+| --- | ---: | ---: |
+| One check and sign-in, serial | 54.05 ms | 4.44 ms |
+| 1,000 checks and sign-ins, elapsed | 10.81 s | 1.66 s |
+| 1,000 checks and sign-ins, CPU | 85.32 s | 9.37 s |
+
+For component comparisons run `BenchmarkFirstPasswordLogin` and
+`BenchmarkIssueTokens` with `-benchmem -cpu=1,8` in `internal/cognito`.
+On the Apple M5 Pro the issuance change reduced allocations per serial
+token set from 779 to 492. Each measurement used three runs of 180
+iterations. With the password changes already in place, switching the
+35 single-store tests to the common fixture took their median elapsed
+time from 5.13 s to 2.17 s over three alternating pairs of compiled tests.

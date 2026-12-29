@@ -1,29 +1,16 @@
 package cognito
 
 import (
-	"context"
 	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/crypto/bcrypt"
 )
 
-// seedClientPoolUserWithSecret is the secret-bearing analogue of
-// seedClientPoolUser — registers a pool, a client WITH a non-empty
-// secret, and a user. Returned `sub` is for any post-checks.
 func seedClientPoolUserWithSecret(t *testing.T, store *CognitoStore, poolID, clientID, secret, email, password string) string {
 	t.Helper()
-	ctx := context.Background()
-	require.NoError(t, store.UpsertPool(ctx, poolID, "us-east-1"))
-	require.NoError(t, store.UpsertClient(ctx, clientID, poolID, secret))
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.MinCost)
-	require.NoError(t, err)
-	sub, err := store.UpsertUser(ctx, poolID, email, string(hash), false)
-	require.NoError(t, err)
-	require.NoError(t, store.SetUserAttribute(ctx, sub, "email", email))
-	return sub
+	return seedAuthUser(t, store, poolID, clientID, secret, email, password, false)
 }
 
 func TestInitiateAuth_UserPasswordAuth_SecretHashRequired_HappyPath(t *testing.T) {
@@ -259,13 +246,7 @@ func TestRespondToAuthChallenge_SecretHashEnforcedOnChallengeResponses(t *testin
 		email    = "mfa@example.com"
 		password = "TempPass1!"
 	)
-	ctx := context.Background()
-	require.NoError(t, store.UpsertPool(ctx, poolID, "us-east-1"))
-	require.NoError(t, store.UpsertClient(ctx, clientID, poolID, secret))
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.MinCost)
-	require.NoError(t, err)
-	_, err = store.UpsertUser(ctx, poolID, email, string(hash), true) // mfa_enabled
-	require.NoError(t, err)
+	seedAuthUser(t, store, poolID, clientID, secret, email, password, true)
 
 	// 1. Login → gets challenge.
 	loginStatus, loginBody := postCognito(t, ts.URL, "InitiateAuth", map[string]interface{}{

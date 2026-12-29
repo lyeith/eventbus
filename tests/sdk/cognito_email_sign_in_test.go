@@ -41,9 +41,7 @@ func TestCognitoEmailSignInJavascriptSDKSmoke(t *testing.T) {
 	serving := httptest.NewUnstartedServer(nil)
 	endpoint := "http://" + serving.Listener.Addr().String()
 
-	store, err := cognito.OpenCognitoStore(filepath.Join(directory, "cognito.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	store := newDisposableCognitoStore(t)
 	require.NoError(t, cognito.ApplyCognitoSeed(t.Context(), store, &cognito.CognitoSeedFile{Pools: []cognito.CognitoSeedPool{{
 		ID: poolID, Region: "us-east-1", AllowedFirstAuthFactors: []string{"PASSWORD", "EMAIL_OTP"}, AutoVerifiedAttributes: []string{"email"},
 	}}}))

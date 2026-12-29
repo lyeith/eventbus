@@ -109,7 +109,7 @@ func TestValidateClientWriteAttributesRequiredExceptionAndAdminBoundary(t *testi
 }
 
 func TestReservedTokenClaimsStayOwnedByIssuance(t *testing.T) {
-	for _, name := range []string{"iss", "sub", "aud", "exp", "iat", "nbf", "auth_time", "token_use", "client_id", "jti", "origin_jti", "nonce", "at_hash", "c_hash", "scope", "event_id", "username", "cognito:username", "cognito:groups", "cognito:roles", "cognito:preferred_role"} {
+	for _, name := range []string{"iss", "sub", "aud", "exp", "iat", "nbf", "auth_time", "token_use", "client_id", "amr", authVersionClaim, "jti", "origin_jti", "nonce", "at_hash", "c_hash", "scope", "event_id", "username", "cognito:username", "cognito:groups", "cognito:roles", "cognito:preferred_role"} {
 		assert.True(t, IsReservedTokenClaim(name), "%s", name)
 	}
 	for _, name := range []string{"email", "given_name", "custom:exp", "dev:aud"} {

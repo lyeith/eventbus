@@ -1,23 +1,24 @@
 # Handoff
 
-## 2026-12-29 release candidate v0.28.1
+## 2026-12-29 [v0.28.2](https://github.com/lyeith/eventbus/releases/tag/v0.28.2)
 
-GitHub published [v0.28.0](https://github.com/lyeith/eventbus/releases/tag/v0.28.0)
-at 057dccb. Its [CI](https://github.com/lyeith/eventbus/actions/runs/52408278882)
+GitHub published [v0.28.1](https://github.com/lyeith/eventbus/releases/tag/v0.28.1)
+at 7a92a6d. [CI](https://github.com/lyeith/eventbus/actions/runs/52418989907)
 passed. The separate Linux receive proof stays on
 `sp3/504-receive-boundary-v014-20261107` (16a7e41).
 
-[Plans Next](docs/PPA.md#plans-next-paths-29-december-2026) provisions
-email accounts more than once. Duplicate creation skips credential work.
-Keep the transactional ownership check, the profile snapshot and the
-synchronous SES capture boundary. The [benchmarks](docs/PPA.md#measured-costs)
-include storage costs. The consuming repository pins its own CLI binaries.
+The [Cognito store](docs/PPA.md#first-sign-in-29-december-2026) now owns password verification.
+Use `--cognito-db :memory:` for [disposable users](docs/COGNITO.md#disposable-test-accounts).
+Use files for restart and bcrypt coverage. Keep the conditional challenge
+insert and the final grant and client check after signing.
+[Linux CLI timings](docs/PPA.md#sign-in-measurements) compare the same
+storage mode in both builds. Consumers update their own version pins.
 
-The patch passed all 28 race-tested packages, both vet configurations,
-tagged compilation on macOS and Linux, all 36 local SDK scenarios and
-Express/Swagger. No live AWS calls ran.
+Verification covered 28 race-tested packages, both vet configurations,
+tagged builds for macOS and Linux, 36 local SDK scenarios and both
+Express/Swagger payload versions. No live AWS calls ran.
 
-## v0.28.0 design and verification
+## v0.28.0 design and verification at [057dccb](https://github.com/lyeith/eventbus/actions/runs/52408278882)
 [Resource ownership](docs/ARCHITECTURE.md#resource-ownership) distinguishes
 a name lookup, work bound to one registration and already admitted work.
 [The review](docs/PPA.md#registration-and-retirement) records the failures,

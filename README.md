@@ -28,6 +28,11 @@ Point the selected app SDK clients at that endpoint, using local credentials and
 `us-east-1`. Stop with Ctrl-C or SIGTERM. The default port is `4100`;
 `./eventbus --help` lists all flags.
 
+For a test run that builds its own synthetic users, use
+[`--cognito-db :memory:`](docs/COGNITO.md#disposable-test-accounts)
+in place of the database path above. EventBus v0.28.2 uses a fast verifier
+for that store. Keep a file path for accounts that must survive restart.
+
 Once its listeners are bound, EventBus writes one line to stderr:
 
 ```text

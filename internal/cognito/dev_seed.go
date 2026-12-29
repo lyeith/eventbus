@@ -1,6 +1,6 @@
 // Development harness YAML fixtures bootstrap deterministic pools, clients and users.
 // This adapter uses the Cognito store; it is not an AWS provisioning operation.
-// Seeding is idempotent; passwords become bcrypt hashes and SRP verifiers.
+// Repeated seeds keep the same password and SRP credentials.
 package cognito
 
 import (
@@ -143,7 +143,7 @@ func LoadCognitoSeed(path string) (*CognitoSeedFile, error) {
 
 // ApplyCognitoSeed writes the loaded seed into the store. Safe to invoke on
 // every process start. Existing identities and unchanged lifecycle state are
-// preserved; changed fixture passwords replace both bcrypt and SRP credentials.
+// preserved. Changed passwords replace direct and SRP credentials together.
 func ApplyCognitoSeed(ctx context.Context, store *CognitoStore, seed *CognitoSeedFile) error {
 	if store == nil {
 		return errors.New("nil cognito store")

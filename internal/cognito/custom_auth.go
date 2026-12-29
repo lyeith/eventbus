@@ -59,11 +59,11 @@ func (s *Handler) beginSRP(w http.ResponseWriter, r *http.Request, client *Cogni
 		cognitoJSONError(w, http.StatusBadRequest, "InvalidParameterException", "Custom authentication with software MFA requires an enrolled TOTP secret")
 		return
 	}
-	if user.SRPSalt == "" || user.SRPVerifier == "" {
+	if !user.credential.hasSRP() {
 		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "SRP credentials are unavailable; provision or reset the user's password")
 		return
 	}
-	srp, err := newSRPChallengeWithEntropy(client.PoolID, user.Username, user.SRPSalt, user.SRPVerifier, a, rand.Reader, s.cognito.now().UTC())
+	srp, err := newSRPChallengeWithEntropy(client.PoolID, user.Username, user.credential.salt, user.credential.verifier, a, rand.Reader, s.cognito.now().UTC())
 	if err != nil {
 		cognitoJSONError(w, http.StatusBadRequest, "InvalidParameterException", "Invalid SRP_A")
 		return
@@ -213,7 +213,7 @@ func (s *Handler) advanceCustomAuth(w http.ResponseWriter, r *http.Request, clie
 	}
 	if decision.issue {
 		// AWS documents no amr value for custom authentication.
-		s.writeAuthenticated(w, r, user.PoolID, client.ID, user, nil, "RespondToAuthChallenge")
+		s.writeAuthenticated(w, r, client, user, nil, "RespondToAuthChallenge")
 		return
 	}
 	if decision.name != "CUSTOM_CHALLENGE" {
@@ -330,7 +330,7 @@ func (s *Handler) respondStateChallenge(w http.ResponseWriter, r *http.Request, 
 		} else if state.Mode == "custom" {
 			s.advanceCustomAuth(w, r, client, user, state, req.ClientMetadata)
 		} else {
-			s.writeAuthenticated(w, r, user.PoolID, client.ID, user, completedFactors(factorPassword), "RespondToAuthChallenge")
+			s.writeAuthenticated(w, r, client, user, completedFactors(factorPassword), "RespondToAuthChallenge")
 		}
 	case "CUSTOM_CHALLENGE":
 		if state.Mode != "custom" || !state.PasswordVerified {

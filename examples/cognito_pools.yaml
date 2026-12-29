@@ -1,6 +1,6 @@
 # Application-owned Cognito seed example. Pass with --cognito-pools <path>.
 # Reapplying preserves existing user IDs and updates mutable fields. Passwords
-# are bcrypt-hashed before storage; signing keys persist in the SQLite database.
+# use bcrypt in file-backed stores. Choose :memory: for disposable identities.
 pools:
   - id: local-pool-1
     region: us-east-1

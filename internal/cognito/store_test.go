@@ -8,9 +8,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func seedPasswordlessUser(t *testing.T, store *CognitoStore, poolID, email string) *CognitoUser {
+	t.Helper()
+	user, err := store.CreatePasswordlessUser(t.Context(), poolID, email, email, "CONFIRMED", map[string]string{"email": email})
+	require.NoError(t, err)
+	return user
+}
+
 func TestCognitoStore_PoolUserRoundTrip(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := t.Context()
+	const email = "alice@example.com"
 
 	require.NoError(t, store.UpsertPool(ctx, "p1", "us-east-1"))
 	exists, err := store.PoolExists(ctx, "p1")
@@ -19,25 +27,32 @@ func TestCognitoStore_PoolUserRoundTrip(t *testing.T) {
 
 	require.NoError(t, store.UpsertClient(ctx, "c1", "p1", ""))
 
-	sub, err := store.UpsertUser(ctx, "p1", "alice@example.com", "hash1", false)
+	sub, err := store.UpsertSeedUser(ctx, "p1", email, email, "InitialPassword1!", false)
 	require.NoError(t, err)
 	assert.NotEmpty(t, sub)
 
-	require.NoError(t, store.SetUserAttribute(ctx, sub, "email", "alice@example.com"))
+	require.NoError(t, store.SetUserAttribute(ctx, sub, "email", email))
 	require.NoError(t, store.SetUserAttribute(ctx, sub, "email_verified", "true"))
 	attrs, err := store.LoadUserAttributes(ctx, sub)
 	require.NoError(t, err)
-	assert.Equal(t, "alice@example.com", attrs["email"])
+	assert.Equal(t, email, attrs["email"])
 	assert.Equal(t, "true", attrs["email_verified"])
+	assert.Equal(t, sub, attrs["sub"])
 
-	// Idempotency: re-upsert with new password keeps the same sub.
-	sub2, err := store.UpsertUser(ctx, "p1", "alice@example.com", "hash2", true)
+	// Re-seeding changes credentials and MFA without changing the identity.
+	sub2, err := store.UpsertSeedUser(ctx, "p1", email, email, "NewPassword2!", true)
 	require.NoError(t, err)
 	assert.Equal(t, sub, sub2)
+	user, err := store.LookupUserBySub(ctx, sub)
+	require.NoError(t, err)
+	assert.True(t, user.MFAEnabled)
+	assert.True(t, user.credential.hasSRP())
+	assert.True(t, store.passwordMatches(user, "NewPassword2!"))
+	assert.False(t, store.passwordMatches(user, "InitialPassword1!"))
 }
 
 func TestConcurrentClientIDCreationPreservesWinningPool(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := t.Context()
 	require.NoError(t, store.UpsertPool(ctx, "client-pool-one", "us-east-1"))
 	require.NoError(t, store.UpsertPool(ctx, "client-pool-two", "us-east-1"))

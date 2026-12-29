@@ -2,18 +2,27 @@
 
 The working checkout is on the laptop at `/Volumes/Work/davidwong/eventbus-ml`, on `main`.
 
-[v0.28.0](https://github.com/lyeith/eventbus/releases/tag/v0.28.0) shipped
-on 29 December from 057dccb. The next patch, v0.28.1, targets the
-[Plans Next paths](docs/PPA.md#plans-next-paths-29-december-2026).
+## [v0.28.2](https://github.com/lyeith/eventbus/releases/tag/v0.28.2)
 
-Cognito checks duplicate accounts before password derivation. Account
-writes validate the observed pool inside the transaction. Directory
-pages and name resolution use consistent snapshots. Existing databases
-gain email and subject indexes on open. SES counts small structured
-messages without building MIME and keeps synchronous JSONL capture.
-See [costs and tradeoffs](docs/PPA.md#measured-costs).
+The store owns [password verification and fixtures](docs/PPA.md#credential-ownership-29-december-2026).
+Files retain bcrypt. [Disposable test accounts](docs/COGNITO.md#disposable-test-accounts)
+use a verifier private to one in-memory store. Both avoid hashing a random
+temporary password that nobody receives. Tokens share one profile, clock
+reading and grant. Issuance and challenge creation check the admitted client.
+The [Linux measurements](docs/PPA.md#sign-in-measurements) cover the CLI
+API, including a batch of 1,000 sign-ins. Consumers still pin their own CLI.
+
+## v0.28.1
+
+[v0.28.1](https://github.com/lyeith/eventbus/releases/tag/v0.28.1) shipped
+on 29 December from 7a92a6d. It improves [duplicate account checks,
+directory reads and SES capture](docs/PPA.md#plans-next-paths-29-december-2026).
+File-backed stores gain email and subject indexes on open. Account writes
+recheck the observed pool and SES still waits for synchronous capture.
 
 ## v0.28.0
+
+[v0.28.0](https://github.com/lyeith/eventbus/releases/tag/v0.28.0) shipped from 057dccb.
 
 The [29 December review](docs/PPA.md#gateway-and-service-ownership-review)
 extended the ownership work to the [gateway](docs/GATEWAY.md), scheduled

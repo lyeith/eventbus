@@ -20,6 +20,29 @@ Keep endpoint, issuer, IDs and database stable for restart assertions.
 See [SDK verification](../tests/sdk/README.md) for repeatable Python/JavaScript
 proofs and [agent workflow](AGENT-HARNESS.md) for application-owned scenarios.
 
+## Disposable test accounts
+
+For synthetic users that live for one process, run EventBus v0.28.2 or later with
+
+```sh
+./eventbus --host 127.0.0.1 --port 14100 --cognito-db :memory:
+```
+
+Only the exact value `:memory:` selects a [private SQLite database](https://www.sqlite.org/inmemorydb.html)
+and a fast password check. The store generates a random key at open and
+a fresh salt for each password. It checks the salted HMAC-SHA256 tag with
+[`hmac.Equal`](https://pkg.go.dev/crypto/hmac#Equal). Use synthetic passwords
+only. The API still checks the supplied password, account state, policy and
+MFA. SRP, challenge expiry, token signing and revocation use the same code
+as a file-backed store.
+
+Closing the store loses its pools, clients, accounts, signing keys and
+challenges. Recreate them or reapply seeds for the next run. Configured
+capture files have their own lifetime and can contain codes or temporary
+passwords. For restart tests use a database file. All file paths, including
+the default `/tmp/cognito-dev.db`, keep bcrypt and existing credentials.
+See [first sign-in measurements](PPA.md#sign-in-measurements).
+
 ## Operation coverage
 
 | Operations | Implemented behavior |
@@ -107,8 +130,8 @@ alias signs in only after verification. Email-as-username pools generate a
 canonical Username equal to `sub`. Admin lookup accepts the pool-scoped canonical
 username/sub and configured aliases; ListUsers email search does not change
 identity or enable email sign-in. Passwords accept up to 256 non-whitespace
-characters and provision both bcrypt and SRP credentials without persisting
-plaintext.
+characters. The store derives both a direct password verifier and an SRP
+verifier without storing plaintext in the account.
 
 For a case-insensitive pool the store normalizes email on both assignment
 and lookup. Account creation rejects an existing identity after request
@@ -160,8 +183,10 @@ invalidates its verification and old destination codes.
 Each TokenValidityUnits member accepts seconds/minutes/hours/days. Omitted units
 are hours for access/ID and days for refresh; refresh validity 0 uses 30 days.
 A unit-only selection preserves the default duration when representable;
-otherwise supply an explicit numeric value. Client policy controls issuance
-across restart. REFRESH_TOKEN_AUTH returns new access/ID tokens while
+otherwise supply an explicit numeric value. Each token set uses one account
+snapshot and issue time. Before returning it, EventBus checks the admitted
+client settings, account revision and grant revocation together.
+REFRESH_TOKEN_AUTH returns new access/ID tokens while
 preserving the original refresh token and its expiry; it does not rotate or
 extend that token.
 
@@ -174,12 +199,21 @@ use AdminConfirmSignUp; administrative confirmation does not invent verification
 ForgotPassword uses a verified contact selected by recovery priority;
 `admin_only` or no eligible verified contact refuses self-service recovery.
 
-AdminCreateUser creates FORCE_CHANGE_PASSWORD users. NEW_PASSWORD_REQUIRED or
-AdminSetUserPassword(Permanent=true) confirms them; Permanent=false starts another
-temporary-password cycle. RESEND replaces the temporary password while retaining
-username/sub, creation time, attributes and enabled state. SUPPRESS emits no
-invitation. Otherwise DesiredDeliveryMediums selects EMAIL/SMS, defaulting to SMS;
-the corresponding contact is required. EventBus checks every selected medium
+AdminCreateUser normally creates FORCE_CHANGE_PASSWORD users. NEW_PASSWORD_REQUIRED
+or AdminSetUserPassword(Permanent=true) confirms them. Permanent=false starts
+another temporary-password cycle. RESEND replaces the temporary password while
+retaining username/sub, creation time, attributes and enabled state.
+
+SUPPRESS sends no invitation. A supplied TemporaryPassword still works.
+If it is omitted in a password-only pool, the user stays in FORCE_CHANGE_PASSWORD
+with a unique SRP verifier and the usual PASSWORD and PASSWORD_SRP choices.
+The store skips the direct hash for the random password nobody receives.
+Set a password, use RESEND or complete eligible recovery before signing in.
+Pools that allow [EMAIL_OTP](#choice-based-sign-in-and-emailed-codes) instead
+create a CONFIRMED passwordless user when given an email and SUPPRESS.
+
+For delivery, DesiredDeliveryMediums selects EMAIL/SMS, defaulting to SMS.
+The corresponding contact is required. EventBus checks every selected medium
 before creating the account or replacing a password. A custom email sender
 covers EMAIL only. SMS still requires a notification sink. A failure during
 actual delivery can occur after the account change.

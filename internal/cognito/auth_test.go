@@ -2,7 +2,6 @@
 package cognito
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -13,25 +12,22 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/crypto/bcrypt"
 )
 
-// seedClientPoolUser creates a pool, registers a single client, and inserts
-// a user with a bcrypt-hashed password. Returns the user's sub for the
-// caller's assertions. Centralised so each test starts from the same shape.
 func seedClientPoolUser(t *testing.T, store *CognitoStore, poolID, clientID, email, password string) string {
 	t.Helper()
-	ctx := context.Background()
-	require.NoError(t, store.UpsertPool(ctx, poolID, "us-east-1"))
-	require.NoError(t, store.UpsertClient(ctx, clientID, poolID, ""))
+	return seedAuthUser(t, store, poolID, clientID, "", email, password, false)
+}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.MinCost)
-	require.NoError(t, err)
-	sub, err := store.UpsertUser(ctx, poolID, email, string(hash), false)
+func seedAuthUser(t *testing.T, store *CognitoStore, poolID, clientID, secret, email, password string, mfaEnabled bool) string {
+	t.Helper()
+	ctx := t.Context()
+	seedPool(t, store, poolID)
+	require.NoError(t, store.UpsertClient(ctx, clientID, poolID, secret))
+	sub, err := store.UpsertSeedUser(ctx, poolID, email, email, password, mfaEnabled)
 	require.NoError(t, err)
 	require.NoError(t, store.SetUserAttribute(ctx, sub, "email", email))
 	require.NoError(t, store.SetUserAttribute(ctx, sub, "email_verified", "true"))
-	require.NoError(t, store.SetUserAttribute(ctx, sub, "sub", sub))
 	return sub
 }
 
@@ -203,13 +199,7 @@ func TestInitiateAuth_UserPasswordAuth_MFAEnabledIssuesChallenge(t *testing.T) {
 		email    = "mfa@example.com"
 		password = "TempPass1!"
 	)
-	require.NoError(t, store.UpsertPool(t.Context(), poolID, "us-east-1"))
-	require.NoError(t, store.UpsertClient(t.Context(), clientID, poolID, ""))
-
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.MinCost)
-	require.NoError(t, err)
-	_, err = store.UpsertUser(t.Context(), poolID, email, string(hash), true) // mfa_enabled=true
-	require.NoError(t, err)
+	seedMFAUser(t, store, poolID, clientID, email, password)
 
 	status, body := postCognito(t, ts.URL, "InitiateAuth", map[string]interface{}{
 		"AuthFlow": "USER_PASSWORD_AUTH",
@@ -417,35 +407,29 @@ func TestInitiateAuth_RefreshTokenAuth_DoesNotRotate(t *testing.T) {
 	assert.False(t, hasRefresh, "REFRESH_TOKEN_AUTH response MUST NOT carry a RefreshToken (design §3f)")
 }
 
-// TestInitiateAuth_RefreshTokenAuth_ExpiredRefresh signs a refresh JWT with
-// a past `exp` (using SignRefreshToken's underlying primitives directly so
-// we don't have to wait), and asserts NotAuthorizedException is returned.
+// Tests can specify the issuer and lifetime independently to exercise
+// receipt of a foreign or expired refresh token. The signer is shared.
+func fixtureRefreshToken(t *testing.T, store *CognitoStore, pool, client, sub string, grant tokenGrant, ttl time.Duration) string {
+	t.Helper()
+	key, err := store.ensureSigningKey(t.Context(), pool)
+	require.NoError(t, err)
+	issue := tokenIssue{
+		issuer: "http://localhost:4100/" + pool, sub: sub,
+		client: &CognitoClient{ID: client}, grant: grant, key: key, issuedAt: store.now(),
+	}
+	token, err := issue.refresh(ttl)
+	require.NoError(t, err)
+	return token
+}
+
 func TestInitiateAuth_RefreshTokenAuth_ExpiredRefresh(t *testing.T) {
 	_, ts, store := newCognitoTestServer(t)
 	const (
 		poolID   = "local-pool-1"
 		clientID = "local-client-1"
 	)
-	require.NoError(t, store.UpsertPool(t.Context(), poolID, "us-east-1"))
-	require.NoError(t, store.UpsertClient(t.Context(), clientID, poolID, ""))
-	signing, err := store.EnsureSigningKey(t.Context(), poolID)
-	require.NoError(t, err)
-
-	// Hand-craft a refresh JWT with iat/exp in the past.
-	now := time.Now()
-	claims := jwt.MapClaims{
-		"sub":       "abc",
-		"iss":       "http://localhost:4100/" + poolID,
-		"aud":       clientID,
-		"iat":       now.Add(-2 * time.Hour).Unix(),
-		"exp":       now.Add(-1 * time.Hour).Unix(),
-		"token_use": "refresh",
-		"client_id": clientID,
-	}
-	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-	tok.Header["kid"] = signing.Kid
-	expired, err := tok.SignedString(signing.Private)
-	require.NoError(t, err)
+	sub := seedClientPoolUser(t, store, poolID, clientID, "expired@example.test", "ExpiredPass1!")
+	expired := fixtureRefreshToken(t, store, poolID, clientID, sub, newTokenGrant(), -time.Hour)
 
 	status, body := postCognito(t, ts.URL, "InitiateAuth", map[string]interface{}{
 		"AuthFlow":       "REFRESH_TOKEN_AUTH",

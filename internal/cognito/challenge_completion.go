@@ -51,18 +51,9 @@ func (s *CognitoStore) completeNewPassword(ctx context.Context, expected *Cognit
 	if count != 1 {
 		return nil, errTokenRevoked
 	}
-	now := s.now().Unix()
-	email := merged["email"]
-	result, err = tx.ExecContext(ctx, `UPDATE users SET password_hash=?,srp_salt=?,srp_verifier=?,status='CONFIRMED',password_changed_at=?,updated_at=MAX(updated_at,?),auth_version=auth_version+1,email=? WHERE sub=? AND pool_id=? AND enabled=1 AND auth_version=?`, write.hash, write.salt, write.verifier, now, now, email, user.Sub, user.PoolID, expected.AuthVersion)
-	if err != nil {
+	user.Email = merged["email"]
+	if err = write.replace(ctx, user, invitationCompletion); err != nil {
 		return nil, err
-	}
-	count, err = result.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if count != 1 {
-		return nil, errTokenRevoked
 	}
 	if _, err = s.persistAttributeChanges(ctx, tx, user.Sub, attributes, merged); err != nil {
 		return nil, err

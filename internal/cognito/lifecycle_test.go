@@ -29,7 +29,7 @@ func TestLegacyIdentityMigrationPreservesUsersAndSigningKeys(t *testing.T) {
 		_, err = legacy.Exec(statement)
 		require.NoError(t, err)
 	}
-	hash, err := hashUserPassword("LegacyPass1!")
+	hash, err := storedPasswords{}.hash("LegacyPass1!")
 	require.NoError(t, err)
 	_, err = legacy.Exec(`INSERT INTO users(sub,pool_id,email,password_hash,created_at) VALUES('durable-sub','legacy-pool','legacy@example.test',?,1600000001)`, hash)
 	require.NoError(t, err)
@@ -52,7 +52,7 @@ func TestLegacyIdentityMigrationPreservesUsersAndSigningKeys(t *testing.T) {
 		require.True(t, user.Enabled)
 		require.Equal(t, int64(1600000001), user.CreatedAt)
 		require.Equal(t, user.CreatedAt, user.UpdatedAt)
-		require.Equal(t, hash, user.PasswordHash)
+		require.Equal(t, hash, user.credential.hash)
 		require.Zero(t, user.AuthVersion)
 		key, err := store.LoadSigningKey(t.Context(), "legacy-pool")
 		require.NoError(t, err)
@@ -79,9 +79,10 @@ func TestAdminLifecyclePreservesIdentityThroughDisableAndResend(t *testing.T) {
 	user, err := store.LookupPoolUser(t.Context(), "lifecycle-pool", "integration-user-001")
 	require.NoError(t, err)
 	originalSub, created := user.Sub, user.CreatedAt
-	require.NotEmpty(t, user.SRPSalt)
-	require.NotEmpty(t, user.SRPVerifier)
-	require.NoError(t, store.CreateChallengeSession(t.Context(), "stale-challenge", user.Sub, user.PoolID, "client", "NEW_PASSWORD_REQUIRED", time.Minute))
+	require.NotEmpty(t, user.credential.salt)
+	require.NotEmpty(t, user.credential.verifier)
+	require.NoError(t, store.UpsertClient(t.Context(), "client", user.PoolID, ""))
+	seedStoredChallenge(t, store, "stale-challenge", user.Sub, "client", "NEW_PASSWORD_REQUIRED", time.Minute, "")
 	_, err = store.DB().Exec(`UPDATE users SET updated_at=1 WHERE sub=?`, user.Sub)
 	require.NoError(t, err)
 	status, body = postCognito(t, server.URL, "AdminSetUserPassword", map[string]interface{}{"UserPoolId": user.PoolID, "Username": user.Username, "Password": "PermanentPass2!", "Permanent": true})
@@ -112,7 +113,7 @@ func TestAdminLifecyclePreservesIdentityThroughDisableAndResend(t *testing.T) {
 	require.Equal(t, "FORCE_CHANGE_PASSWORD", user.Status)
 	require.Equal(t, int64(3), user.AuthVersion)
 	require.Equal(t, "invitee@example.test", user.Email)
-	require.NoError(t, compareUserPasswordHash(user.PasswordHash, "ReinvitePass3!"))
+	require.True(t, store.passwordMatches(user, "ReinvitePass3!"))
 	status, body = postCognito(t, server.URL, "AdminGetUser", map[string]interface{}{"UserPoolId": user.PoolID, "Username": originalSub})
 	require.Equal(t, http.StatusOK, status, "body=%v", body)
 	require.Equal(t, false, body["Enabled"])
@@ -151,11 +152,11 @@ func TestUserIdentityAndCredentialsPersistAcrossRestart(t *testing.T) {
 	loaded, err := store.LoadSigningKey(t.Context(), user.PoolID)
 	require.NoError(t, err)
 	require.Equal(t, key.Kid, loaded.Kid)
-	require.NoError(t, compareUserPasswordHash(after.PasswordHash, "PersistentPass2!"))
+	require.True(t, store.passwordMatches(after, "PersistentPass2!"))
 }
 
 func TestPoolSignInRulesKeepCanonicalUsernameSeparateFromEmail(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	for _, scenario := range []struct {
 		name   string
 		config PoolSignInConfig
@@ -203,7 +204,7 @@ func TestPoolSignInRulesKeepCanonicalUsernameSeparateFromEmail(t *testing.T) {
 }
 
 func TestConcurrentCreationHasExactlyOneCanonicalIdentity(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	require.NoError(t, store.UpsertPool(t.Context(), "race-pool", "us-east-1"))
 	results := make(chan error, 8)
 	var wait sync.WaitGroup
@@ -232,11 +233,12 @@ func TestConcurrentCreationHasExactlyOneCanonicalIdentity(t *testing.T) {
 }
 
 func TestSessionConsumeAndPasswordTransitionsGuardCurrentRevision(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	require.NoError(t, store.UpsertPool(t.Context(), "session-pool", "us-east-1"))
 	user, err := store.CreateUserIdentity(t.Context(), "session-pool", "username", "mail@example.test", "InitialPass1!", "CONFIRMED", nil)
 	require.NoError(t, err)
-	require.NoError(t, store.CreateChallengeSessionWithState(t.Context(), "single-use", user.Sub, user.PoolID, "client", "CUSTOM_CHALLENGE", time.Minute, `{"history":["PASSWORD_VERIFIER"]}`))
+	require.NoError(t, store.UpsertClient(t.Context(), "client", user.PoolID, ""))
+	seedStoredChallenge(t, store, "single-use", user.Sub, "client", "CUSTOM_CHALLENGE", time.Minute, `{"history":["PASSWORD_VERIFIER"]}`)
 	row, err := store.LookupChallengeSession(t.Context(), "single-use")
 	require.NoError(t, err)
 	require.Equal(t, user.AuthVersion, row.AuthVersion)
@@ -258,28 +260,38 @@ func TestSessionConsumeAndPasswordTransitionsGuardCurrentRevision(t *testing.T) 
 		require.NoError(t, <-failures)
 	}
 	require.Equal(t, 1, winners)
-	require.NoError(t, store.CreateChallengeSession(t.Context(), "expired", user.Sub, user.PoolID, "client", "CUSTOM_CHALLENGE", -time.Minute))
+	seedStoredChallenge(t, store, "expired", user.Sub, "client", "CUSTOM_CHALLENGE", -time.Minute, "")
 	ok, err := store.ConsumeChallengeSession(t.Context(), "expired")
 	require.NoError(t, err)
 	require.False(t, ok)
-	require.NoError(t, store.CreateChallengeSession(t.Context(), "expires-now", user.Sub, user.PoolID, "client", "CUSTOM_CHALLENGE", 0))
+	seedStoredChallenge(t, store, "expires-now", user.Sub, "client", "CUSTOM_CHALLENGE", 0, "")
 	ok, err = store.ConsumeChallengeSession(t.Context(), "expires-now")
 	require.NoError(t, err)
 	require.False(t, ok, "a session at its expiration second is already expired")
 	require.NoError(t, store.SetUserPassword(t.Context(), user.Sub, "AdminReset2!", "CONFIRMED"))
-	require.ErrorIs(t, store.ChangeUserPasswordAtVersion(t.Context(), user.Sub, "StaleSelfChange3!", user.AuthVersion), errTokenRevoked)
-	require.ErrorIs(t, store.SetUserPasswordAtVersion(t.Context(), user.Sub, "StaleChallenge4!", "CONFIRMED", user.AuthVersion), errTokenRevoked)
+	pool, err := store.LookupPool(t.Context(), user.PoolID)
+	require.NoError(t, err)
+	change := func(proof *CognitoUser, password string) error {
+		_, err := store.replaceUserPassword(t.Context(), pool, proof, password, selfServiceChange, nil)
+		return err
+	}
+	complete := func(proof *CognitoUser) error {
+		_, err := store.completeNewPassword(t.Context(), proof, row, "StaleChallenge4!", nil, pool, &CognitoClient{ID: row.ClientID})
+		return err
+	}
+	require.ErrorIs(t, change(user, "StaleSelfChange3!"), errTokenRevoked)
+	require.ErrorIs(t, complete(user), errTokenRevoked)
 	current, err := store.LookupUserBySub(t.Context(), user.Sub)
 	require.NoError(t, err)
-	require.NoError(t, compareUserPasswordHash(current.PasswordHash, "AdminReset2!"))
-	require.NoError(t, store.ChangeUserPasswordAtVersion(t.Context(), current.Sub, "CurrentSelfChange5!", current.AuthVersion))
+	require.True(t, store.passwordMatches(current, "AdminReset2!"))
+	require.NoError(t, change(current, "CurrentSelfChange5!"))
 	updated, err := store.LookupUserBySub(t.Context(), user.Sub)
 	require.NoError(t, err)
 	require.Equal(t, current.AuthVersion, updated.AuthVersion)
 	require.NoError(t, store.SetUserEnabled(t.Context(), user.Sub, false))
-	require.ErrorIs(t, store.ChangeUserPasswordAtVersion(t.Context(), user.Sub, "DisabledChange6!", updated.AuthVersion), errTokenRevoked)
+	require.ErrorIs(t, change(updated, "DisabledChange6!"), errTokenRevoked)
 	require.NoError(t, store.SetUserEnabled(t.Context(), user.Sub, true))
-	require.ErrorIs(t, store.SetUserPasswordAtVersion(t.Context(), user.Sub, "ReenabledOldProof7!", "CONFIRMED", updated.AuthVersion), errTokenRevoked)
+	require.ErrorIs(t, complete(updated), errTokenRevoked)
 }
 
 func TestListUsersFiltersPaginationAndDisabledVisibility(t *testing.T) {
@@ -339,13 +351,14 @@ func TestListUsersFiltersPaginationAndDisabledVisibility(t *testing.T) {
 }
 
 func TestGlobalSignOutAdvancesRevisionAndInvalidatesChallenges(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	require.NoError(t, store.UpsertPool(t.Context(), "global-revoke", "us-east-1"))
 	user, err := store.CreateUserIdentity(t.Context(), "global-revoke", "username", "", "Password1!", "CONFIRMED", nil)
 	require.NoError(t, err)
+	require.NoError(t, store.UpsertClient(t.Context(), "client", user.PoolID, ""))
 	for iteration, at := range []int64{500, 500, 499} {
 		sessionID := fmt.Sprintf("pending-%d", iteration)
-		require.NoError(t, store.CreateChallengeSession(t.Context(), sessionID, user.Sub, user.PoolID, "client", "CUSTOM_CHALLENGE", time.Minute))
+		seedStoredChallenge(t, store, sessionID, user.Sub, "client", "CUSTOM_CHALLENGE", time.Minute, "")
 		require.NoError(t, store.RevokeUserTokens(t.Context(), user.Sub, at))
 		updated, err := store.LookupUserBySub(t.Context(), user.Sub)
 		require.NoError(t, err)
@@ -357,7 +370,7 @@ func TestGlobalSignOutAdvancesRevisionAndInvalidatesChallenges(t *testing.T) {
 		_, err = store.LookupChallengeSession(t.Context(), sessionID)
 		require.ErrorIs(t, err, sql.ErrNoRows)
 	}
-	require.NoError(t, store.CreateChallengeSession(t.Context(), "fresh-after-signout", user.Sub, user.PoolID, "client", "CUSTOM_CHALLENGE", time.Minute))
+	seedStoredChallenge(t, store, "fresh-after-signout", user.Sub, "client", "CUSTOM_CHALLENGE", time.Minute, "")
 	session, err := store.LookupChallengeSession(t.Context(), "fresh-after-signout")
 	require.NoError(t, err)
 	require.Equal(t, int64(3), session.AuthVersion)

@@ -6,6 +6,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/lyeith/eventbus/internal/cognito"
 	"github.com/lyeith/eventbus/internal/listen"
 )
 
@@ -78,7 +79,7 @@ func readConfig(flags *flag.FlagSet, args []string) (config, error) {
 	jwksBase := flags.String("jwks-base", "", "Base URL for JWKS endpoints (defaults to --issuer-base)")
 	cognitoPools := flags.String("cognito-pools", "", "Path to cognito_pools.yaml (optional seed file)")
 	cognitoTriggers := flags.String("cognito-triggers", "", "Application-owned Cognito custom trigger YAML (relative to --work-dir)")
-	cognitoDB := flags.String("cognito-db", "/tmp/cognito-dev.db", "SQLite path for the local Cognito dev store")
+	cognitoDB := flags.String("cognito-db", cognito.DefaultCognitoDBPath, "Cognito SQLite path or :memory: for disposable test accounts with a private, in-memory password verifier")
 	cognitoProfile := flags.String("cognito-profile", "", "Cognito fixture profile (empty for native; legacy-fixtures for legacy seeded MFA)")
 	cognitoLog := flags.String("cognito-log", "-", "Cognito notification JSON Lines capture path (no email/SMS delivery)")
 	schedulerGroups := flags.String("scheduler-groups", "", "Comma-separated local Scheduler group fixtures (default group always exists)")

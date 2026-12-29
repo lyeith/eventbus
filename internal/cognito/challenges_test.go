@@ -2,7 +2,6 @@
 package cognito
 
 import (
-	"context"
 	"net/http"
 	"testing"
 	"time"
@@ -10,7 +9,6 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // --- cognito_session.go unit tests --------------------------------------
@@ -52,16 +50,52 @@ func TestVerifyChallengeSession_Malformed(t *testing.T) {
 
 // --- challenge_sessions DB tests ---------------------------------------
 
-func TestChallengeSessions_RoundTrip(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
-	ctx := t.Context()
-	require.NoError(t, store.UpsertPool(ctx, "pool-1", "us-east-1"))
-	require.NoError(t, store.CreateUser(ctx, "sub-1", "pool-1", "session@example.test", "hash", false))
+func TestChallengeAdmissionRequiresOriginalClientAndProof(t *testing.T) {
+	for _, change := range []string{"account", "client", "hidden-client"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			store := newCognitoTestStore(t)
+			const pool, id = "us-east-1_admit", "admit-client"
+			sub := seedClientPoolUser(t, store, pool, id, "issue@example.test", "Pass1!Word")
+			user, err := store.LookupUserBySub(ctx, sub)
+			require.NoError(t, err)
+			client, err := store.LookupClient(ctx, id)
+			require.NoError(t, err)
+			switch change {
+			case "account":
+				require.NoError(t, store.RevokeUserTokens(ctx, sub, store.now().Unix()))
+			case "client":
+				edited := *client
+				edited.ReadAttributes = []string{"name"}
+				require.NoError(t, store.SaveClient(ctx, &edited))
+			case "hidden-client":
+				user = nil
+				deleted, err := store.DeleteClient(ctx, pool, id)
+				require.NoError(t, err)
+				require.True(t, deleted)
+			}
+			handler := NewHandler(store, Options{})
+			wire, err := handler.createChallenge(ctx, client, user, challengeSelect, &authChallengeState{Mode: "choice"})
+			assert.Empty(t, wire)
+			assert.Error(t, err)
+			var count int
+			require.NoError(t, store.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM challenge_sessions").Scan(&count))
+			require.Zero(t, count)
+		})
+	}
+}
 
-	require.NoError(t, store.CreateChallengeSession(ctx, "sess-1", "sub-1", "pool-1", "client-1", "SOFTWARE_TOKEN_MFA", time.Minute))
+func TestChallengeSessions_RoundTrip(t *testing.T) {
+	store := newCognitoTestStore(t)
+	ctx := t.Context()
+	seedPool(t, store, "pool-1")
+	user := seedPasswordlessUser(t, store, "pool-1", "session@example.test")
+
+	require.NoError(t, store.UpsertClient(ctx, "client-1", "pool-1", ""))
+	seedStoredChallenge(t, store, "sess-1", user.Sub, "client-1", "SOFTWARE_TOKEN_MFA", time.Minute, "")
 	row, err := store.LookupChallengeSession(ctx, "sess-1")
 	require.NoError(t, err)
-	assert.Equal(t, "sub-1", row.Sub)
+	assert.Equal(t, user.Sub, row.Sub)
 	assert.Equal(t, "pool-1", row.PoolID)
 	assert.Equal(t, "client-1", row.ClientID)
 	assert.Equal(t, "SOFTWARE_TOKEN_MFA", row.ChallengeName)
@@ -74,15 +108,16 @@ func TestChallengeSessions_RoundTrip(t *testing.T) {
 }
 
 func TestChallengeSessionCleanup(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := t.Context()
-	require.NoError(t, store.UpsertPool(ctx, "p", "us-east-1"))
-	require.NoError(t, store.CreateUser(ctx, "s", "p", "cleanup@example.test", "hash", false))
+	seedPool(t, store, "p")
+	user := seedPasswordlessUser(t, store, "p", "cleanup@example.test")
 
 	// One that's already expired (negative TTL → expires_at < now immediately).
-	require.NoError(t, store.CreateChallengeSession(ctx, "old", "s", "p", "c", "SOFTWARE_TOKEN_MFA", -time.Hour))
+	require.NoError(t, store.UpsertClient(ctx, "c", "p", ""))
+	seedStoredChallenge(t, store, "old", user.Sub, "c", "SOFTWARE_TOKEN_MFA", -time.Hour, "")
 	// One that's still valid.
-	require.NoError(t, store.CreateChallengeSession(ctx, "fresh", "s", "p", "c", "SOFTWARE_TOKEN_MFA", time.Hour))
+	seedStoredChallenge(t, store, "fresh", user.Sub, "c", "SOFTWARE_TOKEN_MFA", time.Hour, "")
 
 	deleted, err := store.DeleteExpiredChallengeSessions(ctx, time.Now().Unix())
 	require.NoError(t, err)
@@ -96,32 +131,25 @@ func TestChallengeSessionCleanup(t *testing.T) {
 
 // --- helpers -----------------------------------------------------------
 
-// seedMFAUser registers a pool/client/user with mfa_enabled=true. Returns
-// the user's sub for the caller's assertions.
 func seedMFAUser(t *testing.T, store *CognitoStore, poolID, clientID, email, password string) string {
 	t.Helper()
-	ctx := context.Background()
-	require.NoError(t, store.UpsertPool(ctx, poolID, "us-east-1"))
-	require.NoError(t, store.UpsertClient(ctx, clientID, poolID, ""))
-
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.MinCost)
-	require.NoError(t, err)
-	sub, err := store.UpsertUser(ctx, poolID, email, string(hash), true) // mfa_enabled=true
-	require.NoError(t, err)
-	require.NoError(t, store.SetUserAttribute(ctx, sub, "email", email))
-	require.NoError(t, store.SetUserAttribute(ctx, sub, "email_verified", "true"))
-	require.NoError(t, store.SetUserAttribute(ctx, sub, "sub", sub))
-	return sub
+	return seedAuthUser(t, store, poolID, clientID, "", email, password, true)
 }
 
-// seedSessionRow inserts a challenge_sessions row directly and returns the
-// wire-encoded Session string the client would carry. Bypasses
-// InitiateAuth so tests can pre-populate sessions for non-MFA challenge
-// types (e.g. NEW_PASSWORD_REQUIRED is not currently issued by any
-// InitiateAuth path; it's set up here for direct testing).
+func seedNewPasswordSession(t *testing.T, store *CognitoStore, poolID, clientID, email, temporaryPassword string) string {
+	t.Helper()
+	ctx := t.Context()
+	require.NoError(t, store.UpsertClient(ctx, clientID, poolID, ""))
+	user, err := store.CreateUserIdentity(ctx, poolID, email, email, temporaryPassword, "FORCE_CHANGE_PASSWORD", nil)
+	require.NoError(t, err)
+	return seedSessionRow(t, store, user.Sub, poolID, clientID, "NEW_PASSWORD_REQUIRED", time.Minute)
+}
+
+// seedSessionRow creates the wire session for tests of challenge responses
+// independently of InitiateAuth.
 func seedSessionRow(t *testing.T, store *CognitoStore, sub, poolID, clientID, challengeName string, ttl time.Duration) string {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	signing, err := store.EnsureSigningKey(ctx, poolID)
 	require.NoError(t, err)
 	privPEM, err := encodePrivateKeyPEM(signing.Private)
@@ -129,7 +157,7 @@ func seedSessionRow(t *testing.T, store *CognitoStore, sub, poolID, clientID, ch
 	wire, prefix, err := EncodeChallengeSession([]byte(privPEM))
 	require.NoError(t, err)
 	dbKey := challengeSessionDBKey(prefix)
-	require.NoError(t, store.CreateChallengeSession(ctx, dbKey, sub, poolID, clientID, challengeName, ttl))
+	seedStoredChallenge(t, store, dbKey, sub, clientID, challengeName, ttl, "")
 	return wire
 }
 
@@ -238,18 +266,8 @@ func TestRespondToAuthChallenge_NewPasswordRequired_HappyPath(t *testing.T) {
 		oldPassword = "Temp!"
 		newPassword = "ShinyNew1!"
 	)
-	ctx := t.Context()
-	require.NoError(t, store.UpsertPool(ctx, poolID, "us-east-1"))
-	require.NoError(t, store.UpsertClient(ctx, clientID, poolID, ""))
-	hash, err := bcrypt.GenerateFromPassword([]byte(oldPassword), bcrypt.MinCost)
-	require.NoError(t, err)
-	sub, err := store.UpsertUser(ctx, poolID, email, string(hash), false)
-	require.NoError(t, err)
-
-	// A NEW_PASSWORD_REQUIRED session belongs to an invited account.
-	require.NoError(t, store.SetUserPassword(ctx, sub, oldPassword, "FORCE_CHANGE_PASSWORD"))
-	// Pre-populate a NEW_PASSWORD_REQUIRED session row.
-	session := seedSessionRow(t, store, sub, poolID, clientID, "NEW_PASSWORD_REQUIRED", time.Minute)
+	seedPool(t, store, poolID)
+	session := seedNewPasswordSession(t, store, poolID, clientID, email, oldPassword)
 
 	status, body := postCognito(t, ts.URL, "RespondToAuthChallenge", map[string]interface{}{
 		"ChallengeName": "NEW_PASSWORD_REQUIRED",
@@ -297,12 +315,8 @@ func TestRespondToAuthChallenge_NewPasswordRequired_EmptyPassword(t *testing.T) 
 		clientID = "local-client-1"
 		email    = "newpw@example.com"
 	)
-	ctx := t.Context()
-	require.NoError(t, store.UpsertPool(ctx, poolID, "us-east-1"))
-	require.NoError(t, store.UpsertClient(ctx, clientID, poolID, ""))
-	sub, err := store.UpsertUser(ctx, poolID, email, "", false)
-	require.NoError(t, err)
-	session := seedSessionRow(t, store, sub, poolID, clientID, "NEW_PASSWORD_REQUIRED", time.Minute)
+	seedPool(t, store, poolID)
+	session := seedNewPasswordSession(t, store, poolID, clientID, email, "TempPass1!")
 
 	status, body := postCognito(t, ts.URL, "RespondToAuthChallenge", map[string]interface{}{
 		"ChallengeName": "NEW_PASSWORD_REQUIRED",

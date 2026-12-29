@@ -66,9 +66,13 @@ func (schema *storedSchema) UnmarshalJSON(data []byte) error {
 }
 
 func (s *CognitoStore) LookupPool(ctx context.Context, id string) (*CognitoPool, error) {
+	return readPool(ctx, s.db, id)
+}
+
+func readPool(ctx context.Context, db identityReader, id string) (*CognitoPool, error) {
 	var p CognitoPool
 	var source poolSource
-	err := s.db.QueryRowContext(ctx, `SELECT id,region,created_at,last_modified_at,metadata,password_policy,sign_in_config,inventory_generation FROM pools WHERE id=?`, id).Scan(&p.ID, &p.Region, &p.CreatedAt, &p.ModifiedAt, &source.metadata, &source.policy, &source.signIn, &source.generation)
+	err := db.QueryRowContext(ctx, `SELECT id,region,created_at,last_modified_at,metadata,password_policy,sign_in_config,inventory_generation FROM pools WHERE id=?`, id).Scan(&p.ID, &p.Region, &p.CreatedAt, &p.ModifiedAt, &source.metadata, &source.policy, &source.signIn, &source.generation)
 	if err != nil {
 		return nil, err
 	}

@@ -126,7 +126,7 @@ func ValidateClientWriteAttributes(schema []SchemaAttribute, requested []string,
 // populated by token issuance and must never be overwritten by user attributes.
 func IsReservedTokenClaim(name string) bool {
 	switch name {
-	case "iss", "sub", "aud", "exp", "iat", "nbf", "auth_time", "token_use", "client_id",
+	case "iss", "sub", "aud", "exp", "iat", "nbf", "auth_time", "token_use", "client_id", "amr", authVersionClaim,
 		"jti", "origin_jti", "nonce", "at_hash", "c_hash", "scope", "event_id", "username",
 		"cognito:username", "cognito:groups", "cognito:roles", "cognito:preferred_role":
 		return true

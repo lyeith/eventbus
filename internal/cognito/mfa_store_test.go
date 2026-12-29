@@ -24,15 +24,11 @@ type mfaStoreFixture struct {
 
 func newMFAStoreFixture(t *testing.T) mfaStoreFixture {
 	t.Helper()
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	now := time.Date(2026, 10, 9, 12, 0, 0, 0, time.UTC)
 	handler := NewHandler(store, Options{IssuerBase: "http://mfa.test", Clock: func() time.Time { return now }})
-	require.NoError(t, store.UpsertPool(t.Context(), "mfa-pool", "us-east-1"))
-	// These transition tests never authenticate with a password. Hash-only
-	// fixture creation keeps their cost separate from bcrypt/SRP provisioning.
-	require.NoError(t, store.CreateUser(t.Context(), "mfa-sub", "mfa-pool", "mfa@example.test", "fixture-password-hash", false))
-	user, err := store.LookupUserBySub(t.Context(), "mfa-sub")
-	require.NoError(t, err)
+	seedPool(t, store, "mfa-pool")
+	user := seedPasswordlessUser(t, store, "mfa-pool", "mfa@example.test")
 	return mfaStoreFixture{store, handler, user, mfaAuthorization{AuthVersion: user.AuthVersion, OriginJTI: "mfa-device-grant", SelfService: true}, now}
 }
 
@@ -268,7 +264,11 @@ func TestMFAEnrollmentNativeAPIWithRealJWT(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	grant := tokenGrant{AuthTime: f.now, OriginJTI: f.auth.OriginJTI, AuthVersion: f.auth.AuthVersion}
-	access, err := SignAccessToken(t.Context(), f.store, f.handler.issuerBase, f.user.PoolID, clientID, f.user.Sub, f.user.Email, grant, time.Hour)
+	client, err = f.store.LookupClient(t.Context(), clientID)
+	require.NoError(t, err)
+	issue, err := f.handler.prepareTokenIssue(t.Context(), client, f.user, grant)
+	require.NoError(t, err)
+	access, err := issue.access(time.Hour)
 	require.NoError(t, err)
 	status, body := postCognito(t, server.URL, "AssociateSoftwareToken", map[string]any{"AccessToken": access})
 	require.Equal(t, http.StatusOK, status, "body=%v", body)
@@ -319,7 +319,9 @@ func TestMFAEnrollmentNativeAPIWithRealJWT(t *testing.T) {
 		require.Equal(t, verified, f.current(t))
 	}
 	grant.OriginJTI = "other-native-device-grant"
-	otherAccess, err := SignAccessToken(t.Context(), f.store, f.handler.issuerBase, f.user.PoolID, clientID, f.user.Sub, f.user.Email, grant, time.Hour)
+	issue, err = f.handler.prepareTokenIssue(t.Context(), client, f.user, grant)
+	require.NoError(t, err)
+	otherAccess, err := issue.access(time.Hour)
 	require.NoError(t, err)
 	status, body = postCognito(t, server.URL, "AssociateSoftwareToken", map[string]any{"AccessToken": otherAccess})
 	require.Equal(t, http.StatusOK, status, "another device's grant remains usable: body=%v", body)

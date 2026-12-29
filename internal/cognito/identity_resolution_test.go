@@ -10,7 +10,7 @@ import (
 )
 
 func TestIdentityResolutionMatchesStorageCaseRules(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := t.Context()
 	const address = "Éva@Example.org"
 	for _, tc := range []struct {
@@ -50,7 +50,7 @@ func TestIdentityResolutionMatchesStorageCaseRules(t *testing.T) {
 }
 
 func TestIdentityResolutionNamePrecedence(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := t.Context()
 	require.NoError(t, store.UpsertPool(ctx, "pool", "us-east-1"))
 	require.NoError(t, store.SetPoolSignInConfig(ctx, "pool", PoolSignInConfig{EmailAlias: true}))
@@ -82,7 +82,7 @@ func TestIdentityResolutionNamePrecedence(t *testing.T) {
 }
 
 func TestIdentityResolutionSeedReapply(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	require.NoError(t, store.UpsertPool(ctx, "pool", "us-east-1"))
@@ -96,7 +96,7 @@ func TestIdentityResolutionSeedReapply(t *testing.T) {
 }
 
 func TestIdentityResolutionSeedConflictWithoutMatchingUser(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	require.NoError(t, store.UpsertPool(ctx, "pool", "us-east-1"))
@@ -114,7 +114,7 @@ func TestIdentityResolutionSeedConflictWithoutMatchingUser(t *testing.T) {
 }
 
 func TestPoolSignInConfigFirstUserHasPriority(t *testing.T) {
-	store, path := newCognitoTestStore(t)
+	store, path := newFileCognitoTestStore(t)
 	ctx := t.Context()
 	require.NoError(t, store.UpsertPool(ctx, "pool", "us-east-1"))
 	writer, err := OpenCognitoStore(path)

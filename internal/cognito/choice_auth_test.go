@@ -534,7 +534,7 @@ func TestStoreOpensBeforeAMR(t *testing.T) {
 }
 
 func TestSeedNativeSignInSettings(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	seed := CognitoSeedPool{ID: "us-east-1_seed", Region: "us-east-1", AllowedFirstAuthFactors: []string{"PASSWORD", "EMAIL_OTP"}, AutoVerifiedAttributes: []string{"email"},
 		Clients: []CognitoSeedClient{{ID: "client", ExplicitAuthFlows: []string{"ALLOW_USER_AUTH"}, PreventUserExistenceErrors: "ENABLED"}}}
 	require.NoError(t, ApplyCognitoSeed(t.Context(), store, &CognitoSeedFile{Pools: []CognitoSeedPool{seed}}))

@@ -5,7 +5,6 @@ package sdk
 import (
 	"context"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -15,13 +14,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// One server owns each disposable identity set. Tests that need to
+// reopen the same accounts or signing key use a database file instead.
+func newDisposableCognitoStore(t *testing.T) *cognito.CognitoStore {
+	t.Helper()
+	store, err := cognito.OpenCognitoStore(cognito.InMemoryDB)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	return store
+}
+
 func TestCognitoSDKSmoke(t *testing.T) {
 	python := sdkPython(t)
 	for _, script := range []string{"smoke_admin_ops.py", "smoke_initiate_auth.py", "smoke_tier_c.py"} {
 		t.Run(script, func(t *testing.T) {
-			store, err := cognito.OpenCognitoStore(filepath.Join(t.TempDir(), "cognito.db"))
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, store.Close()) })
+			store := newDisposableCognitoStore(t)
 			serving := httptest.NewUnstartedServer(nil)
 			endpoint := "http://" + serving.Listener.Addr().String()
 			serving.Config.Handler = server.New(server.Services{

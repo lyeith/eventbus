@@ -146,12 +146,10 @@ func TestDeleteUserPool_CascadesAllChildren(t *testing.T) {
 	// Pool + client + user + signing key + session.
 	require.NoError(t, store.UpsertPool(ctx, poolID, "us-east-1"))
 	require.NoError(t, store.UpsertClient(ctx, clientID, poolID, ""))
-	sub, err := store.UpsertUser(ctx, poolID, email, "x", false)
+	user := seedPasswordlessUser(t, store, poolID, email)
+	_, err := store.EnsureSigningKey(ctx, poolID)
 	require.NoError(t, err)
-	require.NoError(t, store.SetUserAttribute(ctx, sub, "email", email))
-	_, err = store.EnsureSigningKey(ctx, poolID)
-	require.NoError(t, err)
-	require.NoError(t, store.CreateChallengeSession(ctx, "sess-1", sub, poolID, clientID, "SOFTWARE_TOKEN_MFA", time.Minute))
+	seedStoredChallenge(t, store, "sess-1", user.Sub, clientID, "SOFTWARE_TOKEN_MFA", time.Minute, "")
 
 	status, _ := postCognito(t, ts.URL, "DeleteUserPool", map[string]interface{}{
 		"UserPoolId": poolID,
@@ -164,7 +162,7 @@ func TestDeleteUserPool_CascadesAllChildren(t *testing.T) {
 	assert.False(t, exists, "pool should be deleted")
 
 	// User gone (FK cascade).
-	_, err = store.LookupUserBySub(ctx, sub)
+	_, err = store.LookupUserBySub(ctx, user.Sub)
 	assert.Error(t, err, "user should cascade-delete with pool")
 
 	// Client gone (FK cascade).

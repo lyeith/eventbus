@@ -95,11 +95,11 @@ func (s *Handler) handleAdminSetUserPassword(w http.ResponseWriter, r *http.Requ
 		cognitoJSONError(w, http.StatusBadRequest, "InvalidPasswordException", message)
 		return
 	}
-	status := "FORCE_CHANGE_PASSWORD"
+	change := adminTemporary
 	if req.Permanent {
-		status = "CONFIRMED"
+		change = adminPermanent
 	}
-	if _, err = s.cognito.replaceUserPassword(r.Context(), pool, user, req.Password, &passwordReset{status: status}, nil); err != nil {
+	if _, err = s.cognito.replaceUserPassword(r.Context(), pool, user, req.Password, change, nil); err != nil {
 		writeWorkflowError(w, err)
 		return
 	}

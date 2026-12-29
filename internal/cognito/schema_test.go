@@ -20,7 +20,7 @@ func assertAttributeError(t *testing.T, err error, code string) {
 
 func TestDefaultPoolSchemaIsIndependentAndCustomizable(t *testing.T) {
 	ctx := t.Context()
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	const id = "us-east-1_default"
 	original := defaultAttributeSchema()
 	require.NoError(t, store.SavePool(ctx, &CognitoPool{ID: id, Region: "us-east-1", SchemaAttributes: original}))

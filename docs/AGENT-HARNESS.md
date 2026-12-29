@@ -4,6 +4,10 @@ Start with [README](../README.md#start). Use an unused port and state paths
 owned by the current project or test run. Keep the process running while the
 application and acceptance tests use it; do not reset an existing developer stack.
 
+If the test provisions synthetic users and discards them at shutdown, pass
+[`--cognito-db :memory:`](COGNITO.md#disposable-test-accounts) to EventBus.
+Keep a file path for restart assertions. The SDK calls stay the same.
+
 The loop is: implement a change, run an app scenario, inspect SDK responses,
 captures and app state, assert the expected behavior, then iterate. The app owns
 scenario orchestration and evaluation assertions; EventBus supplies the runtime

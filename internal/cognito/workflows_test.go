@@ -49,7 +49,7 @@ type workflowEnvironment struct {
 
 func newWorkflowEnvironment(t *testing.T, poolSettings, clientSettings map[string]interface{}) *workflowEnvironment {
 	t.Helper()
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	env := &workflowEnvironment{store: store, capture: &workflowCapture{}}
 	env.clock.Store(time.Now().Unix())
 	handler := NewHandler(store, Options{IssuerBase: "http://localhost:4100", Notifications: env.capture, Clock: func() time.Time { return time.Unix(env.clock.Load(), 0) }})
@@ -119,7 +119,7 @@ func TestWorkflowSignupConfirmationAndRecovery(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "UNCONFIRMED", user.Status)
 	require.Equal(t, "stable-user", user.Username)
-	require.NotEmpty(t, user.SRPVerifier)
+	require.NotEmpty(t, user.credential.verifier)
 	var storedHash string
 	require.NoError(t, env.store.DB().QueryRow(`SELECT code_hash FROM verification_codes WHERE sub=? AND purpose='signup'`, user.Sub).Scan(&storedHash))
 	require.NotEqual(t, capture.Code, storedHash)
@@ -136,7 +136,7 @@ func TestWorkflowSignupConfirmationAndRecovery(t *testing.T) {
 	status, body = postCognito(t, env.server.URL, "ConfirmSignUp", request)
 	require.Equal(t, http.StatusBadRequest, status)
 	require.Equal(t, "NotAuthorizedException", body["__type"])
-	require.NoError(t, env.store.CreateChallengeSession(t.Context(), "pending-recovery", user.Sub, env.pool, env.client, "CUSTOM_CHALLENGE", time.Minute))
+	seedStoredChallenge(t, env.store, "pending-recovery", user.Sub, env.client, "CUSTOM_CHALLENGE", time.Minute, "")
 	status, body = postCognito(t, env.server.URL, "ForgotPassword", env.request(user.Username))
 	require.Equal(t, http.StatusOK, status, "body=%v", body)
 	recovery := env.capture.last(t)
@@ -151,8 +151,8 @@ func TestWorkflowSignupConfirmationAndRecovery(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "CONFIRMED", updated.Status)
 	require.Equal(t, user.AuthVersion+1, updated.AuthVersion)
-	require.NoError(t, compareUserPasswordHash(updated.PasswordHash, "RecoveredPass2!"))
-	require.NotEqual(t, user.SRPVerifier, updated.SRPVerifier)
+	require.True(t, env.store.passwordMatches(updated, "RecoveredPass2!"))
+	require.NotEqual(t, user.credential.verifier, updated.credential.verifier)
 	_, err = env.store.LookupChallengeSession(t.Context(), "pending-recovery")
 	require.Error(t, err)
 	status, body = postCognito(t, env.server.URL, "ConfirmForgotPassword", request)

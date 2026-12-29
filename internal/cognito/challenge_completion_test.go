@@ -1,9 +1,10 @@
 package cognito
 
 import (
-	"github.com/stretchr/testify/require"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func inviteForCompletion(t *testing.T, env *workflowEnvironment, attributes []map[string]string) (*CognitoUser, map[string]any) {
@@ -18,6 +19,29 @@ func inviteForCompletion(t *testing.T, env *workflowEnvironment, attributes []ma
 	return user, map[string]any{"ClientId": env.client, "Session": body["Session"], "ChallengeName": "NEW_PASSWORD_REQUIRED", "ChallengeResponses": map[string]string{"USERNAME": "invited", "NEW_PASSWORD": "PermanentPass2!"}}
 }
 
+func TestInvitationCompletionPreservesChangePasswordLimit(t *testing.T) {
+	env := newWorkflowEnvironment(t, nil, nil)
+	user, response := inviteForCompletion(t, env, nil)
+	ctx := t.Context()
+	now := env.store.now()
+	require.NoError(t, env.store.RecordPasswordFailure(ctx, user.Sub, now, 1, time.Hour))
+	status, body := postCognito(t, env.server.URL, "RespondToAuthChallenge", response)
+	require.Equal(t, 200, status, body)
+	confirmed, err := env.store.LookupUserBySub(ctx, user.Sub)
+	require.NoError(t, err)
+	require.Equal(t, now.Add(time.Hour).Unix(), confirmed.PasswordLockedUntil)
+	require.Equal(t, user.AuthVersion+1, confirmed.AuthVersion)
+	require.True(t, env.store.passwordMatches(confirmed, "PermanentPass2!"))
+	require.False(t, env.store.passwordMatches(confirmed, "InitialPass1!"))
+
+	// An administrator's reset clears the same limit with the same empty email.
+	require.NoError(t, env.store.SetUserPassword(ctx, user.Sub, "AdminPass3!", "CONFIRMED"))
+	reset, err := env.store.LookupUserBySub(ctx, user.Sub)
+	require.NoError(t, err)
+	require.Zero(t, reset.PasswordLockedUntil)
+	require.Equal(t, confirmed.AuthVersion+1, reset.AuthVersion)
+}
+
 func TestNewPasswordInitialAssignmentOfRequiredImmutableStandardAttribute(t *testing.T) {
 	env := newWorkflowEnvironment(t, map[string]any{"Schema": []map[string]any{{"Name": "name", "Required": true, "Mutable": false}, {"Name": "locked", "Mutable": false}}}, map[string]any{"ReadAttributes": []string{"name", "email"}, "WriteAttributes": []string{"custom:locked"}})
 	user, response := inviteForCompletion(t, env, []map[string]string{{"Name": "email", "Value": "invite@example.test"}})
@@ -29,7 +53,7 @@ func TestNewPasswordInitialAssignmentOfRequiredImmutableStandardAttribute(t *tes
 	require.Equal(t, "InvalidParameterException", body["__type"])
 	unchanged, err := env.store.LookupUserBySub(t.Context(), user.Sub)
 	require.NoError(t, err)
-	require.Equal(t, user.PasswordHash, unchanged.PasswordHash)
+	require.Equal(t, user.credential, unchanged.credential)
 	require.Equal(t, user.AuthVersion, unchanged.AuthVersion)
 	delete(values, "userAttributes.custom:locked")
 	status, body = postCognito(t, env.server.URL, "RespondToAuthChallenge", response)
@@ -73,7 +97,7 @@ func TestNewPasswordContactReplacementInvalidatesOldVerification(t *testing.T) {
 func TestNewPasswordRevalidatesCurrentRequiredAttributesInsideTransaction(t *testing.T) {
 	env := newWorkflowEnvironment(t, map[string]any{"Schema": []map[string]any{{"Name": "name", "Required": true, "Mutable": true}}}, nil)
 	user, _ := inviteForCompletion(t, env, []map[string]string{{"Name": "email", "Value": "invite@example.test"}})
-	require.NoError(t, env.store.CreateChallengeSession(t.Context(), "snapshot-test", user.Sub, env.pool, env.client, "NEW_PASSWORD_REQUIRED", time.Minute))
+	seedStoredChallenge(t, env.store, "snapshot-test", user.Sub, env.client, "NEW_PASSWORD_REQUIRED", time.Minute, "")
 	row, err := env.store.LookupChallengeSession(t.Context(), "snapshot-test")
 	require.NoError(t, err)
 	status, body := postCognito(t, env.server.URL, "AdminUpdateUserAttributes", map[string]any{"UserPoolId": env.pool, "Username": "invited", "UserAttributes": []map[string]string{{"Name": "name", "Value": "Admin supplied"}}})
@@ -87,7 +111,7 @@ func TestNewPasswordRevalidatesCurrentRequiredAttributesInsideTransaction(t *tes
 	require.Contains(t, err.Error(), "already has a value")
 	unchanged, err := env.store.LookupUserBySub(t.Context(), user.Sub)
 	require.NoError(t, err)
-	require.Equal(t, user.PasswordHash, unchanged.PasswordHash)
+	require.Equal(t, user.credential, unchanged.credential)
 	require.Equal(t, user.AuthVersion, unchanged.AuthVersion)
 	require.Equal(t, "FORCE_CHANGE_PASSWORD", unchanged.Status)
 	row, err = env.store.LookupChallengeSession(t.Context(), "snapshot-test")

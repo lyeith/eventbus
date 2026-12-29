@@ -50,7 +50,7 @@ func TestEnsureSigningKey_PersistsAcrossRestart(t *testing.T) {
 // TestEnsureSigningKey_PerPoolUnique verifies pools get distinct keys, so a
 // token signed for pool A doesn't validate against pool B's JWKS.
 func TestEnsureSigningKey_PerPoolUnique(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := context.Background()
 
 	require.NoError(t, store.UpsertPool(t.Context(), "pool-A", "us-east-1"))
@@ -68,7 +68,7 @@ func TestEnsureSigningKey_PerPoolUnique(t *testing.T) {
 // the mock.py:44-79 published shape so anything that already speaks
 // MockProvider keeps working.
 func TestBuildJWKS_ShapeMatchesMockProvider(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	require.NoError(t, store.UpsertPool(t.Context(), "local-pool-1", "us-east-1"))
 	body, err := store.BuildJWKS(context.Background(), "local-pool-1")
 	require.NoError(t, err)
@@ -206,31 +206,119 @@ func TestAuthVersionClaim_LegacyAndStrictIntegerValidation(t *testing.T) {
 	}
 }
 
+func TestTokenSetUsesOneProfileAndIssueTime(t *testing.T) {
+	ctx := t.Context()
+	store := newCognitoTestStore(t)
+	const pool, client = "us-east-1_issue", "issue-client"
+	sub := seedClientPoolUser(t, store, pool, client, "previous@example.test", "Pass1!Word")
+	proof, err := store.LookupUserBySub(ctx, sub)
+	require.NoError(t, err)
+	// Profile edits can land after password verification without changing
+	// the authentication revision. A single issue must see one email.
+	const current = "current@example.test"
+	require.NoError(t, store.SetUserAttribute(ctx, sub, "email", current))
+	_, err = store.EnsureSigningKey(ctx, pool)
+	require.NoError(t, err)
+	start := time.Unix(1800000000, 0)
+	now := start
+	handler := NewHandler(store, Options{IssuerBase: "http://localhost:4100", Clock: func() time.Time {
+		now = now.Add(time.Second)
+		return now
+	}})
+	grant := tokenGrant{AuthTime: start, AuthVersion: proof.AuthVersion, OriginJTI: newJTI()}
+	admitted, err := store.LookupClient(ctx, client)
+	require.NoError(t, err)
+	tokens, err := handler.mintTokens(ctx, admitted, proof, grant, true)
+	require.NoError(t, err)
+	access := parseClaimsUnverified(t, tokens.Access)
+	id := parseClaimsUnverified(t, tokens.ID)
+	refresh := parseClaimsUnverified(t, tokens.Refresh)
+	assert.Equal(t, current, access["email"])
+	assert.Equal(t, current, id["email"])
+	assert.Equal(t, access["iat"], id["iat"])
+	assert.Equal(t, access["iat"], refresh["iat"])
+	assert.Equal(t, access["origin_jti"], refresh["jti"])
+	assert.Equal(t, access["origin_jti"], id["origin_jti"])
+	assert.NotEqual(t, access["jti"], id["jti"])
+}
+
+func TestTokenSetRechecksRevocationAfterSnapshot(t *testing.T) {
+	for _, target := range []string{"account", "grant", "deleted-client", "changed-client"} {
+		t.Run(target, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			store := newCognitoTestStore(t)
+			const pool, client = "us-east-1_recheck", "recheck-client"
+			sub := seedClientPoolUser(t, store, pool, client, "recheck@example.test", "Pass1!Word")
+			user, err := store.LookupUserBySub(ctx, sub)
+			require.NoError(t, err)
+			_, err = store.EnsureSigningKey(ctx, pool)
+			require.NoError(t, err)
+			grant := tokenGrant{AuthTime: store.now(), AuthVersion: user.AuthVersion, OriginJTI: newJTI()}
+			// The clock is read after the snapshot, immediately before signing.
+			// A writer must be able to commit here, and no token can escape.
+			revoked := false
+			handler := NewHandler(store, Options{IssuerBase: "http://localhost:4100", Clock: func() time.Time {
+				if !revoked {
+					revoked = true
+					switch target {
+					case "account":
+						require.NoError(t, store.RevokeUserTokens(ctx, sub, grant.AuthTime.Unix()))
+					case "grant":
+						require.NoError(t, store.RevokeRefreshToken(ctx, grant.OriginJTI))
+					case "deleted-client":
+						deleted, err := store.DeleteClient(ctx, pool, client)
+						require.NoError(t, err)
+						require.True(t, deleted)
+					case "changed-client":
+						require.NoError(t, store.UpsertClient(ctx, client, pool, "replacement"))
+					}
+				}
+				return grant.AuthTime
+			}})
+			admitted, err := store.LookupClient(ctx, client)
+			require.NoError(t, err)
+			set, err := handler.mintTokens(ctx, admitted, user, grant, true)
+			require.True(t, revoked)
+			require.ErrorIs(t, err, errAuthenticationInvalid)
+			require.Empty(t, set)
+		})
+	}
+}
+
 func TestSignIDToken_ReservedClaimsCannotBeOverwrittenByAttributes(t *testing.T) {
-	_, ts, store := newCognitoTestServer(t)
+	handler, ts, store := newCognitoTestServer(t)
 	user := createAdminAuthUser(t, ts.URL, store, PoolSignInConfig{CaseSensitive: true}, "", true)
 	for name, value := range map[string]string{
 		"iss": "https://foreign.example", "aud": "foreign-client", "token_use": "access",
 		"cognito:username": "someone-else", authVersionClaim: "0",
+		"scope": "other", "nbf": "1", "nonce": "profile", "amr": "profile", "custom:role": "editor",
 	} {
 		require.NoError(t, store.SetUserAttribute(t.Context(), user.Sub, name, value))
 	}
 	grant := newTokenGrant()
 	grant.AuthVersion = user.AuthVersion
-	id, err := SignIDToken(t.Context(), store, "http://localhost:4100", adminAuthPool, adminAuthClient, user, grant, time.Hour)
+	client, err := store.LookupClient(t.Context(), adminAuthClient)
 	require.NoError(t, err)
+	set, err := handler.mintTokens(t.Context(), client, user, grant, true)
+	require.NoError(t, err)
+	id := set.ID
 	claims := parseClaimsUnverified(t, id)
 	assert.Equal(t, "http://localhost:4100/"+adminAuthPool, claims["iss"])
 	assert.Equal(t, adminAuthClient, claims["aud"])
 	assert.Equal(t, "id", claims["token_use"])
 	assert.Equal(t, user.Username, claims["cognito:username"])
 	assert.Equal(t, float64(user.AuthVersion), claims[authVersionClaim])
+	assert.Equal(t, "editor", claims["custom:role"])
+	for _, name := range []string{"nonce", "nbf", "scope", "amr"} {
+		assert.NotContains(t, claims, name)
+	}
 	_, err = VerifyAccessToken(t.Context(), store, "http://localhost:4100", id)
 	require.Error(t, err)
 }
 
 func TestSigningKeysRequireExistingPoolAndDisappearWithParent(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	const poolID = "eu-west-1_signing-parent"
 	key, err := store.EnsureSigningKey(t.Context(), poolID)
 	require.ErrorIs(t, err, sql.ErrNoRows)

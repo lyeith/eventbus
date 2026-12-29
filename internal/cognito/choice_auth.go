@@ -18,7 +18,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"time"
 )
 
 const (
@@ -72,7 +71,7 @@ func (user *CognitoUser) mayUseEmailCode() bool {
 // offered whatever the pool allows.
 func firstFactors(pool *CognitoPool, user *CognitoUser) []string {
 	var factors []string
-	if user == nil || user.PasswordHash != "" {
+	if user == nil || user.credential.offersPassword() {
 		factors = append(factors, challengePasswordSRP, challengePassword)
 	}
 	if pool.offersEmailCode() && (user == nil || user.mayUseEmailCode()) {
@@ -213,7 +212,7 @@ func (s *Handler) respondChoice(w http.ResponseWriter, r *http.Request, req resp
 			writeAuthError(w, err, action)
 			return
 		}
-		s.writeAuthenticated(w, r, client.PoolID, client.ID, user, completedFactors(factorEmailOTP), action)
+		s.writeAuthenticated(w, r, client, user, completedFactors(factorEmailOTP), action)
 		return
 	}
 	pool, err := s.cognito.LookupPool(r.Context(), client.PoolID)
@@ -229,14 +228,6 @@ func (s *Handler) respondChoice(w http.ResponseWriter, r *http.Request, req resp
 	if s.consumeChallenge(w, r, row) {
 		s.beginFirstFactor(w, r, client, user, req.ChallengeResponses["ANSWER"], req.ChallengeResponses, available, req.ClientMetadata, action)
 	}
-}
-
-// createHiddenChallenge stores a challenge that belongs to nobody (sub ”).
-func (s *CognitoStore) createHiddenChallenge(ctx context.Context, session string, client *CognitoClient, name string, ttl time.Duration, stateJSON string) error {
-	now := s.now()
-	_, err := s.db.ExecContext(ctx, `INSERT INTO challenge_sessions(session,sub,pool_id,client_id,challenge_name,used,created_at,expires_at,state_json,auth_version) VALUES(?,'',?,?,?,0,?,?,?,0)`,
-		session, client.PoolID, client.ID, name, now.Unix(), now.Add(ttl).Unix(), stateJSON)
-	return err
 }
 
 // redeemSignInCode checks an answer and spends it in one transaction. A wrong

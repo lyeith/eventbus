@@ -81,8 +81,8 @@ func (state SRPState) ChallengeParameters() map[string]string {
 }
 
 // makeSRPCredentials runs only while the password is already available for
-// provisioning/replacement. Persist this salt/verifier atomically with bcrypt;
-// SRP cannot reconstruct its verifier from a bcrypt password hash.
+// provisioning/replacement. Persist this salt/verifier in the same write as
+// any direct password verifier. SRP cannot reconstruct its verifier from a password hash.
 func makeSRPCredentials(poolID, username, password string) (string, string, error) {
 	return makeSRPCredentialsWithEntropy(poolID, username, password, rand.Reader)
 }

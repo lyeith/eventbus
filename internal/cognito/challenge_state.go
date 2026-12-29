@@ -72,18 +72,11 @@ func (s *Handler) createChallenge(ctx context.Context, client *CognitoClient, us
 		ttl = challengeSessionTTL
 	}
 	key := challengeSessionDBKey(random)
-	if user == nil {
-		return wire, s.cognito.createHiddenChallenge(ctx, key, client, name, ttl, stateJSON)
-	}
-	refused := workflowCodeError("NotAuthorizedException", "User cannot continue authentication")
-	if err := s.cognito.CreateChallengeSessionWithState(ctx, key, user.Sub, client.PoolID, client.ID, name, ttl, stateJSON); err != nil {
-		return "", refused
-	}
-	// Prevent a disable/reset racing between password validation and insertion.
-	current, err := s.cognito.LookupUserBySub(ctx, user.Sub)
-	if err != nil || !current.Enabled || current.AuthVersion != user.AuthVersion {
-		_, _ = s.cognito.ConsumeChallengeSession(ctx, key)
-		return "", refused
+	if err := s.cognito.insertChallenge(ctx, key, client, user, name, ttl, stateJSON); err != nil {
+		if errors.Is(err, errTokenRevoked) {
+			return "", workflowCodeError("NotAuthorizedException", "User cannot continue authentication")
+		}
+		return "", err
 	}
 	return wire, nil
 }
@@ -131,12 +124,7 @@ func (s *Handler) newPasswordParameters(ctx context.Context, user *CognitoUser, 
 	return parameters, nil
 }
 
-func (s *Handler) issueNewPasswordChallenge(w http.ResponseWriter, r *http.Request, poolID, clientID string, user *CognitoUser) {
-	client, err := s.cognito.LookupClient(r.Context(), clientID)
-	if err != nil || client.PoolID != poolID {
-		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Invalid client")
-		return
-	}
+func (s *Handler) issueNewPasswordChallenge(w http.ResponseWriter, r *http.Request, client *CognitoClient, user *CognitoUser) {
 	parameters, err := s.newPasswordParameters(r.Context(), user, client)
 	if err != nil {
 		authInternalError(w, err, "InitiateAuth")

@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -34,9 +33,7 @@ const (
 // flow with PKCE against the complete dispatcher, using go-oidc and
 // x/oauth2 exactly as a relying party does against Cognito.
 func TestCognitoManagedLoginRelyingParty(t *testing.T) {
-	store, err := cognito.OpenCognitoStore(filepath.Join(t.TempDir(), "cognito.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	store := newDisposableCognitoStore(t)
 	serving := httptest.NewUnstartedServer(nil)
 	endpoint := "http://" + serving.Listener.Addr().String()
 	serving.Config.Handler = server.New(server.Services{

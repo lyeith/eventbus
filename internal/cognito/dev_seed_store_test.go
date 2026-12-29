@@ -12,20 +12,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func requireSeedPasswordCredentials(t *testing.T, user *CognitoUser, password string) {
+func requireSeedPasswordCredentials(t *testing.T, store *CognitoStore, user *CognitoUser, password string) {
 	t.Helper()
-	require.NoError(t, compareUserPasswordHash(user.PasswordHash, password))
-	salt, valid := new(big.Int).SetString(user.SRPSalt, 16)
+	require.True(t, store.passwordMatches(user, password))
+	salt, valid := new(big.Int).SetString(user.credential.salt, 16)
 	require.True(t, valid)
 	saltBytes := salt.FillBytes(make([]byte, srpSaltBytes))
 	expectedSalt, expectedVerifier, err := makeSRPCredentialsWithEntropy(user.PoolID, user.Username, password, bytes.NewReader(saltBytes))
 	require.NoError(t, err)
-	require.Equal(t, expectedSalt, user.SRPSalt)
-	require.Equal(t, expectedVerifier, user.SRPVerifier, "persisted verifier must use the canonical username and original plaintext")
+	require.Equal(t, expectedSalt, user.credential.salt)
+	require.Equal(t, expectedVerifier, user.credential.verifier, "persisted verifier must use the canonical username and original plaintext")
 }
 
 func TestUpsertSeedUserFreshUnchangedAndChangedCredentials(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store, _ := newFileCognitoTestStore(t)
 	ctx := t.Context()
 	now := time.Date(2026, 10, 8, 10, 0, 0, 0, time.UTC)
 	NewHandler(store, Options{Clock: func() time.Time { return now }})
@@ -44,7 +44,8 @@ func TestUpsertSeedUserFreshUnchangedAndChangedCredentials(t *testing.T) {
 	require.Zero(t, user.AuthVersion)
 	require.Equal(t, now.Unix(), user.CreatedAt)
 	require.Equal(t, now.Unix(), user.PasswordChangedAt)
-	requireSeedPasswordCredentials(t, user, password)
+	requireStoredPassword(t, user)
+	requireSeedPasswordCredentials(t, store, user, password)
 	require.NoError(t, store.SetUserAttribute(ctx, sub, "custom:owner", "preserved"))
 
 	now = now.Add(time.Minute)
@@ -54,7 +55,8 @@ func TestUpsertSeedUserFreshUnchangedAndChangedCredentials(t *testing.T) {
 	again, err := store.LookupUserBySub(ctx, sub)
 	require.NoError(t, err)
 	require.Equal(t, user, again, "same password must not renew timestamps, regenerate credentials or change grant revision")
-	require.NoError(t, store.CreateChallengeSession(ctx, "before-fixture-password-change", sub, poolID, "fixture-client", "NEW_PASSWORD_REQUIRED", time.Hour))
+	require.NoError(t, store.UpsertClient(ctx, "fixture-client", poolID, ""))
+	seedStoredChallenge(t, store, "before-fixture-password-change", sub, "fixture-client", "NEW_PASSWORD_REQUIRED", time.Hour, "")
 
 	now = now.Add(time.Minute)
 	replacement := "ChangedSeedPass1!"
@@ -68,10 +70,11 @@ func TestUpsertSeedUserFreshUnchangedAndChangedCredentials(t *testing.T) {
 	require.Equal(t, user.CreatedAt, changed.CreatedAt)
 	require.Equal(t, user.AuthVersion+1, changed.AuthVersion)
 	require.Equal(t, now.Unix(), changed.PasswordChangedAt)
-	require.NotEqual(t, user.PasswordHash, changed.PasswordHash)
-	require.NotEqual(t, user.SRPSalt, changed.SRPSalt)
-	requireSeedPasswordCredentials(t, changed, replacement)
-	require.Error(t, compareUserPasswordHash(changed.PasswordHash, password))
+	require.NotEqual(t, user.credential.hash, changed.credential.hash)
+	require.NotEqual(t, user.credential.salt, changed.credential.salt)
+	requireStoredPassword(t, changed)
+	requireSeedPasswordCredentials(t, store, changed, replacement)
+	require.False(t, store.passwordMatches(changed, password))
 	attributes, err := store.LoadUserAttributes(ctx, sub)
 	require.NoError(t, err)
 	require.Equal(t, "preserved", attributes["custom:owner"])
@@ -80,7 +83,7 @@ func TestUpsertSeedUserFreshUnchangedAndChangedCredentials(t *testing.T) {
 }
 
 func TestUpsertSeedUserErrorsDoNotAdmitInvalidCredentials(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := t.Context()
 	require.NoError(t, store.UpsertPool(ctx, "seed-errors", "us-east-1"))
 	sub, err := store.UpsertSeedUser(ctx, "seed-errors", "blank-new", "", "", false)
@@ -99,7 +102,7 @@ func TestUpsertSeedUserErrorsDoNotAdmitInvalidCredentials(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, before, after)
 
-	// SRP failure occurs after bcrypt computation but before the atomic insert.
+	// SRP failure occurs after direct password derivation but before the insert.
 	require.NoError(t, store.UpsertPool(ctx, "_invalid-srp-pool", "us-east-1"))
 	_, err = store.UpsertSeedUser(ctx, "_invalid-srp-pool", "srp-invalid", "", "SeedPass1!", false)
 	require.ErrorContains(t, err, "invalid SRP user pool identifier")
@@ -115,7 +118,7 @@ func TestUpsertSeedUserErrorsDoNotAdmitInvalidCredentials(t *testing.T) {
 }
 
 func TestUpsertSeedUserConcurrentCreatePreservesOneIdentity(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := t.Context()
 	require.NoError(t, store.UpsertPool(ctx, "us-east-1_concurrentseed", "us-east-1"))
 	type result struct {
@@ -142,5 +145,5 @@ func TestUpsertSeedUserConcurrentCreatePreservesOneIdentity(t *testing.T) {
 	user, err := store.LookupUserBySub(ctx, first.sub)
 	require.NoError(t, err)
 	require.Zero(t, user.AuthVersion, "losing concurrent create must compare the persisted credential rather than reset it")
-	requireSeedPasswordCredentials(t, user, "ConcurrentSeedPass1!")
+	requireSeedPasswordCredentials(t, store, user, "ConcurrentSeedPass1!")
 }

@@ -251,11 +251,11 @@ func (s *Handler) handlePasswordAuth(w http.ResponseWriter, r *http.Request, cli
 	}
 	switch next {
 	case passwordSignInNewPassword:
-		s.issueNewPasswordChallenge(w, r, client.PoolID, client.ID, user)
+		s.issueNewPasswordChallenge(w, r, client, user)
 	case passwordSignInMFA:
-		s.issueMFAChallenge(w, r, client.PoolID, client.ID, user)
+		s.issueMFAStateChallenge(w, r, client, user, nil)
 	default:
-		s.writeAuthenticated(w, r, client.PoolID, client.ID, user, completedFactors(factorPassword), action)
+		s.writeAuthenticated(w, r, client, user, completedFactors(factorPassword), action)
 	}
 }
 
@@ -283,7 +283,7 @@ func (s *Handler) verifyPasswordSignIn(ctx context.Context, client *CognitoClien
 	case err != nil:
 		return nil, 0, nil, err
 	}
-	if err := compareUserPasswordHash(user.PasswordHash, password); err != nil {
+	if !s.cognito.passwordMatches(user, password) {
 		return nil, 0, &authFlowError{"NotAuthorizedException", "Incorrect username or password."}, nil
 	}
 	switch user.Status {
@@ -334,33 +334,15 @@ func temporaryPasswordExpiredAt(user *CognitoUser, policy *PasswordPolicy, now t
 // Every completed password/challenge authentication binds its account version
 // before minting. A reset or disable during proof verification cannot mint a
 // fresh grant from an older account snapshot.
-func (s *Handler) writeAuthenticated(w http.ResponseWriter, r *http.Request, poolID, clientID string, user *CognitoUser, amr []string, action string) {
-	current, ok := s.currentAuthenticationUser(w, r, poolID, user, action)
-	if !ok {
-		return
-	}
-	grant := tokenGrant{AuthTime: s.cognito.now(), OriginJTI: newJTI(), AMR: amr}
-	grant.AuthVersion = current.AuthVersion
-	s.writeTokenResult(w, r, clientID, current, grant, true, action)
-}
-
-func (s *Handler) currentAuthenticationUser(w http.ResponseWriter, r *http.Request, poolID string, authenticated *CognitoUser, action string) (*CognitoUser, bool) {
-	current, err := s.cognito.LookupUserBySub(r.Context(), authenticated.Sub)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		authInternalError(w, err, action)
-		return nil, false
-	}
-	if err != nil || !current.Enabled || current.PoolID != poolID || authenticated.PoolID != poolID || current.AuthVersion != authenticated.AuthVersion {
-		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Authentication is no longer valid")
-		return nil, false
-	}
-	return current, true
+func (s *Handler) writeAuthenticated(w http.ResponseWriter, r *http.Request, client *CognitoClient, user *CognitoUser, amr []string, action string) {
+	grant := tokenGrant{AuthTime: s.cognito.now(), OriginJTI: newJTI(), AMR: amr, AuthVersion: user.AuthVersion}
+	s.writeTokenResult(w, r, client, user, grant, true, action)
 }
 
 // Password sign-in issues all three tokens. Refresh renews access and ID tokens
 // using the original grant while leaving its refresh token unrotated.
-func (s *Handler) writeTokenResult(w http.ResponseWriter, r *http.Request, clientID string, user *CognitoUser, grant tokenGrant, includeRefresh bool, action string) {
-	tokens, err := s.mintTokens(r.Context(), clientID, user, grant, includeRefresh)
+func (s *Handler) writeTokenResult(w http.ResponseWriter, r *http.Request, client *CognitoClient, user *CognitoUser, grant tokenGrant, includeRefresh bool, action string) {
+	tokens, err := s.mintTokens(r.Context(), client, user, grant, includeRefresh)
 	if errors.Is(err, errAuthenticationInvalid) {
 		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Authentication is no longer valid")
 		return
@@ -387,55 +369,119 @@ type tokenSet struct {
 // were being minted; no token from the attempt may be returned.
 var errAuthenticationInvalid = errors.New("authentication is no longer valid")
 
+// Load only public identity fields. The signed profile, client capabilities
+// and attributes must agree even if the user edits their profile mid-login.
+// Release the read transaction before any key generation or signing.
+func (s *CognitoStore) readTokenProfile(ctx context.Context, client *CognitoClient, proof *CognitoUser, grant tokenGrant) (*tokenIssue, error) {
+	if err := grant.valid(); err != nil {
+		return nil, err
+	}
+	if client.PoolID != proof.PoolID || grant.AuthVersion != proof.AuthVersion {
+		return nil, errAuthenticationInvalid
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	issue := &tokenIssue{sub: proof.Sub, grant: grant, client: client}
+	err = tx.QueryRowContext(ctx, `SELECT username,email FROM users
+		WHERE sub=? AND pool_id=? AND enabled=1 AND auth_version=?`, proof.Sub, proof.PoolID, proof.AuthVersion).Scan(&issue.username, &issue.email)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errAuthenticationInvalid
+	}
+	if err != nil {
+		return nil, err
+	}
+	if grant.issuesIDToken() {
+		attrs, err := readUserAttributes(ctx, tx, proof.Sub)
+		if err != nil {
+			return nil, err
+		}
+		if client.Native || client.ReadAttributes != nil {
+			pool, err := readPool(ctx, tx, proof.PoolID)
+			if err != nil {
+				return nil, err
+			}
+			attrs = FilterClientReadAttributes(pool.SchemaAttributes, client.ReadAttributes, attrs)
+		} else if issue.email != "" {
+			attrs["email"] = issue.email
+		}
+		issue.attributes = attrs
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return issue, nil
+}
+
+func (s *Handler) prepareTokenIssue(ctx context.Context, client *CognitoClient, user *CognitoUser, grant tokenGrant) (*tokenIssue, error) {
+	issue, err := s.cognito.readTokenProfile(ctx, client, user, grant)
+	if err != nil {
+		return nil, err
+	}
+	issue.key, err = s.cognito.ensureSigningKey(ctx, user.PoolID)
+	if err != nil {
+		return nil, fmt.Errorf("ensure signing key: %w", err)
+	}
+	issue.issuer = s.poolIssuer(user.PoolID)
+	issue.issuedAt = s.cognito.now()
+	return issue, nil
+}
+
 // mintTokens is the one token issuer for the API flows and the OAuth token
 // endpoint. Every token uses the client's persisted lifetimes, and issuance
 // re-checks the account revision and revocation after signing.
-func (s *Handler) mintTokens(ctx context.Context, clientID string, user *CognitoUser, grant tokenGrant, includeRefresh bool) (tokenSet, error) {
-	client, err := s.cognito.LookupClient(ctx, clientID)
-	if err != nil || client.PoolID != user.PoolID {
-		if err == nil {
-			err = errors.New("client does not belong to user pool")
-		}
-		return tokenSet{}, err
-	}
-	accessTTL, idTTL, refreshTTL, err := s.clientTokenDurations(client)
+func (s *Handler) mintTokens(ctx context.Context, client *CognitoClient, user *CognitoUser, grant tokenGrant, includeRefresh bool) (tokenSet, error) {
+	issue, err := s.prepareTokenIssue(ctx, client, user, grant)
 	if err != nil {
 		return tokenSet{}, err
 	}
-	// Keep the v0.26 claim set unless this client opts into choice-based
-	// sign-in. Refresh always inherits the original grant.
-	if includeRefresh && !clientAllowsAuthFlow(client, authFlowChoice) {
-		grant.AMR = nil
+	accessTTL, idTTL, refreshTTL, err := s.clientTokenDurations(issue.client)
+	if err != nil {
+		return tokenSet{}, err
 	}
-	var tokens tokenSet
-	tokens.ExpiresIn = int(accessTTL.Seconds())
-	if tokens.Access, err = SignAccessToken(ctx, s.cognito, s.issuerBase, user.PoolID, clientID, user.Sub, user.Email, grant, accessTTL); err != nil {
+	// Refresh inherits the original methods. Older clients never opted
+	// into choice-based sign-in and retain their existing claim set.
+	if includeRefresh && !clientAllowsAuthFlow(issue.client, authFlowChoice) {
+		issue.grant.AMR = nil
+	}
+	tokens := tokenSet{ExpiresIn: int(accessTTL.Seconds())}
+	if tokens.Access, err = issue.access(accessTTL); err != nil {
 		return tokenSet{}, err
 	}
 	if grant.issuesIDToken() {
-		if tokens.ID, err = SignIDToken(ctx, s.cognito, s.issuerBase, user.PoolID, clientID, user, grant, idTTL); err != nil {
+		if tokens.ID, err = issue.id(idTTL); err != nil {
 			return tokenSet{}, err
 		}
 	}
 	if includeRefresh {
-		if tokens.Refresh, err = SignRefreshToken(ctx, s.cognito, s.issuerBase, user.PoolID, clientID, user.Sub, grant, refreshTTL); err != nil {
+		if tokens.Refresh, err = issue.refresh(refreshTTL); err != nil {
 			return tokenSet{}, err
 		}
 	}
-	current, err := s.cognito.LookupUserBySub(ctx, user.Sub)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return tokenSet{}, err
-	}
-	if err != nil || !current.Enabled || current.PoolID != user.PoolID || current.AuthVersion != user.AuthVersion {
-		return tokenSet{}, errAuthenticationInvalid
-	}
-	if err := s.cognito.checkNotRevoked(ctx, current, grant.AuthTime.Unix(), grant.OriginJTI); err != nil {
-		if errors.Is(err, errTokenRevoked) {
-			return tokenSet{}, errAuthenticationInvalid
-		}
+	if err := s.cognito.checkTokenIssue(ctx, issue); err != nil {
 		return tokenSet{}, err
 	}
 	return tokens, nil
+}
+
+// Bind the result to the client that authenticated the request. Check the
+// account, exact client configuration and grant at the same database instant,
+// without reading another set of user credentials or decoding the client again.
+func (s *CognitoStore) checkTokenIssue(ctx context.Context, issue *tokenIssue) error {
+	grant := issue.grant
+	match, args := issue.client.admission()
+	args = append(args, issue.sub, grant.AuthVersion, grant.OriginJTI)
+	var cutoff int64
+	err := s.db.QueryRowContext(ctx, `SELECT u.tokens_revoked_before
+		FROM users u JOIN clients c ON c.pool_id=u.pool_id
+		WHERE `+match+` AND u.sub=? AND u.enabled=1 AND u.auth_version=?
+		AND NOT EXISTS(SELECT 1 FROM revoked_refresh_tokens WHERE jti=?)`, args...).Scan(&cutoff)
+	if errors.Is(err, sql.ErrNoRows) || revokedByCutoff(grant.AuthVersion, cutoff, grant.AuthTime.Unix()) {
+		return errAuthenticationInvalid
+	}
+	return err
 }
 
 func (s *Handler) handleInitiateAuthRefreshToken(w http.ResponseWriter, r *http.Request, client *CognitoClient, req initiateAuthRequest) {
@@ -471,7 +517,7 @@ func (s *Handler) handleInitiateAuthRefreshToken(w http.ResponseWriter, r *http.
 		refuse()
 		return
 	}
-	s.writeTokenResult(w, r, client.ID, user, grant, false, "refresh")
+	s.writeTokenResult(w, r, client, user, grant, false, "refresh")
 }
 
 // errRefreshTokenRefused covers every invalid, foreign, stale or revoked

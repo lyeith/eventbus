@@ -12,7 +12,7 @@ import (
 )
 
 func TestPoolConfigurationUsesPersistedColumns(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := t.Context()
 	const pool = "policy-owner"
 	require.NoError(t, store.SavePool(ctx, &CognitoPool{ID: pool, Region: "us-east-1", Name: "test", PasswordPolicy: &PasswordPolicy{MinLength: 24}}))
@@ -32,7 +32,7 @@ func TestPoolConfigurationUsesPersistedColumns(t *testing.T) {
 func TestAccountAdmissionRequiresTheObservedPool(t *testing.T) {
 	for _, change := range []string{"deleted", "replaced", "sign-in", "policy", "metadata"} {
 		t.Run(change, func(t *testing.T) {
-			store, _ := newCognitoTestStore(t)
+			store := newCognitoTestStore(t)
 			ctx := t.Context()
 			const id = "us-east-1_changed"
 			create := func() {
@@ -69,7 +69,7 @@ func TestAccountAdmissionRequiresTheObservedPool(t *testing.T) {
 }
 
 func TestAccountCreationReturnsCommittedAttributes(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := t.Context()
 	const id = "us-east-1_snapshot"
 	require.NoError(t, store.SavePool(ctx, &CognitoPool{ID: id, Region: "us-east-1", SignIn: PoolSignInConfig{EmailAsUsername: true}, FirstAuthFactors: []string{"EMAIL_OTP"}}))
@@ -92,7 +92,7 @@ func TestAccountCreationReturnsCommittedAttributes(t *testing.T) {
 }
 
 func TestResendCommitsCredentialAndContactTogether(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := t.Context()
 	const id = "us-east-1_resend"
 	require.NoError(t, store.UpsertPool(ctx, id, "us-east-1"))
@@ -100,11 +100,11 @@ func TestResendCommitsCredentialAndContactTogether(t *testing.T) {
 	require.NoError(t, err)
 	user, err := store.CreateUserIdentity(ctx, id, "one", "one@example.org", "Before123!", "CONFIRMED", map[string]string{"email": "one@example.org"})
 	require.NoError(t, err)
-	reset := &passwordReset{status: "FORCE_CHANGE_PASSWORD", invitation: &resendInvitation{contacts: []string{"email"}}}
+	invitation := &resendInvitation{contacts: []string{"email"}}
 	// The contact admitted by the handler disappears before the write.
 	_, err = store.db.ExecContext(ctx, "DELETE FROM user_attributes WHERE sub=? AND name='email'", user.Sub)
 	require.NoError(t, err)
-	_, err = store.replaceUserPassword(ctx, pool, user, "After123!", reset, nil)
+	_, err = store.replaceUserPassword(ctx, pool, user, "After123!", adminTemporary, invitation)
 	var failure *workflowError
 	require.ErrorAs(t, err, &failure)
 	require.Equal(t, "InvalidParameterException", failure.Code)
@@ -113,7 +113,7 @@ func TestResendCommitsCredentialAndContactTogether(t *testing.T) {
 	require.Equal(t, user, unchanged)
 
 	require.NoError(t, store.SetUserAttribute(ctx, user.Sub, "email", "second@example.org"))
-	snapshot, err := store.replaceUserPassword(ctx, pool, user, "After123!", reset, nil)
+	snapshot, err := store.replaceUserPassword(ctx, pool, user, "After123!", adminTemporary, invitation)
 	require.NoError(t, err)
 	require.Equal(t, "FORCE_CHANGE_PASSWORD", snapshot.user.Status)
 	require.Equal(t, user.AuthVersion+1, snapshot.user.AuthVersion)
@@ -133,7 +133,7 @@ func TestStalePasswordPolicyPreservesCodeChallengeAndGrants(t *testing.T) {
 	user, err := env.store.LookupPoolUser(ctx, env.pool, "recover")
 	require.NoError(t, err)
 	invited, _ := inviteForCompletion(t, env, []map[string]string{{"Name": "email", "Value": "invited@example.org"}})
-	require.NoError(t, env.store.CreateChallengeSession(ctx, "old-rules", invited.Sub, env.pool, env.client, "NEW_PASSWORD_REQUIRED", time.Minute))
+	seedStoredChallenge(t, env.store, "old-rules", invited.Sub, env.client, "NEW_PASSWORD_REQUIRED", time.Minute, "")
 	row, err := env.store.LookupChallengeSession(ctx, "old-rules")
 	require.NoError(t, err)
 	client, err := env.store.LookupClient(ctx, env.client)
@@ -151,9 +151,9 @@ func TestStalePasswordPolicyPreservesCodeChallengeAndGrants(t *testing.T) {
 	rejected(env.store.confirmPasswordRecovery(ctx, pool, user, code, password))
 	_, err = env.store.completeNewPassword(ctx, invited, row, password, nil, pool, client)
 	rejected(err)
-	_, err = env.store.replaceUserPassword(ctx, pool, user, password, &passwordReset{status: "CONFIRMED"}, nil)
+	_, err = env.store.replaceUserPassword(ctx, pool, user, password, adminPermanent, nil)
 	rejected(err)
-	_, err = env.store.replaceUserPassword(ctx, pool, user, password, nil, &user.AuthVersion)
+	_, err = env.store.replaceUserPassword(ctx, pool, user, password, selfServiceChange, nil)
 	rejected(err)
 	for _, before := range []*CognitoUser{user, invited} {
 		after, err := env.store.LookupUserBySub(ctx, before.Sub)
@@ -172,7 +172,7 @@ func TestStalePasswordPolicyPreservesCodeChallengeAndGrants(t *testing.T) {
 }
 
 func TestDuplicateAdmissionPreservesAdminValidationAndAccount(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := t.Context()
 	const pool = "us-east-1_existing"
 	schema, err := NormalizeSchema(nil)
@@ -203,7 +203,7 @@ func TestDuplicateAdmissionPreservesAdminValidationAndAccount(t *testing.T) {
 }
 
 func TestAccountInsertDistinguishesConflictsFromOtherConstraints(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := t.Context()
 	require.NoError(t, store.UpsertPool(ctx, "p", "us-east-1"))
 	_, err := store.CreatePasswordlessUser(ctx, "p", "one", "first@example.org", "CONFIRMED", nil)
@@ -218,7 +218,7 @@ func TestAccountInsertDistinguishesConflictsFromOtherConstraints(t *testing.T) {
 }
 
 func TestOnlyVerifiedAliasOwnsAddressAcrossWrites(t *testing.T) {
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	ctx := t.Context()
 	const id = "us-east-1_alias"
 	require.NoError(t, store.SavePool(ctx, &CognitoPool{ID: id, Region: "us-east-1", SignIn: PoolSignInConfig{EmailAlias: true}}))
@@ -258,7 +258,7 @@ func TestEmailOwnershipConcurrentCreators(t *testing.T) {
 		{"alias", PoolSignInConfig{EmailAlias: true}, errEmailAliasExists},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store, _ := newCognitoTestStore(t)
+			store := newCognitoTestStore(t)
 			ctx := t.Context()
 			require.NoError(t, store.UpsertPool(ctx, "pool", "us-east-1"))
 			require.NoError(t, store.SetPoolSignInConfig(ctx, "pool", tc.config))
@@ -282,8 +282,8 @@ func TestEmailOwnershipConcurrentCreators(t *testing.T) {
 			require.ErrorIs(t, b, tc.conflict)
 			user, err := store.ResolveSignInUser(ctx, "pool", "X@example.org")
 			require.NoError(t, err)
-			require.NotEmpty(t, user.PasswordHash)
-			require.NotEmpty(t, user.SRPVerifier)
+			require.NotEmpty(t, user.credential.hash)
+			require.NotEmpty(t, user.credential.verifier)
 		})
 	}
 }

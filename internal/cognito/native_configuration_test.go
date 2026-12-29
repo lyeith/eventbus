@@ -130,7 +130,7 @@ func TestNativeInvitationAdmissionAndResendPreserveAccountOnRefusal(t *testing.T
 	require.Equal(t, "InvalidParameterException", body["__type"])
 	unchanged, err := env.store.LookupUserBySub(t.Context(), user.Sub)
 	require.NoError(t, err)
-	require.Equal(t, user.PasswordHash, unchanged.PasswordHash)
+	require.Equal(t, user.credential, unchanged.credential)
 	require.Equal(t, user.AuthVersion, unchanged.AuthVersion)
 	require.Equal(t, 1, env.capture.count())
 }
@@ -223,7 +223,7 @@ func TestInvitationRequiresEveryMediumBeforeChangingAccount(t *testing.T) {
 		after, err := env.store.LookupUserBySub(t.Context(), before.Sub)
 		require.NoError(t, err)
 		require.Equal(t, before.AuthVersion, after.AuthVersion)
-		require.Equal(t, before.PasswordHash, after.PasswordHash)
+		require.Equal(t, before.credential, after.credential)
 		require.Len(t, sender.sent, 1, "no partial invitation")
 	}
 }

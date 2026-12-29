@@ -220,11 +220,7 @@ func (s *CognitoStore) confirmPasswordRecovery(ctx context.Context, pool *Cognit
 	if _, err = s.admitVerification(ctx, tx, user, "recovery", code); err != nil {
 		return err
 	}
-	now := s.now().Unix()
-	if _, err = tx.ExecContext(ctx, `UPDATE users SET password_hash=?,srp_salt=?,srp_verifier=?,status='CONFIRMED',password_changed_at=?,updated_at=MAX(updated_at,?),password_failures=0,password_locked_until=0,auth_version=auth_version+1 WHERE sub=?`, write.hash, write.salt, write.verifier, now, now, user.Sub); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM challenge_sessions WHERE sub=?`, user.Sub); err != nil {
+	if err = write.replace(ctx, user, recoveryCompletion); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM verification_codes WHERE sub=?`, user.Sub); err != nil {

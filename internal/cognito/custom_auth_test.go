@@ -134,7 +134,7 @@ type customTestEnvironment struct {
 
 func newCustomTestEnvironment(t *testing.T, temporary bool) customTestEnvironment {
 	t.Helper()
-	store, _ := newCognitoTestStore(t)
+	store := newCognitoTestStore(t)
 	require.NoError(t, store.UpsertPool(t.Context(), customTestPool, "us-east-1"))
 	require.NoError(t, store.SetPoolSignInConfig(t.Context(), customTestPool, PoolSignInConfig{EmailAlias: true, CaseSensitive: true}))
 	require.NoError(t, store.UpsertClient(t.Context(), customTestClient, customTestPool, customTestSecret))
@@ -339,7 +339,7 @@ func TestCustomAuthController_TemporaryPasswordContinuesCustomHistory(t *testing
 	updated, err := env.store.LookupUserBySub(t.Context(), env.user.Sub)
 	require.NoError(t, err)
 	assert.Equal(t, "CONFIRMED", updated.Status)
-	require.NoError(t, compareUserPasswordHash(updated.PasswordHash, "NewControllerPass!42"))
+	require.True(t, env.store.passwordMatches(updated, "NewControllerPass!42"))
 	claims := parseClaimsUnverified(t, readAuthResult(t, body)["AccessToken"].(string))
 	assert.Equal(t, float64(updated.AuthVersion), claims[authVersionClaim])
 	status, body = customRespond(t, env, replacement, responses, nil)
