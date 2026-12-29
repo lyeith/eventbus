@@ -54,8 +54,8 @@ func TestSESDevTrackingBulkPreparesSourcesThenReleasesEvictedRenderedBodies(t *t
 	for _, message := range prepared {
 		message.accepted.size = acceptedMessageByteLimit/2 + 1
 	}
-	require.NoError(t, manager.capture.append(map[string]any{"schema_version": 1,
-		"request": input, "emails": result.Emails, "outcome": map[string]any{"response": result.Output}}))
+	require.NoError(t, manager.capture.append(sendRecord{SchemaVersion: 1,
+		Request: input, Emails: result.Emails, Outcome: sendOutcome{Status: http.StatusOK, Response: result.Output}}))
 	durable := bytes.Clone(captured.Bytes())
 	manager.acceptEvents(context.Background(), "bulk-owned", prepared)
 	old, newest := prepared[0].accepted, prepared[1].accepted

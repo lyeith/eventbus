@@ -1,19 +1,23 @@
 # Handoff
 
-## 2026-12-29 release candidate v0.28.0
+## 2026-12-29 release candidate v0.28.1
 
-The laptop checkout is `/Volumes/Work/davidwong/eventbus-ml`. Local main,
-GitHub main and [v0.27.0](https://github.com/lyeith/eventbus/releases/tag/v0.27.0)
-were at 08f2d2b. The changes below target v0.28.0. The separate Linux
-receive proof remains on `sp3/504-receive-boundary-v014-20261107` (16a7e41).
+GitHub published [v0.28.0](https://github.com/lyeith/eventbus/releases/tag/v0.28.0)
+at 057dccb. Its [CI](https://github.com/lyeith/eventbus/actions/runs/52408278882)
+passed. The separate Linux receive proof stays on
+`sp3/504-receive-boundary-v014-20261107` (16a7e41).
 
-On 28 December the laptop's Plans Next binary matched its v0.27.0 release pin.
-On SSD, Plans Next ran v0.26.0 (5fb54ed), and the running plans-shared
-Linux binary matched the v0.14.1 release checksum. There was no EventBus
-checkout under SSD's `~/Projects`. No stack was restarted or upgraded.
+[Plans Next](docs/PPA.md#plans-next-paths-29-december-2026) provisions
+email accounts more than once. Duplicate creation skips credential work.
+Keep the transactional ownership check, the profile snapshot and the
+synchronous SES capture boundary. The [benchmarks](docs/PPA.md#measured-costs)
+include storage costs. The consuming repository pins its own CLI binaries.
 
-## Design and verification
+The patch passed all 28 race-tested packages, both vet configurations,
+tagged compilation on macOS and Linux, all 36 local SDK scenarios and
+Express/Swagger. No live AWS calls ran.
 
+## v0.28.0 design and verification
 [Resource ownership](docs/ARCHITECTURE.md#resource-ownership) distinguishes
 a name lookup, work bound to one registration and already admitted work.
 [The review](docs/PPA.md#registration-and-retirement) records the failures,
@@ -44,10 +48,6 @@ design choices, guards, limitations and measurements.
 - Internal activity and source observers return [a lease](internal/devactivity/ports.go).
   Run HTTP envelopes through it. Use inline release for caller-owned work
   or join when the worker must continue after an interrupted callback.
-
-On 28 December the Go race suite, default and tagged vet, Linux amd64
-cross-build and all 36 local SDK scenarios passed. The review records
-the SNS fanout, contention, filtering and FIFO performance fixtures.
 
 On 29 December the race suite passed all 28 packages with tests. Default
 and tagged vet passed, as did tagged compilation on macOS arm64 and Linux

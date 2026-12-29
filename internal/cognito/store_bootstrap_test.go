@@ -5,6 +5,7 @@ import (
 	"crypto/rsa"
 	"database/sql"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -155,4 +156,76 @@ func TestCognitoBootstrapRollsBackLegacySchemaAndIdentityOnFailure(t *testing.T)
 		}
 		require.NoError(t, store.Close())
 	}
+}
+
+// The stack opens a new on-disk store for each disposable fixture. Retained
+// fixtures restart against the same database. Include WAL setup and close.
+func BenchmarkCognitoBootstrap(b *testing.B) {
+	for _, mode := range []string{"fresh", "reopen"} {
+		b.Run(mode, func(b *testing.B) {
+			dir := b.TempDir()
+			path := filepath.Join(dir, "retained.db")
+			openClose := func() {
+				store, err := OpenCognitoStore(path)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err := store.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if mode == "reopen" {
+				openClose()
+			}
+			b.ReportAllocs()
+			for i := 0; b.Loop(); i++ {
+				if mode == "fresh" {
+					path = filepath.Join(dir, strconv.Itoa(i)+".db")
+				}
+				openClose()
+			}
+		})
+	}
+}
+
+func TestCognitoBootstrapCreatesCurrentSchemaDirectly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "new.db")
+	for range 2 {
+		store, err := OpenCognitoStore(path)
+		require.NoError(t, err)
+		// SQLite advances schema_version once per DDL change. A new fixture
+		// needs only its tables and explicit indexes, with no later ALTERs.
+		var changes, objects int
+		require.NoError(t, store.db.QueryRow("PRAGMA schema_version").Scan(&changes))
+		require.NoError(t, store.db.QueryRow("SELECT COUNT(*) FROM sqlite_schema WHERE sql IS NOT NULL").Scan(&objects))
+		require.NoError(t, store.Close())
+		require.Equal(t, objects, changes)
+	}
+}
+
+func TestCognitoBootstrapRepairsPartialTablesWithCurrentDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "partial.db")
+	store, err := OpenCognitoStore(path)
+	require.NoError(t, err)
+	// Compare the two ways a field can arrive, without depending on its
+	// position in a persisted table or restating its type and default.
+	const definitions = `SELECT s.name, p.name, p.type, p."notnull", p.dflt_value, p.pk
+		FROM sqlite_schema AS s, pragma_table_info(s.name) AS p
+		WHERE s.type='table' ORDER BY s.name, p.name`
+	want := readBootstrapRows(t, store.db, definitions)
+	for _, statement := range []string{
+		"ALTER TABLE pools DROP COLUMN password_policy",
+		"ALTER TABLE clients DROP COLUMN auth_session_validity",
+		"ALTER TABLE users DROP COLUMN totp_secret",
+		"ALTER TABLE challenge_sessions DROP COLUMN state_json",
+		"ALTER TABLE authorization_codes DROP COLUMN amr",
+	} {
+		_, err = store.db.ExecContext(t.Context(), statement)
+		require.NoError(t, err)
+	}
+	require.NoError(t, store.Close())
+	store, err = OpenCognitoStore(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	require.Equal(t, want, readBootstrapRows(t, store.db, definitions))
 }

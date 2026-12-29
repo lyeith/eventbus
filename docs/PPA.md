@@ -665,3 +665,135 @@ go test -tags performance -run '^$' -bench '^BenchmarkSSMRetainedOverwrite$' -be
 go test -run '^$' -bench '^BenchmarkEventBridgeTarget(Registration|Delivery)$' -benchtime=1000x -count=3 -benchmem ./internal/events
 go test -count=3 -bench '^BenchmarkActivityRelease$' -benchmem -benchtime=100000x ./internal/devactivity
 ```
+
+## Plans Next paths, 29 December 2026
+
+The Rust acceptance stack and browser fixtures ensure the same account
+using AdminCreateUser with SUPPRESS. A browser journey can provision its
+person in the scene and ask for that person again at sign-in. The directory
+uses ListUsers, AdminGetUser and password and lifecycle operations. The
+mailer sends a single UTF-8 text message over SES v2, sometimes with a
+reply address. Startup and the JSONL capture contract apply to each stack.
+
+### Pool and account ownership
+
+- **Design class, pool settings.** Sign-in configuration and password policy
+  appeared in both pool metadata and their dedicated columns. Clearing a
+  24-character policy left the old policy visible to LookupPool. Both
+  registration handlers read those settings again after looking up the pool.
+  Only the dedicated columns should supply these fields, even for older
+  metadata. Validate against the same pool snapshot throughout each request.
+- **Design class, email ownership.** Creation, profile updates, verification
+  and sign-in each composed their own comparison and alias rules. The
+  account writer derived both credentials before discovering a duplicate.
+  In an email-username pool, a SUPPRESS request for an existing account
+  took 65.6 ms. Check for conflicts after request validation, before
+  credential derivation. Recheck the address in the write transaction.
+  A competing writer must never win by passing a preliminary read.
+- **Local closure, case-insensitive lookup.** The store had a binary email
+  index. A missing case-insensitive address took 1.89 ms in a pool of 10,000.
+  The schema owns the matching index. Keep the binary one for exact lookups.
+- **Design class, registration across credential work.** Both account
+  handlers validated a pool, then asked the store to create by name.
+  A delete and recreate under that name or a change of rules while the
+  first user was being prepared could attach the account to a different
+  pool or use obsolete rules. The generation already used for pagination
+  distinguishes replacements. Compare it and the persisted admission
+  settings before writing. The operation does not hold SQLite during
+  password derivation.
+- **Design class, account snapshots.** Returning a row after commit and
+  then fetching attributes again let an intervening delete change a
+  successful creation response. Directory reads also crossed snapshots.
+  Use the row and attributes that belong to the same operation.
+- **Design class, password writes.** Account creation, resets, recovery and
+  challenge completion derived credentials independently, then opened a
+  transaction with no common check of the settings used for admission.
+  Recovery could accept a password after a policy change. RESEND changed
+  the credential before reading the profile again. Make the credential
+  writer own the pool check and write lifetime. Keep the individual grant,
+  code and session transitions with their respective operations.
+- **Design class, name resolution.** Separate reads for the naming rules
+  and the username or alias could see two incarnations of a pool. A stored
+  lower-case non-ASCII address could miss even though admission found it.
+  SQLite NOCASE only folds ASCII. The seed adapter then retried a duplicate
+  recursively. Read names under one snapshot, normalize the lookup as on
+  write and allow a single re-read after losing an insert.
+- **Local closure, configuration writes.** A caller could insert a first
+  user after the fixture setter counted users and before it changed the
+  naming rules. SavePool already checks and writes in one transaction.
+  The setter needs one conditional update.
+- **Local closure, default schema.** In the duplicate handler allocation
+  profile, decoding a pool accounted for 42% of bytes and building a
+  normalized attribute index for 24%. A standard pool stores the same
+  twenty normalized attributes on every read. Only the persistence reader
+  can recognize that exact encoding. Only the schema validator can reuse a
+  private read-only default index. Custom properties, including changes
+  to one standard field, must still take the general path. Each pool
+  returned to callers owns its attribute values.
+- **Design class, profile writes.** Checking the previous email outside
+  the transaction let another connection change the address before a
+  verification flag was written. Workflow attribute updates also fetched
+  the destination again after commit. Read ownership and contact state
+  in the write transaction and return the committed attributes.
+- **Local closure, duplicate errors.** The account insert treated every
+  SQLite constraint error as a duplicate, including failed checks.
+  The insert can handle unique conflicts itself, including the unique
+  email index on older stores, and let other errors through.
+
+### Startup, directory and mail
+
+- **Design class, startup.** Separate table creation and additive column
+  definitions made every new database attempt 26 alterations. Two already
+  existed. The old code ignored duplicate-column error text. The schema
+  declares each addition once. Bootstrap uses it in fresh DDL or adds it
+  only when missing. Schema, identity repair and pagination commit together.
+  Tests count actual schema changes and reopen partial and failed migrations.
+- **Design class, directory.** A page selected complete credential rows,
+  then read attributes per user after the page transaction. The directory
+  now reads the pool generation and an ordered, indexed page with a
+  correlated attribute aggregate in the same transaction. The number of
+  statements stays at two. AdminGetUser uses the same projection. User
+  attributes cannot override the subject. Tests replace the pool on a
+  second WAL handle, exercise the cursor boundary and check projections.
+- **Local closure, SES quota.** The size check created two multipart
+  writers and encoded each body just to count bytes. Count the fixed MIME
+  frame and accept early only if the maximum quoted-printable expansion
+  fits. Otherwise use the standard encoder. Tests compare all eight body
+  combinations with multipart output at the limit and one byte either side.
+- **Local closure, SES capture.** The common send handler built maps for
+  a fixed envelope. The event preparer reserved slots without a selected
+  configuration. A typed version-1 record carries the same native payloads
+  and only configured events reserve space. The response test observes
+  the complete UTC JSONL record including reply addresses before success.
+  The file sink still syncs.
+
+### Measured costs
+
+Six paired runs alternated v0.28.0 and the candidate on the same Apple M5
+Pro with Go 1.26.4. The table gives medians across runs. Cognito uses
+on-disk SQLite. Both identity and directory fixtures contain 10,000
+accounts. Directory pages return 60 users with three stored attributes
+each. Timings exclude network and fixture setup.
+
+| Operation | v0.28.0 | Candidate | Allocations per operation, before → after |
+|---|---:|---:|---:|
+| Duplicate AdminCreateUser, SUPPRESS | 66.72 ms | 0.097 ms | 674 → 283 |
+| Resolve existing email | 41.3 µs | 38.4 µs | 98 → 111 |
+| Resolve missing email | 1.95 ms | 34.8 µs | 78 → 89 |
+| AdminGetUser by subject | 67.4 µs | 39.5 µs | 209 → 109 |
+| ListUsers, first page | 7.43 ms | 0.403 ms | 6,301 → 2,102 |
+| ListUsers, next page | 7.24 ms | 0.401 ms | 6,320 → 2,120 |
+| ListUsers, email and subject | 8.25 ms | 0.413 ms | 9,425 → 2,165 |
+| Fresh database open and close | 5.80 ms | 3.13 ms | 608 → 436 |
+| Reopen and close | 0.995 ms | 0.981 ms | 645 → 481 |
+| SES v2 text, discard writer | 18.90 µs | 15.09 µs | 268 → 182 |
+| SES v2 text, synced file | 4.28 ms | 4.29 ms | 268 → 182 |
+
+Use `BenchmarkEmailIdentity` (10 iterations for the duplicate),
+`BenchmarkUserDirectoryPage` (100 for lookups and pages),
+`BenchmarkCognitoBootstrap` (25) and `BenchmarkSimpleTextSend` (300).
+Storage latency varied. Reopening and synced mail showed no clear timing
+gain. Email resolution spends more allocations for a consistent snapshot.
+The new email and subject indexes used 512,000 and 598,016 bytes in a
+separate 10,000-row fixture with 26-character subjects. They add index
+maintenance to user writes. A new password still incurs bcrypt and SRP.

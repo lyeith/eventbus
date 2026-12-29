@@ -50,8 +50,8 @@ type eventAdmission struct {
 // Prepare captures an immutable native routing snapshot before durable email
 // acceptance. Later updates cannot mutate an admitted event's destination list.
 func (manager *SESManager) prepareEvents(api string, input map[string]any, emails []map[string]any) ([]preparedMessage, *sesAPIError) {
-	now := time.Now().UTC()
-	prepared := make([]preparedMessage, 0, len(emails))
+	var now time.Time
+	var prepared []preparedMessage
 	for _, email := range emails {
 		id := sesString(email["message_id"])
 		if id == "" {
@@ -63,6 +63,10 @@ func (manager *SESManager) prepareEvents(api string, input map[string]any, email
 		}
 		if configurationName == "" {
 			continue
+		}
+		if prepared == nil {
+			now = time.Now().UTC()
+			prepared = make([]preparedMessage, 0, len(emails))
 		}
 		recipients := eventRecipients(sesObject(email["destination"]))
 		payload := manager.eventMail(api, input, email, configurationName, now, recipients)

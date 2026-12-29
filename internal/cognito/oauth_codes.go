@@ -18,22 +18,6 @@ import (
 // five minutes.
 const authorizationCodeTTL = 5 * time.Minute
 
-const authorizationCodesTable = `CREATE TABLE IF NOT EXISTS authorization_codes (
-	code_digest TEXT PRIMARY KEY,
-	pool_id TEXT NOT NULL,
-	client_id TEXT NOT NULL,
-	sub TEXT NOT NULL,
-	auth_version INTEGER NOT NULL,
-	auth_time INTEGER NOT NULL,
-	redirect_uri TEXT NOT NULL,
-	scope TEXT NOT NULL,
-	nonce TEXT NOT NULL DEFAULT '',
-	code_challenge TEXT NOT NULL DEFAULT '',
-	used INTEGER NOT NULL DEFAULT 0,
-	created_at INTEGER NOT NULL,
-	expires_at INTEGER NOT NULL
-)`
-
 // authorizationCode is what a code grant binds: the authenticated account
 // revision, the authorization request and its PKCE challenge.
 type authorizationCode struct {

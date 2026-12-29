@@ -242,6 +242,9 @@ structured quotas count deterministic MIME with transfer encoding and attachment
 overhead, which can differ from AWS's private assembler. For v2 bulk sends,
 each recipient's 40 MiB quota includes the shared attachments, that recipient's
 rendered content and the merged headers. EventBus measures attachments once.
+For structured bodies the size check skips encoding only when an upper
+bound on quoted-printable expansion fits. Near the quota it counts the
+encoded bytes. Successful sends still wait for capture and file sync.
 A recipient can override a default header without changing other entries.
 The 15-header limit applies after merging. Wire limits are
 64 MiB, or 256 MiB for v2 bulk.

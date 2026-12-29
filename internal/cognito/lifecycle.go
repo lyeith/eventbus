@@ -13,51 +13,33 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-func (s *Handler) userProfile(r *http.Request, user *CognitoUser, attributeField string) (map[string]interface{}, error) {
-	attributes, err := s.cognito.LoadUserAttributes(r.Context(), user.Sub)
-	if err != nil {
-		return nil, err
-	}
-	return formatUserProfile(user, attributes, attributeField), nil
-}
-
-func formatUserProfile(user *CognitoUser, attributes map[string]string, attributeField string) map[string]interface{} {
-	body := map[string]interface{}{
-		"Username": user.Username, "Enabled": user.Enabled, "UserStatus": user.Status,
-		"UserCreateDate": float64(user.CreatedAt), "UserLastModifiedDate": float64(user.UpdatedAt),
-		attributeField: orderedAttributes(attributes),
-	}
-	if attributeField == "UserAttributes" && user.MFAEnabled {
-		body["UserMFASettingList"] = []string{"SOFTWARE_TOKEN_MFA"}
-		body["PreferredMfaSetting"] = "SOFTWARE_TOKEN_MFA"
-	}
-	return body
-}
-
-// lookupAdminUser resolves an admin action's pool and Username (sub or
-// email), writing Cognito's error on failure.
-func (s *Handler) lookupAdminUser(w http.ResponseWriter, r *http.Request, poolID, username, action string) (*CognitoUser, bool) {
+func validAdminIdentifier(w http.ResponseWriter, poolID, username string) bool {
 	if poolID == "" || username == "" {
 		cognitoJSONError(w, http.StatusBadRequest, "InvalidParameterException", "UserPoolId and Username are required")
-		return nil, false
+		return false
 	}
-	exists, err := s.cognito.PoolExists(r.Context(), poolID)
-	if err != nil {
-		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
-		return nil, false
-	}
-	if !exists {
+	return true
+}
+
+func adminLookupError(w http.ResponseWriter, poolID, action string, err error) {
+	switch {
+	case errors.Is(err, errAdminPoolMissing):
 		cognitoJSONError(w, http.StatusBadRequest, "ResourceNotFoundException", "User pool "+poolID+" does not exist")
-		return nil, false
-	}
-	user, err := s.cognito.LookupPoolUser(r.Context(), poolID, username)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			cognitoJSONError(w, http.StatusBadRequest, "UserNotFoundException", "User does not exist")
-			return nil, false
-		}
+	case errors.Is(err, sql.ErrNoRows):
+		cognitoJSONError(w, http.StatusBadRequest, "UserNotFoundException", "User does not exist")
+	default:
 		log.Error().Err(err).Str("action", action).Msg("LookupPoolUser failed")
 		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
+	}
+}
+
+func (s *Handler) lookupAdminUser(w http.ResponseWriter, r *http.Request, poolID, username, action string) (*CognitoUser, bool) {
+	if !validAdminIdentifier(w, poolID, username) {
+		return nil, false
+	}
+	user, err := s.cognito.lookupPoolUser(r.Context(), poolID, username)
+	if err != nil {
+		adminLookupError(w, poolID, action, err)
 		return nil, false
 	}
 	return user, true
@@ -65,16 +47,12 @@ func (s *Handler) lookupAdminUser(w http.ResponseWriter, r *http.Request, poolID
 
 func (s *Handler) handleAdminGetUser(w http.ResponseWriter, r *http.Request) {
 	var req adminDeleteUserRequest
-	if !readCognitoJSON(w, r, &req) {
+	if !readCognitoJSON(w, r, &req) || !validAdminIdentifier(w, req.UserPoolID, req.Username) {
 		return
 	}
-	user, ok := s.lookupAdminUser(w, r, req.UserPoolID, req.Username, "AdminGetUser")
-	if !ok {
-		return
-	}
-	body, err := s.userProfile(r, user, "UserAttributes")
+	body, err := s.cognito.adminUserProfile(r.Context(), req.UserPoolID, req.Username)
 	if err != nil {
-		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
+		adminLookupError(w, req.UserPoolID, "AdminGetUser", err)
 		return
 	}
 	cognitoJSONResponse(w, http.StatusOK, body)
@@ -108,12 +86,12 @@ func (s *Handler) handleAdminSetUserPassword(w http.ResponseWriter, r *http.Requ
 	if !ok {
 		return
 	}
-	policy, err := loadPoolPasswordPolicy(r.Context(), s.cognito, req.UserPoolID)
+	pool, err := s.cognito.LookupPool(r.Context(), req.UserPoolID)
 	if err != nil {
 		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
 		return
 	}
-	if message := lifecyclePasswordValidation(req.Password, policy); message != "" {
+	if message := lifecyclePasswordValidation(req.Password, pool.PasswordPolicy); message != "" {
 		cognitoJSONError(w, http.StatusBadRequest, "InvalidPasswordException", message)
 		return
 	}
@@ -121,8 +99,8 @@ func (s *Handler) handleAdminSetUserPassword(w http.ResponseWriter, r *http.Requ
 	if req.Permanent {
 		status = "CONFIRMED"
 	}
-	if err = s.cognito.SetUserPassword(r.Context(), user.Sub, req.Password, status); err != nil {
-		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
+	if _, err = s.cognito.replaceUserPassword(r.Context(), pool, user, req.Password, &passwordReset{status: status}, nil); err != nil {
+		writeWorkflowError(w, err)
 		return
 	}
 	cognitoJSONResponse(w, http.StatusOK, map[string]interface{}{})
@@ -184,34 +162,9 @@ func (s *Handler) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		cognitoJSONError(w, http.StatusBadRequest, "InvalidParameterException", "UserPoolId is required and Filter must be at most 256 characters")
 		return
 	}
-	exists, err := s.cognito.PoolExists(r.Context(), req.UserPoolID)
-	if err != nil {
-		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
-		return
-	}
-	if !exists {
-		cognitoJSONError(w, http.StatusBadRequest, "ResourceNotFoundException", "User pool does not exist")
-		return
-	}
 	limit := 60
 	if req.Limit != nil {
 		limit = *req.Limit
-	}
-	if limit < 0 || limit > 60 {
-		cognitoJSONError(w, http.StatusBadRequest, "InvalidParameterException", "Limit must be between 0 and 60")
-		return
-	}
-	if req.Filter != "" {
-		if _, _, err = parseEmailFilter(req.Filter); err != nil {
-			cognitoJSONError(w, http.StatusBadRequest, "InvalidParameterException", err.Error())
-			return
-		}
-	}
-	for _, attribute := range req.AttributesToGet {
-		if attribute == "" || utf8.RuneCountInString(attribute) > 32 || strings.ContainsRune(attribute, 0) {
-			cognitoJSONError(w, http.StatusBadRequest, "InvalidParameterException", "AttributesToGet names must contain 1 to 32 characters")
-			return
-		}
 	}
 	users, token, err := s.cognito.ListPoolUsers(r.Context(), req.UserPoolID, UserListOptions{Filter: req.Filter, Limit: limit, PaginationToken: req.PaginationToken, AttributesToGet: req.AttributesToGet})
 	if err != nil {
@@ -226,35 +179,8 @@ func (s *Handler) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	profiles := make([]map[string]interface{}, 0, len(users))
-	for _, user := range users {
-		profile, err := s.userProfile(r, user, "Attributes")
-		if err != nil {
-			cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
-			return
-		}
-		if len(req.AttributesToGet) != 0 {
-			attributes, err := s.cognito.LoadUserAttributes(r.Context(), user.Sub)
-			if err != nil {
-				cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
-				return
-			}
-			selected := map[string]string{}
-			for _, name := range req.AttributesToGet {
-				value, exists := attributes[name]
-				if !exists {
-					cognitoJSONError(w, http.StatusBadRequest, "InvalidParameterException", "An attribute requested in AttributesToGet is missing from a returned user")
-					return
-				}
-				selected[name] = value
-			}
-			profile["Attributes"] = orderedAttributes(selected)
-		}
-		profiles = append(profiles, profile)
-	}
-	body := map[string]interface{}{"Users": profiles}
-	if token != "" {
-		body["PaginationToken"] = token
-	}
-	cognitoJSONResponse(w, http.StatusOK, body)
+	cognitoJSONResponse(w, http.StatusOK, struct {
+		Users           []listedUser
+		PaginationToken string `json:",omitempty"`
+	}{users, token})
 }

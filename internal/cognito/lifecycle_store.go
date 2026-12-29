@@ -33,9 +33,13 @@ func normalizeSignIn(value string, config PoolSignInConfig) string {
 }
 
 func (s *CognitoStore) GetPoolSignInConfig(ctx context.Context, poolID string) (PoolSignInConfig, error) {
+	return readPoolSignInConfig(ctx, s.db, poolID)
+}
+
+func readPoolSignInConfig(ctx context.Context, db identityReader, poolID string) (PoolSignInConfig, error) {
 	config := PoolSignInConfig{CaseSensitive: true}
 	var raw string
-	if err := s.db.QueryRowContext(ctx, `SELECT sign_in_config FROM pools WHERE id=?`, poolID).Scan(&raw); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT sign_in_config FROM pools WHERE id=?`, poolID).Scan(&raw); err != nil {
 		return config, err
 	}
 	err := json.Unmarshal([]byte(raw), &config)
@@ -57,19 +61,26 @@ func (s *CognitoStore) SetPoolSignInConfig(ctx context.Context, poolID string, c
 	if previous == config {
 		return nil
 	}
-	var count int
-	if err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE pool_id=?`, poolID).Scan(&count); err != nil {
-		return err
-	}
-	if count != 0 {
-		return errPoolSignInConfigImmutable
-	}
 	raw, err := json.Marshal(config)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE pools SET sign_in_config=? WHERE id=?`, string(raw), poolID)
-	return err
+	// Another WAL connection can create the first user after our read.
+	// Only the UPDATE decides whether changing the rules is still legal.
+	result, err := s.db.ExecContext(ctx, `UPDATE pools SET sign_in_config=? WHERE id=?
+		AND NOT EXISTS (SELECT 1 FROM users WHERE pool_id=pools.id)`, string(raw), poolID)
+	if err != nil {
+		return err
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed != 0 {
+		return err
+	}
+	// The pool may have disappeared, or another writer applied these rules.
+	current, err := s.GetPoolSignInConfig(ctx, poolID)
+	if err != nil || current == config {
+		return err
+	}
+	return errPoolSignInConfigImmutable
 }
 
 // migrateUserIdentity participates in bootstrap's transaction. Startup owns
@@ -89,63 +100,156 @@ func (s *CognitoStore) migrateUserIdentity(ctx context.Context, tx *sql.Tx) erro
 	return nil
 }
 
-func (s *CognitoStore) lookupUserByUsername(ctx context.Context, poolID, username string, config PoolSignInConfig) (*CognitoUser, error) {
-	return scanUserRow(s.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE pool_id=? AND username_key=?`, poolID, normalizeSignIn(username, config)))
+const byUsername = " FROM users WHERE pool_id=? AND username_key=?"
+
+// emailOwner matches the address used to sign in. In an alias pool a
+// pending address does not own the alias until it has been verified.
+func (config PoolSignInConfig) emailOwner(email string) (string, string) {
+	where := " FROM users WHERE pool_id=? AND email=?"
+	if !config.CaseSensitive {
+		// New rows use Go's Unicode lowercase mapping. NOCASE additionally
+		// matches older rows whose stored ASCII case was not normalized.
+		email = normalizeSignIn(email, config)
+		where += " COLLATE NOCASE"
+	}
+	if config.EmailAlias {
+		where += " AND EXISTS(SELECT 1 FROM user_attributes a WHERE a.sub=users.sub AND a.name='email_verified' AND a.value='true')"
+	}
+	return where, email
 }
 
-func (s *CognitoStore) lookupSignInEmail(ctx context.Context, poolID, email string, config PoolSignInConfig) (*CognitoUser, error) {
-	collation := "BINARY"
-	if !config.CaseSensitive {
-		collation = "NOCASE"
+type identityReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// New accounts have no existing subject to exclude. An update may keep
+// its own address, and reports alias conflicts even in email-username pools.
+func (config PoolSignInConfig) checkEmail(ctx context.Context, db identityReader, poolID, existingSub, email string, verified bool) error {
+	if !config.EmailAsUsername && !(config.EmailAlias && verified) {
+		return nil
 	}
-	query := `SELECT ` + userColumns + ` FROM users WHERE pool_id=? AND email=? COLLATE ` + collation
-	if config.EmailAlias {
-		query += ` AND EXISTS(SELECT 1 FROM user_attributes a WHERE a.sub=users.sub AND a.name='email_verified' AND a.value='true')`
+	if existingSub != "" && email == "" {
+		return nil
 	}
-	return scanUserRow(s.db.QueryRowContext(ctx, query, poolID, email))
+	var taken bool
+	where, email := config.emailOwner(email)
+	err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1"+where+" AND sub<>?)", poolID, email, existingSub).Scan(&taken)
+	if err != nil || !taken {
+		return err
+	}
+	if config.EmailAsUsername && existingSub == "" {
+		return errUsernameExists
+	}
+	return errEmailAliasExists
+}
+
+// This check can reject an account before deriving credentials. It never
+// grants a name. At insertion the transaction repeats the email check and
+// the unique (pool_id,username_key) index arbitrates canonical usernames.
+func (config PoolSignInConfig) checkNewIdentity(ctx context.Context, db *sql.DB, poolID, username, email string, verified bool) error {
+	if err := config.checkEmail(ctx, db, poolID, "", email, verified); err != nil {
+		return err
+	}
+	if config.EmailAsUsername {
+		return nil // the canonical username is a new subject
+	}
+	var taken bool
+	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1"+byUsername+")", poolID, username).Scan(&taken); err != nil {
+		return err
+	}
+	if taken {
+		return errUsernameExists
+	}
+	return nil
 }
 
 // LookupPoolUser resolves admin identifiers only within the requested pool.
 func (s *CognitoStore) LookupPoolUser(ctx context.Context, poolID, identifier string) (*CognitoUser, error) {
-	config, err := s.GetPoolSignInConfig(ctx, poolID)
-	if err != nil {
-		return nil, err
+	user, err := s.lookupPoolUser(ctx, poolID, identifier)
+	if errors.Is(err, errAdminPoolMissing) {
+		return nil, sql.ErrNoRows
 	}
-	user, err := scanUserRow(s.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE pool_id=? AND sub=?`, poolID, identifier))
-	if err == nil {
-		return user, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
-	user, err = s.lookupUserByUsername(ctx, poolID, identifier, config)
-	if err == nil || !errors.Is(err, sql.ErrNoRows) {
-		return user, err
-	}
-	if config.EmailAlias || config.EmailAsUsername {
-		return s.lookupSignInEmail(ctx, poolID, identifier, config)
-	}
-	return nil, sql.ErrNoRows
+	return user, err
 }
 
-// ResolveSignInUser accepts exactly the configured sign-in attributes; a sub
-// is accepted here only when it is itself the canonical username.
-func (s *CognitoStore) ResolveSignInUser(ctx context.Context, poolID, login string) (*CognitoUser, error) {
-	config, err := s.GetPoolSignInConfig(ctx, poolID)
+var errAdminPoolMissing = errors.New("user pool does not exist")
+
+type identityUse uint8
+
+const (
+	signInName identityUse = iota
+	adminName
+	seedName
+)
+
+type identityLookup struct {
+	use        identityUse
+	identifier string
+	seedEmail  string // fixtures can supply username and email separately
+}
+
+func (s *CognitoStore) lookupPoolUser(ctx context.Context, poolID, identifier string) (*CognitoUser, error) {
+	user, _, err := s.resolveIdentity(ctx, poolID, identityLookup{use: adminName, identifier: identifier})
+	return user, err
+}
+
+func (s *CognitoStore) resolveIdentity(ctx context.Context, poolID string, lookup identityLookup) (*CognitoUser, PoolSignInConfig, error) {
+	var user *CognitoUser
+	config, err := s.readIdentity(ctx, poolID, lookup, userColumns, func(row *sql.Row) error {
+		var err error
+		user, err = scanUserRow(row)
+		return err
+	})
+	return user, config, err
+}
+
+// Name rules and matches must belong to the same pool incarnation. A caller
+// chooses its projection but cannot carry a policy from an earlier snapshot.
+func (s *CognitoStore) readIdentity(ctx context.Context, poolID string, lookup identityLookup, columns string, scan func(*sql.Row) error) (PoolSignInConfig, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, err
+		return PoolSignInConfig{}, err
 	}
-	if config.EmailAsUsername {
-		return s.lookupSignInEmail(ctx, poolID, login, config)
+	defer tx.Rollback()
+	read := func(where, value string) error {
+		return scan(tx.QueryRowContext(ctx, "SELECT "+columns+where, poolID, value))
 	}
-	user, err := s.lookupUserByUsername(ctx, poolID, login, config)
-	if err == nil || !errors.Is(err, sql.ErrNoRows) {
-		return user, err
+	// An exact subject is independent of pool naming rules. Legacy stores
+	// may lack a foreign key, so still require a current parent.
+	if lookup.use == adminName {
+		if err := read(` FROM users WHERE pool_id=? AND sub=? AND EXISTS (SELECT 1 FROM pools WHERE id=users.pool_id)`, lookup.identifier); !errors.Is(err, sql.ErrNoRows) {
+			return PoolSignInConfig{}, err
+		}
 	}
-	if config.EmailAlias {
-		return s.lookupSignInEmail(ctx, poolID, login, config)
+	config, err := readPoolSignInConfig(ctx, tx, poolID)
+	// Seed may create a missing user but must not create in a missing pool.
+	if errors.Is(err, sql.ErrNoRows) && lookup.use != signInName {
+		return config, errAdminPoolMissing
 	}
-	return nil, sql.ErrNoRows
+	if err != nil {
+		return config, err
+	}
+	// Email-username login accepts only the email, never the generated name.
+	if lookup.use != signInName || !config.EmailAsUsername {
+		if err := read(byUsername, normalizeSignIn(lookup.identifier, config)); !errors.Is(err, sql.ErrNoRows) {
+			return config, err
+		}
+	}
+	// Fixture identity follows the canonical username, never an alias.
+	if config.EmailAsUsername || (config.EmailAlias && lookup.use != seedName) {
+		email := lookup.identifier
+		if lookup.use == seedName {
+			email = lookup.seedEmail
+		}
+		return config, read(config.emailOwner(email))
+	}
+	return config, sql.ErrNoRows
+}
+
+// ResolveSignInUser accepts exactly the configured sign-in attributes.
+func (s *CognitoStore) ResolveSignInUser(ctx context.Context, poolID, login string) (*CognitoUser, error) {
+	user, _, err := s.resolveIdentity(ctx, poolID, identityLookup{use: signInName, identifier: login})
+	return user, err
 }
 
 // CreateUserIdentity stores the immutable username/sub and all initial
@@ -164,68 +268,74 @@ func (s *CognitoStore) CreatePasswordlessUser(ctx context.Context, poolID, usern
 }
 
 func (s *CognitoStore) createUser(ctx context.Context, poolID, username, email, plaintext, status string, attributes map[string]string) (*CognitoUser, error) {
-	if poolID == "" || username == "" {
+	if poolID == "" {
+		return nil, errors.New("pool and username required")
+	}
+	pool, err := s.LookupPool(ctx, poolID)
+	if err != nil {
+		return nil, err
+	}
+	account, err := s.createInPool(ctx, pool, username, email, plaintext, status, attributes)
+	if err != nil {
+		return nil, err
+	}
+	return account.user, nil
+}
+
+type accountSnapshot struct {
+	user       *CognitoUser
+	attributes map[string]string
+}
+
+// createInPool commits against the exact settings used to admit the request.
+// A generated password and an explicit password follow the same path. Only
+// callers that have admitted passwordless creation may pass an empty one.
+func (s *CognitoStore) createInPool(ctx context.Context, pool *CognitoPool, username, email, plaintext, status string, attributes map[string]string) (*accountSnapshot, error) {
+	if pool.ID == "" || username == "" {
 		return nil, errors.New("pool and username required")
 	}
 	if status != "CONFIRMED" && status != "FORCE_CHANGE_PASSWORD" && status != "UNCONFIRMED" {
 		return nil, errors.New("unsupported user status")
 	}
-	config, err := s.GetPoolSignInConfig(ctx, poolID)
-	if err != nil {
-		return nil, err
-	}
+	poolID, config := pool.ID, pool.SignIn
 	username = normalizeSignIn(username, config)
 	email = normalizeSignIn(email, config)
+	verified := attributes["email_verified"] == "true"
+	if plaintext != "" {
+		if err := config.checkNewIdentity(ctx, s.db, poolID, username, email, verified); err != nil {
+			return nil, err
+		}
+	}
 	sub := newULIDSub()
 	if config.EmailAsUsername {
 		username = sub
 	}
-	var hash, salt, verifier string
-	if plaintext != "" {
-		if hash, err = hashUserPassword(plaintext); err != nil {
-			return nil, err
-		}
-		if salt, verifier, err = makeSRPCredentials(poolID, username, plaintext); err != nil {
-			return nil, err
-		}
+	var write *credentialWrite
+	var err error
+	if plaintext == "" {
+		write, err = s.beginAccountWrite(ctx, pool, credentialWrite{})
+	} else {
+		write, err = s.beginPasswordWrite(ctx, pool, username, plaintext)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-	if config.EmailAsUsername || config.EmailAlias && attributes["email_verified"] == "true" {
-		var count int
-		query := `SELECT COUNT(*) FROM users WHERE pool_id=? AND email=? COLLATE `
-		if config.CaseSensitive {
-			query += "BINARY"
-		} else {
-			query += "NOCASE"
-		}
-		if config.EmailAlias {
-			query += ` AND EXISTS(SELECT 1 FROM user_attributes a WHERE a.sub=users.sub AND a.name='email_verified' AND a.value='true')`
-		}
-		if err = tx.QueryRowContext(ctx, query, poolID, email).Scan(&count); err != nil {
-			return nil, err
-		}
-		if count != 0 {
-			if config.EmailAsUsername {
-				return nil, errUsernameExists
-			}
-			return nil, errEmailAliasExists
-		}
+	defer write.close()
+	tx := write.tx
+	if err := config.checkEmail(ctx, tx, poolID, "", email, verified); err != nil {
+		return nil, err
 	}
 	now := s.now().Unix()
-	_, err = tx.ExecContext(ctx, `INSERT INTO users(sub,pool_id,username,username_key,email,password_hash,status,created_at,updated_at,password_changed_at,srp_salt,srp_verifier)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, sub, poolID, username, username, email, hash, status, now, now, now, salt, verifier)
+	user, err := scanUserRow(tx.QueryRowContext(ctx, `INSERT INTO users(sub,pool_id,username,username_key,email,password_hash,status,created_at,updated_at,password_changed_at,srp_salt,srp_verifier)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING `+userColumns, sub, poolID, username, username, email, write.hash, status, now, now, now, write.salt, write.verifier))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errUsernameExists
+	}
 	if err != nil {
-		if isUsersConstraintViolation(err) {
-			return nil, fmt.Errorf("%w: %v", errUsernameExists, err)
-		}
 		return nil, err
 	}
+	stored := make(map[string]string, len(attributes)+1)
+	stored["sub"] = sub
 	for name, value := range attributes {
 		if name == "sub" {
 			continue
@@ -233,6 +343,7 @@ func (s *CognitoStore) createUser(ctx context.Context, poolID, username, email, 
 		if name == "email" {
 			value = email
 		}
+		stored[name] = value
 		if _, err = tx.ExecContext(ctx, `INSERT INTO user_attributes(sub,name,value) VALUES(?,?,?)`, sub, name, value); err != nil {
 			return nil, err
 		}
@@ -240,82 +351,111 @@ func (s *CognitoStore) createUser(ctx context.Context, poolID, username, email, 
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
-	return s.LookupUserBySub(ctx, sub)
+	return &accountSnapshot{user: user, attributes: stored}, nil
 }
 
-func (s *CognitoStore) replaceUserPassword(ctx context.Context, sub, plaintext, status string, invalidate bool, expectedVersion *int64) error {
-	if plaintext == "" {
-		return errors.New("password required")
+// An administrative reset changes status and revokes existing grants together.
+// A self-service password change has no reset and preserves both.
+type passwordReset struct {
+	status     string
+	invitation *resendInvitation
+}
+
+type resendInvitation struct {
+	contacts []string
+}
+
+// Only RESEND needs a response profile. Read it before commit, so a missing
+// destination rolls back the password change and delivery uses that revision.
+func (s *CognitoStore) replaceUserPassword(ctx context.Context, pool *CognitoPool, user *CognitoUser, plaintext string, reset *passwordReset, expectedVersion *int64) (*accountSnapshot, error) {
+	if user.PoolID != pool.ID {
+		return nil, sql.ErrNoRows
+	}
+	status := user.Status
+	if reset != nil {
+		status = reset.status
 	}
 	if status != "CONFIRMED" && status != "FORCE_CHANGE_PASSWORD" {
-		return errors.New("unsupported user status")
+		return nil, errors.New("unsupported user status")
 	}
-	user, err := s.LookupUserBySub(ctx, sub)
+	write, err := s.beginPasswordWrite(ctx, pool, user.Username, plaintext)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	hash, err := hashUserPassword(plaintext)
-	if err != nil {
-		return err
-	}
-	salt, verifier, err := makeSRPCredentials(user.PoolID, user.Username, plaintext)
-	if err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	revision := 0
-	if invalidate {
-		revision = 1
-	}
+	defer write.close()
+	tx := write.tx
+	revision := boolToInt(reset != nil)
 	query := `UPDATE users SET password_hash=?,srp_salt=?,srp_verifier=?,status=?,updated_at=MAX(updated_at,?),password_changed_at=?,
-	password_failures=0,password_locked_until=0,auth_version=auth_version+? WHERE sub=?`
-	arguments := []interface{}{hash, salt, verifier, status, s.now().Unix(), s.now().Unix(), revision, sub}
+	password_failures=0,password_locked_until=0,auth_version=auth_version+? WHERE sub=? AND pool_id=? AND username=?`
+	now := s.now().Unix()
+	arguments := []any{write.hash, write.salt, write.verifier, status, now, now, revision, user.Sub, user.PoolID, user.Username}
 	if expectedVersion != nil {
 		query += ` AND enabled=1 AND auth_version=?`
 		arguments = append(arguments, *expectedVersion)
 	}
 	result, err := tx.ExecContext(ctx, query, arguments...)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	count, err := result.RowsAffected()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if count == 0 {
 		if expectedVersion != nil {
-			return errTokenRevoked
+			return nil, errTokenRevoked
 		}
-		return sql.ErrNoRows
+		return nil, sql.ErrNoRows
 	}
 
-	if invalidate {
-		if _, err = tx.ExecContext(ctx, `DELETE FROM challenge_sessions WHERE sub=?`, sub); err != nil {
-			return err
+	if reset != nil {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM challenge_sessions WHERE sub=?`, user.Sub); err != nil {
+			return nil, err
 		}
 	}
-	return tx.Commit()
+	var snapshot *accountSnapshot
+	if reset != nil && reset.invitation != nil {
+		current, err := scanUserRow(tx.QueryRowContext(ctx, "SELECT "+userColumns+" FROM users WHERE sub=?", user.Sub))
+		if err != nil {
+			return nil, err
+		}
+		attributes, err := readUserAttributes(ctx, tx, user.Sub)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkInvitationContacts(reset.invitation.contacts, attributes); err != nil {
+			return nil, err
+		}
+		snapshot = &accountSnapshot{user: current, attributes: attributes}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return snapshot, nil
+}
+
+func (s *CognitoStore) changePasswordBySub(ctx context.Context, sub, plaintext string, reset *passwordReset, expectedVersion *int64) error {
+	user, err := s.LookupUserBySub(ctx, sub)
+	if err != nil {
+		return err
+	}
+	pool, err := s.LookupPool(ctx, user.PoolID)
+	if err != nil {
+		return err
+	}
+	_, err = s.replaceUserPassword(ctx, pool, user, plaintext, reset, expectedVersion)
+	return err
 }
 
 // SetUserPassword is an administrative credential replacement that invalidates
 // outstanding challenge sessions and previously issued emulator grants.
 func (s *CognitoStore) SetUserPassword(ctx context.Context, sub, plaintext, status string) error {
-	return s.replaceUserPassword(ctx, sub, plaintext, status, true, nil)
+	return s.changePasswordBySub(ctx, sub, plaintext, &passwordReset{status: status}, nil)
 }
 
 // ChangeUserPasswordPlaintext preserves grants during self-service changes.
 func (s *CognitoStore) ChangeUserPasswordPlaintext(ctx context.Context, sub, plaintext string) error {
-	user, err := s.LookupUserBySub(ctx, sub)
-	if err != nil {
-		return err
-	}
-	return s.replaceUserPassword(ctx, sub, plaintext, user.Status, false, nil)
+	return s.changePasswordBySub(ctx, sub, plaintext, nil, nil)
 }
 
 func (s *CognitoStore) SetUserEnabled(ctx context.Context, sub string, enabled bool) error {
@@ -386,12 +526,35 @@ type UserListOptions struct {
 	AttributesToGet []string
 }
 
-func (s *CognitoStore) ListPoolUsers(ctx context.Context, poolID string, options UserListOptions) ([]*CognitoUser, string, error) {
+// ListPoolUsers reads the directory and its attributes in one SQLite snapshot.
+// The extra user detects the next page and contributes no attributes to this one.
+func (s *CognitoStore) ListPoolUsers(ctx context.Context, poolID string, options UserListOptions) ([]listedUser, string, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, "", err
+	}
+	defer tx.Rollback()
+	var generation string
+	if err = tx.QueryRowContext(ctx, `SELECT inventory_generation FROM pools WHERE id=?`, poolID).Scan(&generation); err != nil {
+		return nil, "", err
+	}
 	limit := options.Limit
 	if limit < 0 || limit > 60 {
 		return nil, "", &invalidUserListParameter{"Limit must be between 0 and 60"}
 	}
+	var operator, value string
+	if options.Filter != "" {
+		operator, value, err = parseEmailFilter(options.Filter)
+		if err != nil {
+			return nil, "", err
+		}
+	}
 	attributes := options.AttributesToGet
+	for _, name := range attributes {
+		if !validListAttribute(name) {
+			return nil, "", &invalidUserListParameter{"AttributesToGet names must contain 1 to 32 characters"}
+		}
+	}
 	if len(attributes) == 0 {
 		attributes = nil
 	}
@@ -402,36 +565,24 @@ func (s *CognitoStore) ListPoolUsers(ctx context.Context, poolID string, options
 	if err != nil {
 		return nil, "", err
 	}
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return nil, "", err
-	}
-	defer tx.Rollback()
-	var generation string
-	if err = tx.QueryRowContext(ctx, `SELECT inventory_generation FROM pools WHERE id=?`, poolID).Scan(&generation); err != nil {
-		return nil, "", err
-	}
 	cursor, err := s.beginList("ListUsers", poolID, generation, queryBinding, limit, options.PaginationToken, time.Hour)
 	if err != nil {
 		return nil, "", err
 	}
 	if limit == 0 {
-		return []*CognitoUser{}, "", nil
+		return []listedUser{}, "", nil
 	}
-	query := `SELECT ` + userColumns + ` FROM users WHERE pool_id=? AND sub>?`
+	query := "SELECT " + profileColumns + " FROM users WHERE pool_id=? AND sub>?"
 	args := []interface{}{poolID, cursor.After}
-	if options.Filter != "" {
-		operator, value, err := parseEmailFilter(options.Filter)
-		if err != nil {
-			return nil, "", err
-		}
-		if operator == "=" {
-			query += ` AND lower(email)=lower(?)`
-			args = append(args, value)
-		} else {
-			query += ` AND substr(lower(email),1,length(?))=lower(?)`
-			args = append(args, value, value)
-		}
+	switch operator {
+	case "=":
+		// Seek by the case-insensitive index. Retain the exact lower() check
+		// because SQLite NOCASE stops at NUL in legacy fixture strings.
+		query += ` AND email=? COLLATE NOCASE AND lower(email)=lower(?)`
+		args = append(args, value, value)
+	case "^=":
+		query += ` AND substr(lower(email),1,length(?))=lower(?)`
+		args = append(args, value, value)
 	}
 	query += ` ORDER BY sub LIMIT ?`
 	args = append(args, limit+1)
@@ -440,23 +591,22 @@ func (s *CognitoStore) ListPoolUsers(ctx context.Context, poolID string, options
 		return nil, "", err
 	}
 	defer rows.Close()
-	users := make([]*CognitoUser, 0)
+	users := make([]listedUser, 0, limit)
+	values := make(map[string]string)
 	for rows.Next() {
-		user, err := scanUserRow(rows)
-		if err != nil {
+		if len(users) == limit {
+			next, err := s.finishList(cursor, users[limit-1].Sub)
+			return users, next, err
+		}
+		users = append(users, listedUser{})
+		if _, err := users[len(users)-1].scan(rows, attributes, values); err != nil {
 			return nil, "", err
 		}
-		users = append(users, user)
 	}
 	if err = rows.Err(); err != nil {
 		return nil, "", err
 	}
-	if len(users) <= limit {
-		return users, "", nil
-	}
-	users = users[:limit]
-	next, err := s.finishList(cursor, users[len(users)-1].Sub)
-	return users, next, err
+	return users, "", nil
 }
 
 // ConsumeChallengeSession rejects expired, replayed, disabled or superseded
@@ -507,15 +657,11 @@ func (s *CognitoStore) GetPoolRegion(ctx context.Context, poolID string) (string
 // ChangeUserPasswordAtVersion rejects a proof made stale by a concurrent
 // administrator reset or disable, while preserving valid current grants.
 func (s *CognitoStore) ChangeUserPasswordAtVersion(ctx context.Context, sub, plaintext string, expectedVersion int64) error {
-	user, err := s.LookupUserBySub(ctx, sub)
-	if err != nil {
-		return err
-	}
-	return s.replaceUserPassword(ctx, sub, plaintext, user.Status, false, &expectedVersion)
+	return s.changePasswordBySub(ctx, sub, plaintext, nil, &expectedVersion)
 }
 
 // SetUserPasswordAtVersion completes a temporary-password challenge only while
 // its authenticated user revision remains current and enabled.
 func (s *CognitoStore) SetUserPasswordAtVersion(ctx context.Context, sub, plaintext, status string, expectedVersion int64) error {
-	return s.replaceUserPassword(ctx, sub, plaintext, status, true, &expectedVersion)
+	return s.changePasswordBySub(ctx, sub, plaintext, &passwordReset{status: status}, &expectedVersion)
 }

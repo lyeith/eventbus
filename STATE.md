@@ -2,13 +2,18 @@
 
 The working checkout is on the laptop at `/Volumes/Work/davidwong/eventbus-ml`, on `main`.
 
-[v0.27.0](https://github.com/lyeith/eventbus/releases/tag/v0.27.0) was published
-on 2026-12-28 from 08f2d2b. It adds emailed sign-in codes, custom email
-senders, authentication method claims and sender-specific KMS support.
+[v0.28.0](https://github.com/lyeith/eventbus/releases/tag/v0.28.0) shipped
+on 29 December from 057dccb. The next patch, v0.28.1, targets the
+[Plans Next paths](docs/PPA.md#plans-next-paths-29-december-2026).
 
-On 28 December, Plans Next used v0.27.0 on the laptop and v0.26.0 on SSD.
-The older plans-shared stack on SSD used v0.14.1. Those installations are
-separate from the working tree. The changes below target v0.28.0.
+Cognito checks duplicate accounts before password derivation. Account
+writes validate the observed pool inside the transaction. Directory
+pages and name resolution use consistent snapshots. Existing databases
+gain email and subject indexes on open. SES counts small structured
+messages without building MIME and keeps synchronous JSONL capture.
+See [costs and tradeoffs](docs/PPA.md#measured-costs).
+
+## v0.28.0
 
 The [29 December review](docs/PPA.md#gateway-and-service-ownership-review)
 extended the ownership work to the [gateway](docs/GATEWAY.md), scheduled

@@ -243,10 +243,6 @@ func (s *CognitoStore) createHiddenChallenge(ctx context.Context, session string
 // one is counted, and the last allowed one ends the session. A right one
 // proves the address it went to and confirms an UNCONFIRMED user.
 func (s *CognitoStore) redeemSignInCode(ctx context.Context, row *CognitoChallengeSession, answer string) (*CognitoUser, error) {
-	config, err := s.GetPoolSignInConfig(ctx, row.PoolID)
-	if err != nil {
-		return nil, err
-	}
 	invalid := workflowCodeError("NotAuthorizedException", "Invalid session")
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -296,7 +292,7 @@ func (s *CognitoStore) redeemSignInCode(ctx context.Context, row *CognitoChallen
 		return nil, err
 	}
 	confirm := user.Status == "UNCONFIRMED"
-	if err = s.proveAttribute(ctx, tx, user, config, "email", confirm); err != nil {
+	if err = s.proveAttribute(ctx, tx, user, "email", confirm); err != nil {
 		return nil, err
 	}
 	if confirm {

@@ -14,25 +14,25 @@ func (s *CognitoStore) UpsertSeedUser(ctx context.Context, poolID, username, ema
 	if username == "" {
 		username = email
 	}
-	config, err := s.GetPoolSignInConfig(ctx, poolID)
-	if err != nil {
-		return "", err
-	}
-	user, err := s.lookupUserByUsername(ctx, poolID, username, config)
-	if config.EmailAsUsername && errors.Is(err, sql.ErrNoRows) {
-		user, err = s.lookupSignInEmail(ctx, poolID, email, config)
-	}
+	lookup := identityLookup{use: seedName, identifier: username, seedEmail: email}
+	user, config, err := s.resolveIdentity(ctx, poolID, lookup)
 	created := false
 	if errors.Is(err, sql.ErrNoRows) {
 		user, err = s.CreateUserIdentity(ctx, poolID, username, email, plaintext, "CONFIRMED", nil)
+		created = err == nil
 		if errors.Is(err, errUsernameExists) {
-			return s.UpsertSeedUser(ctx, poolID, username, email, plaintext, mfaEnabled)
+			// A concurrent creator may have won. Resolve the winner once.
+			// A conflicting key without a matching fixture is not retriable.
+			user, config, err = s.resolveIdentity(ctx, poolID, lookup)
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", errUsernameExists
+			}
 		}
-		if err != nil {
-			return "", err
-		}
-		created = true
-	} else if err != nil {
+	}
+	if errors.Is(err, errAdminPoolMissing) {
+		return "", sql.ErrNoRows
+	}
+	if err != nil {
 		return "", err
 	}
 	// Successful creation already persisted bcrypt and SRP credentials for this
@@ -62,7 +62,7 @@ func (s *CognitoStore) UpsertSeedUser(ctx context.Context, poolID, username, ema
 			return "", errTokenRevoked
 		}
 	}
-	if email != "" && normalizeSignIn(email, config) != user.Email {
+	if !created && email != "" && normalizeSignIn(email, config) != user.Email {
 		if err = s.SetUserAttribute(ctx, user.Sub, "email", email); err != nil {
 			return "", err
 		}

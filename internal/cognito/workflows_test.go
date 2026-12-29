@@ -282,13 +282,15 @@ func TestWorkflowRecoveryConfirmationConcurrentSingleUse(t *testing.T) {
 	require.Equal(t, http.StatusOK, status, "body=%v", body)
 	user, err := env.store.LookupPoolUser(t.Context(), env.pool, "race-user")
 	require.NoError(t, err)
+	pool, err := env.store.LookupPool(t.Context(), env.pool)
+	require.NoError(t, err)
 	code := env.capture.last(t).Code
 	start := make(chan struct{})
 	results := make(chan error, 2)
 	for range 2 {
 		go func() {
 			<-start
-			results <- env.store.confirmPasswordRecovery(context.Background(), user, code, "WinningPass2!")
+			results <- env.store.confirmPasswordRecovery(context.Background(), pool, user, code, "WinningPass2!")
 		}()
 	}
 	close(start)

@@ -215,7 +215,7 @@ func (s *Handler) respondNewPassword(w http.ResponseWriter, r *http.Request, req
 		cognitoJSONError(w, http.StatusBadRequest, "InvalidParameterException", "NEW_PASSWORD is required for NEW_PASSWORD_REQUIRED")
 		return
 	}
-	policy, err := loadPoolPasswordPolicy(r.Context(), s.cognito, user.PoolID)
+	pool, err := s.cognito.LookupPool(r.Context(), user.PoolID)
 	if err != nil {
 		authInternalError(w, err, "RespondToAuthChallenge")
 		return
@@ -224,16 +224,11 @@ func (s *Handler) respondNewPassword(w http.ResponseWriter, r *http.Request, req
 		cognitoJSONError(w, http.StatusBadRequest, "InvalidPasswordException", message)
 		return
 	}
-	if err := policy.Validate(password); err != nil {
+	if err := pool.PasswordPolicy.Validate(password); err != nil {
 		cognitoJSONError(w, http.StatusBadRequest, "InvalidPasswordException", err.Error())
 		return
 	}
-	expired, err := s.temporaryPasswordExpired(r.Context(), user)
-	if err != nil {
-		authInternalError(w, err, "RespondToAuthChallenge")
-		return
-	}
-	if expired {
+	if temporaryPasswordExpiredAt(user, pool.PasswordPolicy, s.cognito.now()) {
 		invalidChallengeSession(w)
 		return
 	}
@@ -243,11 +238,6 @@ func (s *Handler) respondNewPassword(w http.ResponseWriter, r *http.Request, req
 			invalidChallengeSession(w)
 			return
 		}
-	}
-	pool, err := s.cognito.LookupPool(r.Context(), user.PoolID)
-	if err != nil {
-		authInternalError(w, err, "RespondToAuthChallenge")
-		return
 	}
 	updates := map[string]string{}
 	for name, value := range req.ChallengeResponses {

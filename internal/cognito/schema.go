@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"net/mail"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -357,16 +358,40 @@ func (number *attributeNumber) Cmp(other *attributeNumber) int {
 	return comparison
 }
 
+// Only the private, read-only index is shared. NormalizeSchema and pool
+// lookups return detached flags and constraints that callers may edit.
+var standardSchema = defaultAttributeSchema()
+var standardSchemaIndex = indexSchema(standardSchema)
+
+func sameOptional[T comparable](a, b *T) bool {
+	return a == b || (a != nil && b != nil && *a == *b)
+}
+
+func sameSchemaAttribute(a, b SchemaAttribute) bool {
+	return a.Name == b.Name && a.AttributeDataType == b.AttributeDataType &&
+		sameOptional(a.DeveloperOnlyAttribute, b.DeveloperOnlyAttribute) &&
+		sameOptional(a.Mutable, b.Mutable) && sameOptional(a.Required, b.Required) &&
+		sameOptional(a.StringAttributeConstraints, b.StringAttributeConstraints) &&
+		sameOptional(a.NumberAttributeConstraints, b.NumberAttributeConstraints)
+}
+
 func normalizedSchemaIndex(schema []SchemaAttribute) (map[string]SchemaAttribute, error) {
+	if len(schema) == 0 || slices.EqualFunc(schema, standardSchema, sameSchemaAttribute) {
+		return standardSchemaIndex, nil
+	}
 	normalized, err := NormalizeSchema(schema)
 	if err != nil {
 		return nil, err
 	}
+	return indexSchema(normalized), nil
+}
+
+func indexSchema(normalized []SchemaAttribute) map[string]SchemaAttribute {
 	index := make(map[string]SchemaAttribute, len(normalized))
 	for _, attribute := range normalized {
 		index[attribute.Name] = attribute
 	}
-	return index, nil
+	return index
 }
 
 // ValidateUserAttributes admits a proposed write without mutating either map.

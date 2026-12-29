@@ -110,6 +110,18 @@ identity or enable email sign-in. Passwords accept up to 256 non-whitespace
 characters and provision both bcrypt and SRP credentials without persisting
 plaintext.
 
+For a case-insensitive pool the store normalizes email on both assignment
+and lookup. Account creation rejects an existing identity after request
+validation and checks ownership again in the transaction. A change to the
+observed pool settings during credential preparation rejects the write
+with `ResourceNotFoundException`. Reload the pool before retrying.
+
+A directory page includes profiles and attributes from one SQLite snapshot.
+A later page can reflect changes made since the previous request. The first
+open of an older database creates indexes for case-insensitive email and
+pool-scoped subject order. Existing identities and pagination keys remain
+in place. See [measured costs](PPA.md#measured-costs).
+
 ### Schema and permissions
 
 Schema supports String/Number/Boolean/DateTime, string/numeric bounds,

@@ -121,8 +121,13 @@ and [ticket ownership](ISSUE-TRIAGE.md).
   `pagination.go` owns authenticated cursors for all Cognito lists, persisted
   store keys and pool incarnations; native inventory reads page-sized summaries
   without client secrets.
-  Store bootstrap owns one transaction for schema/identity/verification setup;
-  the `dev_seed_store.go` adapter uses the native credential owner.
+  Store bootstrap creates new tables and upgrades older ones from the same
+  definitions in one transaction. `lifecycle_store.go` resolves admin,
+  sign-in and seed names under one read snapshot. `user_page.go` selects
+  public directory fields and authoritative subjects without credentials.
+  `credential.go` derives passwords before taking the store lock and
+  checks the observed pool inside every password write. The
+  `dev_seed_store.go` adapter uses that owner.
   Managed login: `oauth.go` owns discovery, authorization validation, codes,
   token/userInfo/revoke/logout and calls the shared password check and token
   minting in `auth.go`; `dev_managed_login.go` is only the local sign-in form.

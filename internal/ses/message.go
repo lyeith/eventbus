@@ -171,45 +171,73 @@ func (w *sesSizeWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
+const mixedBoundary = "eventbus-ses-mixed-boundary"
+const bodyBoundary = "eventbus-ses-body-boundary"
+
 func (w *sesSizeWriter) mixed() *multipart.Writer {
 	mixed := multipart.NewWriter(w)
-	_ = mixed.SetBoundary("eventbus-ses-mixed-boundary")
+	_ = mixed.SetBoundary(mixedBoundary)
 	return mixed
 }
 
 func sesCheckMessageSize(email map[string]any, attachmentBytes sesSizeWriter, limit int64) *sesAPIError {
-	counter := attachmentBytes
-	// Count a MIME representation instead of the JSON/base64 transport. The
-	// fixed boundary keeps the result stable without retaining a second copy.
-	_, _ = fmt.Fprintf(&counter, "From: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\n", sesString(email["from"]), mime.QEncoding.Encode("UTF-8", sesString(email["subject"])))
+	// Charge the fixed MIME frame without building and discarding multipart
+	// writers for every recipient. Attachment parts include their separators.
+	const frame = "From: \r\nSubject: \r\nMIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/mixed; boundary=\"" + mixedBoundary + "\"\r\n\r\n" +
+		"--" + mixedBoundary + "\r\nContent-Type: multipart/alternative; boundary=" + bodyBoundary + "\r\n\r\n" +
+		"\r\n--" + bodyBoundary + "--\r\n\r\n--" + mixedBoundary + "--\r\n"
+	subject := mime.QEncoding.Encode("UTF-8", sesString(email["subject"]))
+	size := int64(attachmentBytes) + int64(len(frame)+len(sesString(email["from"]))+len(subject))
+	destination := sesObject(email["destination"])
 	for _, key := range []string{"ToAddresses", "CcAddresses", "BccAddresses"} {
-		_, _ = fmt.Fprintf(&counter, "%s: %s\r\n", key, strings.Join(sesStrings(sesObject(email["destination"])[key]), ", "))
+		size += int64(len(key) + len(": \r\n"))
+		for i, address := range sesStrings(destination[key]) {
+			if i > 0 {
+				size += int64(len(", "))
+			}
+			size += int64(len(address))
+		}
 	}
 	for _, value := range sesAnyList(email["headers"]) {
 		header := sesObject(value)
-		_, _ = fmt.Fprintf(&counter, "%s: %s\r\n", sesString(header["Name"]), sesString(header["Value"]))
+		size += int64(len(sesString(header["Name"])) + len(": \r\n") + len(sesString(header["Value"])))
 	}
-	mixed := counter.mixed()
-	_, _ = fmt.Fprintf(&counter, "Content-Type: multipart/mixed; boundary=%q\r\n\r\n", mixed.Boundary())
-	bodyHeader := textproto.MIMEHeader{"Content-Type": {"multipart/alternative; boundary=eventbus-ses-body-boundary"}}
-	bodyWriter, _ := mixed.CreatePart(bodyHeader)
-	alternative := multipart.NewWriter(bodyWriter)
-	_ = alternative.SetBoundary("eventbus-ses-body-boundary")
-	for _, part := range []struct{ key, mediaType string }{{"text", "text/plain"}, {"html", "text/html"}, {"delivery_status", "message/delivery-status"}} {
-		if data, present := email[part.key]; present && data != nil {
-			header := textproto.MIMEHeader{"Content-Type": {part.mediaType + "; charset=UTF-8"}, "Content-Transfer-Encoding": {"quoted-printable"}}
-			writer, _ := alternative.CreatePart(header)
-			encoded := quotedprintable.NewWriter(writer)
-			_, _ = io.WriteString(encoded, sesString(data))
-			_ = encoded.Close()
+	const partFrame = "--" + bodyBoundary + "\r\nContent-Transfer-Encoding: quoted-printable\r\nContent-Type: ; charset=UTF-8\r\n\r\n"
+	parts := [...]struct{ key, mediaType string }{{"text", "text/plain"}, {"html", "text/html"}, {"delivery_status", "message/delivery-status"}}
+	var bodies [len(parts)]string
+	var raw int64
+	n := 0
+	for _, part := range parts {
+		if data := email[part.key]; data != nil {
+			if n > 0 {
+				size += int64(len("\r\n"))
+			}
+			size += int64(len(partFrame) + len(part.mediaType))
+			bodies[n] = sesString(data)
+			raw += int64(len(bodies[n]))
+			n++
 		}
 	}
-	_ = alternative.Close()
-	_ = mixed.Close()
-	if int64(counter) > limit {
+	// Each byte costs at most an =XX escape and a soft line break (=CRLF).
+	// Only encode when that upper bound cannot prove the message fits.
+	if size+6*raw <= limit {
+		return nil
+	}
+	if size > limit || encodedBodyBytes(bodies[:n]) > limit-size {
 		return &sesAPIError{Code: "MessageRejected", Message: fmt.Sprintf("Email message exceeds the maximum size of %d MiB after MIME encoding", limit/(1<<20)), Status: http.StatusBadRequest}
 	}
 	return nil
+}
+
+func encodedBodyBytes(bodies []string) int64 {
+	var size sesSizeWriter
+	for _, body := range bodies {
+		encoded := quotedprintable.NewWriter(&size)
+		_, _ = encoded.Write([]byte(body))
+		_ = encoded.Close()
+	}
+	return int64(size)
 }
 
 // Validate the transport blob and count the MIME payload in one pass.

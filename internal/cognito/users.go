@@ -55,7 +55,7 @@ func (s *Handler) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) 
 		cognitoJSONError(w, http.StatusBadRequest, "InvalidParameterException", "MessageAction must be SUPPRESS or RESEND")
 		return
 	}
-	config, err := s.cognito.GetPoolSignInConfig(r.Context(), req.UserPoolID)
+	pool, err := s.cognito.LookupPool(r.Context(), req.UserPoolID)
 	if errors.Is(err, sql.ErrNoRows) {
 		cognitoJSONError(w, http.StatusBadRequest, "ResourceNotFoundException", fmt.Sprintf("User pool %s does not exist", req.UserPoolID))
 		return
@@ -64,6 +64,7 @@ func (s *Handler) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) 
 		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
 		return
 	}
+	config := pool.SignIn
 	attributes := map[string]string{}
 	for _, attribute := range req.UserAttributes {
 		if attribute.Name == "" || attribute.Name == "sub" {
@@ -97,11 +98,6 @@ func (s *Handler) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) 
 	}
 	if req.ForceAliasCreation {
 		cognitoJSONError(w, http.StatusBadRequest, "InvalidParameterException", "ForceAliasCreation is not implemented by the local emulator")
-		return
-	}
-	pool, err := s.cognito.LookupPool(r.Context(), req.UserPoolID)
-	if err != nil {
-		authInternalError(w, err, "AdminCreateUser")
 		return
 	}
 	if pool.SchemaAttributes != nil {
@@ -145,11 +141,7 @@ func (s *Handler) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	policy, err := loadPoolPasswordPolicy(r.Context(), s.cognito, req.UserPoolID)
-	if err != nil {
-		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
-		return
-	}
+	policy := pool.PasswordPolicy
 	password := req.TemporaryPassword
 	passwordless := password == "" && req.MessageAction != "RESEND" && pool.offersEmailCode()
 	if passwordless {
@@ -172,26 +164,23 @@ func (s *Handler) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	var user *CognitoUser
+	var account *accountSnapshot
 	if req.MessageAction == "RESEND" {
-		user = resendUser
-		if user == nil {
-			user, err = s.cognito.LookupPoolUser(r.Context(), req.UserPoolID, req.Username)
-		}
-		if errors.Is(err, sql.ErrNoRows) {
-			cognitoJSONError(w, http.StatusBadRequest, "UserNotFoundException", "User does not exist")
-			return
+		if resendUser == nil {
+			resendUser, err = s.cognito.LookupPoolUser(r.Context(), req.UserPoolID, req.Username)
 		}
 		if err == nil {
-			err = s.cognito.SetUserPassword(r.Context(), user.Sub, password, "FORCE_CHANGE_PASSWORD")
+			account, err = s.cognito.replaceUserPassword(r.Context(), pool, resendUser, password, &passwordReset{
+				status:     "FORCE_CHANGE_PASSWORD",
+				invitation: &resendInvitation{contacts: contacts},
+			}, nil)
 		}
-		if err == nil {
-			user, err = s.cognito.LookupUserBySub(r.Context(), user.Sub)
-		}
-	} else if passwordless {
-		user, err = s.cognito.CreatePasswordlessUser(r.Context(), req.UserPoolID, req.Username, email, "CONFIRMED", attributes)
 	} else {
-		user, err = s.cognito.CreateUserIdentity(r.Context(), req.UserPoolID, req.Username, email, password, "FORCE_CHANGE_PASSWORD", attributes)
+		status := "FORCE_CHANGE_PASSWORD"
+		if passwordless {
+			status = "CONFIRMED"
+		}
+		account, err = s.cognito.createInPool(r.Context(), pool, req.Username, email, password, status, attributes)
 	}
 	if errors.Is(err, errUsernameExists) {
 		cognitoJSONError(w, http.StatusBadRequest, "UsernameExistsException", fmt.Sprintf("User account already exists for %q", req.Username))
@@ -202,19 +191,15 @@ func (s *Handler) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err != nil {
-		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
+		writeWorkflowError(w, err)
 		return
 	}
-	stored, err := s.cognito.LoadUserAttributes(r.Context(), user.Sub)
-	if err != nil {
-		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
-		return
-	}
+	user, stored := account.user, account.attributes
 	if err = s.deliverInvitation(r.Context(), user, password, contacts, stored); err != nil {
 		writeWorkflowError(w, err)
 		return
 	}
-	body := formatUserProfile(user, stored, "Attributes")
+	body := formatUserProfile(user, stored)
 	cognitoJSONResponse(w, http.StatusOK, map[string]interface{}{"User": body})
 }
 
@@ -271,10 +256,6 @@ func (s *Handler) handleGetUser(w http.ResponseWriter, r *http.Request) {
 		body["PreferredMfaSetting"] = "SOFTWARE_TOKEN_MFA"
 	}
 	cognitoJSONResponse(w, http.StatusOK, body)
-}
-
-func isUsersConstraintViolation(err error) bool {
-	return err != nil && strings.Contains(strings.ToLower(err.Error()), "constraint failed")
 }
 
 func generatePolicyPassword(policy *PasswordPolicy) (string, error) {

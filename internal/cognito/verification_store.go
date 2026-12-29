@@ -146,50 +146,10 @@ func currentWorkflowUser(ctx context.Context, tx *sql.Tx, expected *CognitoUser,
 }
 
 func checkWorkflowAlias(ctx context.Context, tx *sql.Tx, user *CognitoUser, config PoolSignInConfig, attributes map[string]string) error {
-	email := attributes["email"]
-	if email == "" || !(config.EmailAsUsername || config.EmailAlias && attributes["email_verified"] == "true") {
-		return nil
-	}
-	query := `SELECT COUNT(*) FROM users WHERE pool_id=? AND sub!=? AND email=? COLLATE `
-	if config.CaseSensitive {
-		query += "BINARY"
-	} else {
-		query += "NOCASE"
-	}
-	if config.EmailAlias {
-		query += ` AND EXISTS(SELECT 1 FROM user_attributes a WHERE a.sub=users.sub AND a.name='email_verified' AND a.value='true')`
-	}
-	var count int
-	if err := tx.QueryRowContext(ctx, query, user.PoolID, user.Sub, email).Scan(&count); err != nil {
-		return err
-	}
-	if count != 0 {
-		return errEmailAliasExists
-	}
-	return nil
-}
-func transactionAttributes(ctx context.Context, tx *sql.Tx, sub string) (map[string]string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT name,value FROM user_attributes WHERE sub=?`, sub)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	attrs := map[string]string{"sub": sub}
-	for rows.Next() {
-		var name, value string
-		if err = rows.Scan(&name, &value); err != nil {
-			return nil, err
-		}
-		attrs[name] = value
-	}
-	return attrs, rows.Err()
+	return config.checkEmail(ctx, tx, user.PoolID, user.Sub, attributes["email"], attributes["email_verified"] == "true")
 }
 
 func (s *CognitoStore) confirmVerification(ctx context.Context, expected *CognitoUser, purpose, code string, signup bool) error {
-	config, err := s.GetPoolSignInConfig(ctx, expected.PoolID)
-	if err != nil {
-		return err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -208,7 +168,7 @@ func (s *CognitoStore) confirmVerification(ctx context.Context, expected *Cognit
 	if err != nil {
 		return err
 	}
-	if err = s.proveAttribute(ctx, tx, user, config, record.Attribute, signup); err != nil {
+	if err = s.proveAttribute(ctx, tx, user, record.Attribute, signup); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM verification_codes WHERE sub=? AND purpose=?`, user.Sub, purpose); err != nil {
@@ -219,8 +179,12 @@ func (s *CognitoStore) confirmVerification(ctx context.Context, expected *Cognit
 
 // proveAttribute records what a correct code shows: the person receives
 // messages at this address. With confirm it also completes their sign-up.
-func (s *CognitoStore) proveAttribute(ctx context.Context, tx *sql.Tx, user *CognitoUser, config PoolSignInConfig, attribute string, confirm bool) error {
-	attributes, err := transactionAttributes(ctx, tx, user.Sub)
+func (s *CognitoStore) proveAttribute(ctx context.Context, tx *sql.Tx, user *CognitoUser, attribute string, confirm bool) error {
+	config, err := readPoolSignInConfig(ctx, tx, user.PoolID)
+	if err != nil {
+		return err
+	}
+	attributes, err := readUserAttributes(ctx, tx, user.Sub)
 	if err != nil {
 		return err
 	}
@@ -239,22 +203,13 @@ func (s *CognitoStore) proveAttribute(ctx context.Context, tx *sql.Tx, user *Cog
 	return err
 }
 
-func (s *CognitoStore) confirmPasswordRecovery(ctx context.Context, expected *CognitoUser, code, password string) error {
-	hash, err := hashUserPassword(password)
+func (s *CognitoStore) confirmPasswordRecovery(ctx context.Context, pool *CognitoPool, expected *CognitoUser, code, password string) error {
+	write, err := s.beginPasswordWrite(ctx, pool, expected.Username, password)
 	if err != nil {
 		return err
 	}
-	salt, verifier, err := makeSRPCredentials(expected.PoolID, expected.Username, password)
-	if err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+	defer write.close()
+	tx := write.tx
 	user, err := currentWorkflowUser(ctx, tx, expected, true)
 	if err != nil {
 		return err
@@ -266,7 +221,7 @@ func (s *CognitoStore) confirmPasswordRecovery(ctx context.Context, expected *Co
 		return err
 	}
 	now := s.now().Unix()
-	if _, err = tx.ExecContext(ctx, `UPDATE users SET password_hash=?,srp_salt=?,srp_verifier=?,status='CONFIRMED',password_changed_at=?,updated_at=MAX(updated_at,?),password_failures=0,password_locked_until=0,auth_version=auth_version+1 WHERE sub=?`, hash, salt, verifier, now, now, user.Sub); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE users SET password_hash=?,srp_salt=?,srp_verifier=?,status='CONFIRMED',password_changed_at=?,updated_at=MAX(updated_at,?),password_failures=0,password_locked_until=0,auth_version=auth_version+1 WHERE sub=?`, write.hash, write.salt, write.verifier, now, now, user.Sub); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM challenge_sessions WHERE sub=?`, user.Sub); err != nil {
@@ -281,45 +236,48 @@ func (s *CognitoStore) confirmPasswordRecovery(ctx context.Context, expected *Co
 // updateWorkflowAttributes validates and applies a batch together, including
 // immutable/required constraints and email alias ownership. Self-service changes
 // are guarded against concurrent account revocation.
-func (s *CognitoStore) updateWorkflowAttributes(ctx context.Context, expected *CognitoUser, schema []SchemaAttribute, updates map[string]string, administrator bool) error {
-	config, err := s.GetPoolSignInConfig(ctx, expected.PoolID)
-	if err != nil {
-		return err
-	}
+func (s *CognitoStore) updateWorkflowAttributes(ctx context.Context, expected *CognitoUser, pool *CognitoPool, updates map[string]string, administrator bool) (map[string]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
+	if err := pool.checkSource(ctx, tx); err != nil {
+		return nil, err
+	}
+	config := pool.SignIn
 	user, err := currentWorkflowUser(ctx, tx, expected, !administrator)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	current, err := transactionAttributes(ctx, tx, user.Sub)
+	current, err := readUserAttributes(ctx, tx, user.Sub)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	normalized := normalizeAttributeUpdates(updates, config)
 	validationCurrent := attributeValidationState(current, normalized)
-	if err = ValidateUserAttributes(schema, validationCurrent, normalized, !administrator, false, administrator); err != nil {
-		return err
+	if err = ValidateUserAttributes(pool.SchemaAttributes, validationCurrent, normalized, !administrator, false, administrator); err != nil {
+		return nil, err
 	}
 	merged := mergeAttributeUpdates(current, normalized, administrator)
 	if err = checkWorkflowAlias(ctx, tx, user, config, merged); err != nil {
-		return err
+		return nil, err
 	}
 	changed, err := s.persistAttributeChanges(ctx, tx, user.Sub, current, merged)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if changed {
 		if _, err = tx.ExecContext(ctx, `UPDATE users SET email=?,updated_at=MAX(updated_at,?) WHERE sub=?`, merged["email"], s.now().Unix(), user.Sub); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return merged, nil
 }
 
 func (s *CognitoStore) adminConfirmSignUp(ctx context.Context, expected *CognitoUser) error {

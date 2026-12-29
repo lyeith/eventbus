@@ -3,9 +3,35 @@ package ses
 import (
 	"errors"
 	"io"
+	"time"
 
 	"github.com/lyeith/eventbus/internal/devcapture"
 )
+
+// The sending adapters share one capture schema. Only the native payloads
+// vary by operation. A rejected send still records a null response.
+type sendRecord struct {
+	API           string           `json:"api"`
+	Version       string           `json:"api_version"`
+	Emails        []map[string]any `json:"emails"`
+	Operation     string           `json:"operation"`
+	Outcome       sendOutcome      `json:"outcome"`
+	Request       map[string]any   `json:"request"`
+	RequestID     string           `json:"request_id"`
+	SchemaVersion int              `json:"schema_version"`
+	Timestamp     time.Time        `json:"timestamp"`
+}
+
+type sendOutcome struct {
+	Error    *sendError     `json:"error,omitempty"`
+	Status   int            `json:"http_status"`
+	Response map[string]any `json:"response"`
+}
+
+type sendError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
 
 // SESCapture preserves the SES capture contract through the shared harness sink.
 // The SES adapter owns its record schema and capture-before-response decision.
@@ -26,7 +52,7 @@ func NewSESCapture(writer io.Writer) *SESCapture {
 	return &SESCapture{sink: devcapture.NewWriter(writer, "SES")}
 }
 
-func (capture *SESCapture) append(record any) error {
+func (capture *SESCapture) append(record sendRecord) error {
 	if capture == nil {
 		return errors.New("SES capture is not configured")
 	}

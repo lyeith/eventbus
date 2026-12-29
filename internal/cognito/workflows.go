@@ -201,11 +201,7 @@ func (s *Handler) handleSignUp(w http.ResponseWriter, r *http.Request) {
 		writeWorkflowError(w, err)
 		return
 	}
-	config, err := s.cognito.GetPoolSignInConfig(r.Context(), pool.ID)
-	if err != nil {
-		writeWorkflowError(w, err)
-		return
-	}
+	config := pool.SignIn
 	if config.EmailAsUsername {
 		if attributes["email"] == "" {
 			attributes["email"] = req.Username
@@ -227,11 +223,7 @@ func (s *Handler) handleSignUp(w http.ResponseWriter, r *http.Request) {
 		writeWorkflowError(w, err)
 		return
 	}
-	policy, err := loadPoolPasswordPolicy(r.Context(), s.cognito, pool.ID)
-	if err != nil {
-		writeWorkflowError(w, err)
-		return
-	}
+	policy := pool.PasswordPolicy
 	// Without a password the person can sign in only by an emailed code, so
 	// the pool must offer that and the account must have an address.
 	passwordless := req.Password == "" && pool.offersEmailCode() && attributes["email"] != ""
@@ -246,23 +238,14 @@ func (s *Handler) handleSignUp(w http.ResponseWriter, r *http.Request) {
 			attributes[name+"_verified"] = "false"
 		}
 	}
-	var user *CognitoUser
-	if passwordless {
-		user, err = s.cognito.CreatePasswordlessUser(r.Context(), pool.ID, req.Username, attributes["email"], "UNCONFIRMED", attributes)
-	} else {
-		user, err = s.cognito.CreateUserIdentity(r.Context(), pool.ID, req.Username, attributes["email"], req.Password, "UNCONFIRMED", attributes)
-	}
+	account, err := s.cognito.createInPool(r.Context(), pool, req.Username, attributes["email"], req.Password, "UNCONFIRMED", attributes)
 	if err != nil {
 		writeWorkflowError(w, err)
 		return
 	}
+	user := account.user
 	body := map[string]interface{}{"UserConfirmed": false, "UserSub": user.Sub}
-	if attribute, destination := selectSignupDestination(pool, attributes); attribute != "" {
-		// Store creation normalizes case-insensitive emails, so capture the persisted
-		// destination rather than the unnormalized submitted spelling.
-		if attribute == "email" {
-			destination = user.Email
-		}
+	if attribute, destination := selectSignupDestination(pool, account.attributes); attribute != "" {
 		details, err := s.issueVerification(r.Context(), signUpMessage, client.ID, user, attribute, destination, req.ClientMetadata, 24*time.Hour)
 		if err != nil {
 			writeWorkflowError(w, err)
@@ -403,16 +386,12 @@ func (s *Handler) handleConfirmForgotPassword(w http.ResponseWriter, r *http.Req
 		writeWorkflowError(w, err)
 		return
 	}
-	policy, err := loadPoolPasswordPolicy(r.Context(), s.cognito, pool.ID)
-	if err != nil {
-		writeWorkflowError(w, err)
-		return
-	}
+	policy := pool.PasswordPolicy
 	if message := lifecyclePasswordValidation(req.Password, policy); message != "" {
 		writeWorkflowError(w, workflowCodeError("InvalidPasswordException", message))
 		return
 	}
-	if err = s.cognito.confirmPasswordRecovery(r.Context(), user, req.ConfirmationCode, req.Password); err != nil {
+	if err = s.cognito.confirmPasswordRecovery(r.Context(), pool, user, req.ConfirmationCode, req.Password); err != nil {
 		writeWorkflowError(w, err)
 		return
 	}

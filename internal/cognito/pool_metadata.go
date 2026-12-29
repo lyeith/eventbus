@@ -2,6 +2,7 @@
 package cognito
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -12,52 +13,92 @@ import (
 )
 
 type CognitoPool struct {
-	ID                     string
-	Name                   string
-	Region                 string
-	AccountID              string
-	CreatedAt              int64
-	ModifiedAt             int64
-	Native                 bool
-	SignIn                 PoolSignInConfig
-	PasswordPolicy         *PasswordPolicy
+	ID         string
+	Name       string
+	Region     string
+	AccountID  string
+	CreatedAt  int64
+	ModifiedAt int64
+	Native     bool
+	// These are separate columns. Legacy metadata can contain stale copies.
+	SignIn                 PoolSignInConfig `json:"-"`
+	PasswordPolicy         *PasswordPolicy  `json:"-"`
 	SchemaAttributes       []SchemaAttribute
 	AutoVerifiedAttributes []string
 	AccountRecoverySetting *AccountRecoverySetting
 	AdminCreateUserConfig  *AdminCreateUserConfig
 	// FirstAuthFactors is Policies.SignInPolicy.AllowedFirstAuthFactors.
 	FirstAuthFactors []string
+
+	// The input to account admission must still be current at insert.
+	source poolSource
+}
+
+// The generation survives settings changes. The stored values distinguish
+// changes within one generation, even within a single timestamp second.
+type poolSource struct {
+	generation               string
+	metadata, policy, signIn sql.NullString
+}
+
+func (p *CognitoPool) checkSource(ctx context.Context, tx *sql.Tx) error {
+	var one int
+	err := tx.QueryRowContext(ctx, "SELECT 1 FROM pools WHERE id=? AND inventory_generation=? AND metadata IS ? AND password_policy IS ? AND sign_in_config IS ?",
+		p.ID, p.source.generation, p.source.metadata, p.source.policy, p.source.signIn).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return workflowCodeError("ResourceNotFoundException", "The user pool or its settings changed during the request")
+	}
+	return err
+}
+
+// Only the exact persisted defaults can skip decoding each nested object.
+// Other encodings, including older defaults, retain their stored meaning.
+var defaultSchemaJSON, _ = json.Marshal(standardSchema)
+
+type storedSchema []SchemaAttribute
+
+func (schema *storedSchema) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(data, defaultSchemaJSON) {
+		*schema = defaultAttributeSchema()
+		return nil
+	}
+	return json.Unmarshal(data, (*[]SchemaAttribute)(schema))
 }
 
 func (s *CognitoStore) LookupPool(ctx context.Context, id string) (*CognitoPool, error) {
 	var p CognitoPool
-	var metadata, policy, signIn sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT id,region,created_at,last_modified_at,metadata,password_policy,sign_in_config FROM pools WHERE id=?`, id).Scan(&p.ID, &p.Region, &p.CreatedAt, &p.ModifiedAt, &metadata, &policy, &signIn)
+	var source poolSource
+	err := s.db.QueryRowContext(ctx, `SELECT id,region,created_at,last_modified_at,metadata,password_policy,sign_in_config,inventory_generation FROM pools WHERE id=?`, id).Scan(&p.ID, &p.Region, &p.CreatedAt, &p.ModifiedAt, &source.metadata, &source.policy, &source.signIn, &source.generation)
 	if err != nil {
 		return nil, err
 	}
-	if metadata.Valid {
-		var config CognitoPool
-		if err = json.Unmarshal([]byte(metadata.String), &config); err != nil {
+	if source.metadata.Valid {
+		var config struct {
+			CognitoPool
+			SchemaAttributes storedSchema
+		}
+		if err = json.Unmarshal([]byte(source.metadata.String), &config); err != nil {
 			return nil, err
 		}
 		config.ID, config.Region, config.CreatedAt, config.ModifiedAt = p.ID, p.Region, p.CreatedAt, p.ModifiedAt
-		p = config
+		p = config.CognitoPool
+		p.SchemaAttributes = config.SchemaAttributes
 	}
 	if p.ModifiedAt == 0 {
 		p.ModifiedAt = p.CreatedAt
 	}
 	p.SignIn = PoolSignInConfig{CaseSensitive: true}
-	if signIn.Valid {
-		if err = json.Unmarshal([]byte(signIn.String), &p.SignIn); err != nil {
+	if source.signIn.Valid {
+		if err = json.Unmarshal([]byte(source.signIn.String), &p.SignIn); err != nil {
 			return nil, err
 		}
 	}
-	if policy.Valid && policy.String != "" {
-		if err = json.Unmarshal([]byte(policy.String), &p.PasswordPolicy); err != nil {
+	if source.policy.Valid && source.policy.String != "" {
+		if err = json.Unmarshal([]byte(source.policy.String), &p.PasswordPolicy); err != nil {
 			return nil, err
 		}
 	}
+	p.source = source
 	return &p, nil
 }
 

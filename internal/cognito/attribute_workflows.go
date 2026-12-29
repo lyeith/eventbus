@@ -113,12 +113,8 @@ func (s *Handler) handleAttributeUpdate(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 	}
-	if err = s.cognito.updateWorkflowAttributes(r.Context(), user, pool.SchemaAttributes, updates, administrator); err != nil {
-		writeWorkflowError(w, err)
-		return
-	}
 	details := []codeDeliveryDetails{}
-	attrs, err := s.cognito.LoadUserAttributes(r.Context(), user.Sub)
+	attrs, err := s.cognito.updateWorkflowAttributes(r.Context(), user, pool, updates, administrator)
 	if err != nil {
 		writeWorkflowError(w, err)
 		return

@@ -317,11 +317,18 @@ func (s *Handler) temporaryPasswordExpired(ctx context.Context, user *CognitoUse
 	if err != nil {
 		return false, err
 	}
+	return temporaryPasswordExpiredAt(user, policy, s.cognito.now()), nil
+}
+
+func temporaryPasswordExpiredAt(user *CognitoUser, policy *PasswordPolicy, now time.Time) bool {
+	if user.Status != "FORCE_CHANGE_PASSWORD" || user.PasswordChangedAt <= 0 {
+		return false
+	}
 	validityDays := 7
 	if policy != nil && policy.TemporaryPasswordValidityDays > 0 {
 		validityDays = policy.TemporaryPasswordValidityDays
 	}
-	return !s.cognito.now().Before(time.Unix(user.PasswordChangedAt, 0).Add(time.Duration(validityDays) * 24 * time.Hour)), nil
+	return !now.Before(time.Unix(user.PasswordChangedAt, 0).Add(time.Duration(validityDays) * 24 * time.Hour))
 }
 
 // Every completed password/challenge authentication binds its account version

@@ -18,6 +18,43 @@ func assertAttributeError(t *testing.T, err error, code string) {
 	assert.NotEmpty(t, native.Message)
 }
 
+func TestDefaultPoolSchemaIsIndependentAndCustomizable(t *testing.T) {
+	ctx := t.Context()
+	store, _ := newCognitoTestStore(t)
+	const id = "us-east-1_default"
+	original := defaultAttributeSchema()
+	require.NoError(t, store.SavePool(ctx, &CognitoPool{ID: id, Region: "us-east-1", SchemaAttributes: original}))
+	pool, err := store.LookupPool(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, original, pool.SchemaAttributes)
+	change := map[string]string{"name": "Alice"}
+	validate := func() error {
+		return ValidateUserAttributes(pool.SchemaAttributes, nil, change, false, false, true)
+	}
+	require.NoError(t, validate())
+	var name *SchemaAttribute
+	for i := range pool.SchemaAttributes {
+		if pool.SchemaAttributes[i].Name == "name" {
+			name = &pool.SchemaAttributes[i]
+		}
+	}
+	require.NotNil(t, name)
+	*name.Mutable = false
+	require.ErrorContains(t, validate(), "immutable")
+	*name.Mutable = true
+	name.StringAttributeConstraints.MaxLength = "3"
+	require.Error(t, validate())
+	other, err := store.LookupPool(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, original, other.SchemaAttributes)
+	require.NoError(t, ValidateUserAttributes(other.SchemaAttributes, nil, change, false, false, true))
+	require.NoError(t, store.SavePool(ctx, pool))
+	updated, err := store.LookupPool(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, pool.SchemaAttributes, updated.SchemaAttributes)
+	require.Error(t, ValidateUserAttributes(updated.SchemaAttributes, nil, change, false, false, true))
+}
+
 func TestNormalizeSchemaNativeDefaultsAndCanonicalCustomNames(t *testing.T) {
 	input := []SchemaAttribute{
 		{Name: "email", Required: schemaFlag(true)},

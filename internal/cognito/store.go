@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -85,34 +86,107 @@ func (s *CognitoStore) Close() error {
 // either marked `used=1` after a successful response (replay rejection) or
 // reaped by the application's owned cleanup worker.
 func (s *CognitoStore) bootstrap() error {
+	// Each addable definition serves both new fixtures and older databases.
+	// Base columns predate additive migrations. Every declaration below uses
+	// a simple, unquoted column name followed by its SQL type.
+	tables := []struct {
+		name      string
+		base      string
+		additions []string
+	}{
+		{
+			name: "pools",
+			base: `id TEXT PRIMARY KEY,
+				region TEXT NOT NULL,
+				created_at INTEGER NOT NULL`,
+			additions: []string{
+				`password_policy TEXT`,
+				`metadata TEXT`,
+				`inventory_generation TEXT NOT NULL DEFAULT ''`,
+				`last_modified_at INTEGER NOT NULL DEFAULT 0`,
+				`sign_in_config TEXT NOT NULL DEFAULT '{}'`,
+			},
+		},
+		{
+			name: "clients",
+			base: `id TEXT PRIMARY KEY,
+				pool_id TEXT NOT NULL REFERENCES pools(id) ON DELETE CASCADE,
+				secret TEXT NOT NULL DEFAULT '',
+				created_at INTEGER NOT NULL`,
+			additions: []string{
+				`metadata TEXT`,
+				`last_modified_at INTEGER NOT NULL DEFAULT 0`,
+				`explicit_auth_flows TEXT`,
+				`auth_session_validity INTEGER NOT NULL DEFAULT 3`,
+			},
+		},
+		{
+			name: "users",
+			base: `sub TEXT PRIMARY KEY,
+				pool_id TEXT NOT NULL REFERENCES pools(id) ON DELETE CASCADE,
+				email TEXT NOT NULL,
+				password_hash TEXT NOT NULL DEFAULT '',
+				mfa_enabled INTEGER NOT NULL DEFAULT 0,
+				mfa_secret TEXT NOT NULL DEFAULT '',
+				status TEXT NOT NULL DEFAULT 'CONFIRMED',
+				created_at INTEGER NOT NULL`,
+			additions: []string{
+				`totp_secret TEXT NOT NULL DEFAULT ''`,
+				`totp_pending_secret TEXT NOT NULL DEFAULT ''`,
+				`software_token_verified INTEGER NOT NULL DEFAULT 0`,
+				`tokens_revoked_before INTEGER NOT NULL DEFAULT 0`,
+				`password_failures INTEGER NOT NULL DEFAULT 0`,
+				`password_locked_until INTEGER NOT NULL DEFAULT 0`,
+				`username TEXT NOT NULL DEFAULT ''`,
+				`username_key TEXT NOT NULL DEFAULT ''`,
+				`enabled INTEGER NOT NULL DEFAULT 1`,
+				`updated_at INTEGER NOT NULL DEFAULT 0`,
+				`srp_salt TEXT NOT NULL DEFAULT ''`,
+				`srp_verifier TEXT NOT NULL DEFAULT ''`,
+				`password_changed_at INTEGER NOT NULL DEFAULT 0`,
+				`auth_version INTEGER NOT NULL DEFAULT 0`,
+			},
+		},
+		{
+			name: "challenge_sessions",
+			base: `session TEXT PRIMARY KEY,
+				sub TEXT NOT NULL,
+				pool_id TEXT NOT NULL,
+				client_id TEXT NOT NULL,
+				challenge_name TEXT NOT NULL,
+				used INTEGER NOT NULL DEFAULT 0,
+				created_at INTEGER NOT NULL,
+				expires_at INTEGER NOT NULL`,
+			additions: []string{
+				`state_json TEXT NOT NULL DEFAULT ''`,
+				`auth_version INTEGER NOT NULL DEFAULT 0`,
+			},
+		},
+		{
+			name: "authorization_codes",
+			base: `code_digest TEXT PRIMARY KEY,
+				pool_id TEXT NOT NULL,
+				client_id TEXT NOT NULL,
+				sub TEXT NOT NULL,
+				auth_version INTEGER NOT NULL,
+				auth_time INTEGER NOT NULL,
+				redirect_uri TEXT NOT NULL,
+				scope TEXT NOT NULL,
+				nonce TEXT NOT NULL DEFAULT '',
+				code_challenge TEXT NOT NULL DEFAULT '',
+				used INTEGER NOT NULL DEFAULT 0,
+				created_at INTEGER NOT NULL,
+				expires_at INTEGER NOT NULL`,
+			additions: []string{
+				`amr TEXT NOT NULL DEFAULT ''`,
+			},
+		},
+	}
 	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS pools (
-			id TEXT PRIMARY KEY,
-			region TEXT NOT NULL,
-			password_policy TEXT,
-			created_at INTEGER NOT NULL
-		)`,
-		`CREATE TABLE IF NOT EXISTS clients (
-			id TEXT PRIMARY KEY,
-			pool_id TEXT NOT NULL,
-			secret TEXT NOT NULL DEFAULT '',
-			created_at INTEGER NOT NULL,
-			FOREIGN KEY (pool_id) REFERENCES pools(id) ON DELETE CASCADE
-		)`,
 		`CREATE INDEX IF NOT EXISTS idx_clients_pool_id_id ON clients(pool_id,id)`,
-		`CREATE TABLE IF NOT EXISTS users (
-			sub TEXT PRIMARY KEY,
-			pool_id TEXT NOT NULL,
-			email TEXT NOT NULL,
-			password_hash TEXT NOT NULL DEFAULT '',
-			mfa_enabled INTEGER NOT NULL DEFAULT 0,
-			mfa_secret TEXT NOT NULL DEFAULT '',
-			totp_secret TEXT NOT NULL DEFAULT '',
-			status TEXT NOT NULL DEFAULT 'CONFIRMED',
-			created_at INTEGER NOT NULL,
-			FOREIGN KEY (pool_id) REFERENCES pools(id) ON DELETE CASCADE
-		)`,
 		`CREATE INDEX IF NOT EXISTS idx_users_pool_email ON users(pool_id, email)`,
+		`CREATE INDEX IF NOT EXISTS idx_users_pool_email_nocase ON users(pool_id, email COLLATE NOCASE)`,
+		`CREATE INDEX IF NOT EXISTS idx_users_pool_sub ON users(pool_id, sub)`,
 		`CREATE TABLE IF NOT EXISTS user_attributes (
 			sub TEXT NOT NULL,
 			name TEXT NOT NULL,
@@ -127,16 +201,6 @@ func (s *CognitoStore) bootstrap() error {
 			public_pem TEXT NOT NULL,
 			created_at INTEGER NOT NULL
 		)`,
-		`CREATE TABLE IF NOT EXISTS challenge_sessions (
-			session TEXT PRIMARY KEY,
-			sub TEXT NOT NULL,
-			pool_id TEXT NOT NULL,
-			client_id TEXT NOT NULL,
-			challenge_name TEXT NOT NULL,
-			used INTEGER NOT NULL DEFAULT 0,
-			created_at INTEGER NOT NULL,
-			expires_at INTEGER NOT NULL
-		)`,
 		`CREATE INDEX IF NOT EXISTS idx_challenge_sessions_expires_at
 			ON challenge_sessions(expires_at)`,
 		// RevokeToken: one refresh token (by jti) and every access token
@@ -145,7 +209,6 @@ func (s *CognitoStore) bootstrap() error {
 			jti TEXT PRIMARY KEY,
 			revoked_at INTEGER NOT NULL
 		)`,
-		authorizationCodesTable,
 		`CREATE INDEX IF NOT EXISTS idx_authorization_codes_expires_at ON authorization_codes(expires_at)`,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -157,54 +220,53 @@ func (s *CognitoStore) bootstrap() error {
 		return fmt.Errorf("begin cognito schema: %w", err)
 	}
 	defer tx.Rollback()
+	// An empty database needs no per-table probes. On restart, SQLite
+	// supplies all persisted column names without reading a single row.
+	rows, err := tx.QueryContext(ctx, "SELECT lower(name) FROM sqlite_schema WHERE type='table'")
+	if err != nil {
+		return fmt.Errorf("inspect tables: %w", err)
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, table := range tables {
+		if !existing[table.name] {
+			stmt := "CREATE TABLE " + table.name + " (" + table.base + "," + strings.Join(table.additions, ",") + ")"
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("create %s: %w", table.name, err)
+			}
+			continue
+		}
+		rows, err := tx.QueryContext(ctx, "SELECT * FROM "+table.name+" LIMIT 0")
+		if err != nil {
+			return fmt.Errorf("inspect %s: %w", table.name, err)
+		}
+		columns, err := rows.Columns()
+		if err := errors.Join(err, rows.Close()); err != nil {
+			return fmt.Errorf("inspect columns of %s: %w", table.name, err)
+		}
+		for _, column := range table.additions {
+			name, _, _ := strings.Cut(column, " ")
+			if slices.ContainsFunc(columns, func(c string) bool { return strings.EqualFold(name, c) }) {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE "+table.name+" ADD COLUMN "+column); err != nil {
+				return fmt.Errorf("add %s.%s: %w", table.name, name, err)
+			}
+		}
+	}
 	for _, stmt := range stmts {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("exec %q: %w", firstLine(stmt), err)
-		}
-	}
-
-	// Existing fixture stores survive restarts; CREATE TABLE IF NOT EXISTS above
-	// is a no-op on pre-existing schemas, so any new column must be added
-	// via ALTER TABLE. We swallow "duplicate column" errors so the migration
-	// is idempotent when re-run on a fresh-from-CREATE-TABLE schema.
-	migrations := []string{
-		`ALTER TABLE pools ADD COLUMN password_policy TEXT`,
-		`ALTER TABLE pools ADD COLUMN metadata TEXT`,
-		`ALTER TABLE pools ADD COLUMN inventory_generation TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE pools ADD COLUMN last_modified_at INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE clients ADD COLUMN metadata TEXT`,
-		`ALTER TABLE clients ADD COLUMN last_modified_at INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''`,
-		// Software-token enrolment (AssociateSoftwareToken → VerifySoftwareToken
-		// → SetUserMFAPreference) and global sign-out.
-		`ALTER TABLE users ADD COLUMN totp_pending_secret TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE users ADD COLUMN software_token_verified INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE users ADD COLUMN tokens_revoked_before INTEGER NOT NULL DEFAULT 0`,
-		// ChangePassword's attempt limit (cognito_password.go).
-		`ALTER TABLE users ADD COLUMN password_failures INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE users ADD COLUMN password_locked_until INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE pools ADD COLUMN sign_in_config TEXT NOT NULL DEFAULT '{}'`,
-		`ALTER TABLE clients ADD COLUMN explicit_auth_flows TEXT`,
-		`ALTER TABLE clients ADD COLUMN auth_session_validity INTEGER NOT NULL DEFAULT 3`,
-		`ALTER TABLE users ADD COLUMN username TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE users ADD COLUMN username_key TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE users ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1`,
-		`ALTER TABLE users ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE users ADD COLUMN srp_salt TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE users ADD COLUMN srp_verifier TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE users ADD COLUMN password_changed_at INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE challenge_sessions ADD COLUMN state_json TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE challenge_sessions ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE authorization_codes ADD COLUMN amr TEXT NOT NULL DEFAULT ''`,
-	}
-	for _, stmt := range migrations {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			// modernc.org/sqlite reports duplicate columns via the message
-			// "duplicate column name". Tolerate that, fail anything else.
-			if !strings.Contains(err.Error(), "duplicate column name") {
-				return fmt.Errorf("migrate %q: %w", firstLine(stmt), err)
-			}
 		}
 	}
 
@@ -644,52 +706,35 @@ func (s *CognitoStore) SetUserAttribute(ctx context.Context, sub, name, value st
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	user, err := s.LookupUserBySub(ctx, sub)
-	if err != nil {
-		return err
-	}
-	config, err := s.GetPoolSignInConfig(ctx, user.PoolID)
-	if err != nil {
-		return err
-	}
-	if name == "email" {
-		value = normalizeSignIn(value, config)
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	var poolID, email string
+	if err := tx.QueryRowContext(ctx, "SELECT pool_id,email FROM users WHERE sub=?", sub).Scan(&poolID, &email); err != nil {
+		return err
+	}
 	if name == "email" || name == "email_verified" {
-		email := user.Email
-		if name == "email" {
-			email = value
-		}
-		var verified string
-		err = tx.QueryRowContext(ctx, `SELECT value FROM user_attributes WHERE sub=? AND name='email_verified'`, sub).Scan(&verified)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		config, err := readPoolSignInConfig(ctx, tx, poolID)
+		if err != nil {
 			return err
 		}
-		if name == "email_verified" {
-			verified = value
-		}
-		if email != "" && (config.EmailAsUsername || config.EmailAlias && verified == "true") {
-			var count int
-			query := `SELECT COUNT(*) FROM users WHERE pool_id=? AND sub!=? AND email=? COLLATE `
-			if config.CaseSensitive {
-				query += "BINARY"
-			} else {
-				query += "NOCASE"
-			}
+		verified := value
+		if name == "email" {
+			value = normalizeSignIn(value, config)
+			email = value
 			if config.EmailAlias {
-				query += ` AND EXISTS(SELECT 1 FROM user_attributes a WHERE a.sub=users.sub AND a.name='email_verified' AND a.value='true')`
+				err = tx.QueryRowContext(ctx, "SELECT value FROM user_attributes WHERE sub=? AND name='email_verified'", sub).Scan(&verified)
+				if errors.Is(err, sql.ErrNoRows) {
+					verified = ""
+				} else if err != nil {
+					return err
+				}
 			}
-			if err = tx.QueryRowContext(ctx, query, user.PoolID, sub, email).Scan(&count); err != nil {
-				return err
-			}
-			if count != 0 {
-				return errEmailAliasExists
-			}
+		}
+		if err := config.checkEmail(ctx, tx, poolID, sub, email, verified == "true"); err != nil {
+			return err
 		}
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO user_attributes(sub,name,value) VALUES(?,?,?) ON CONFLICT(sub,name)
@@ -716,7 +761,15 @@ func (s *CognitoStore) SetUserAttribute(ctx context.Context, sub, name, value st
 
 // LoadUserAttributes returns the attribute map for a user.
 func (s *CognitoStore) LoadUserAttributes(ctx context.Context, sub string) (map[string]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name, value FROM user_attributes WHERE sub = ? AND name != 'sub'
+	return readUserAttributes(ctx, s.db, sub)
+}
+
+type attributeReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func readUserAttributes(ctx context.Context, db attributeReader, sub string) (map[string]string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT name, value FROM user_attributes WHERE sub = ? AND name != 'sub'
 		UNION ALL SELECT 'sub', sub FROM users WHERE sub = ?`, sub, sub)
 	if err != nil {
 		return nil, err

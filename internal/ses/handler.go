@@ -115,22 +115,23 @@ func (s *Handler) handleSES(w http.ResponseWriter, r *http.Request, api, action 
 			result = sesSendResult{}
 		}
 	}
-	status := http.StatusOK
-	outcome := map[string]any{"http_status": status, "response": result.Output}
-	if apiErr != nil {
-		status = apiErr.Status
-		outcome["http_status"] = status
-		outcome["error"] = map[string]any{"code": apiErr.Code, "message": apiErr.Message}
+	record := sendRecord{
+		API: "ses", Version: "2010-12-01", SchemaVersion: 1,
+		Timestamp: time.Now().UTC(), RequestID: id, Operation: action,
+		Request: input, Emails: result.Emails,
+		Outcome: sendOutcome{Status: http.StatusOK, Response: result.Output},
 	}
-	service, version := "ses", "2010-12-01"
 	if api == "v2" {
-		service, version = "sesv2", "2019-09-27"
+		record.API, record.Version = "sesv2", "2019-09-27"
 	}
-	record := map[string]any{"schema_version": 1, "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "request_id": id, "api": service, "api_version": version, "operation": action, "request": input, "emails": result.Emails, "outcome": outcome}
+	if apiErr != nil {
+		record.Outcome.Status = apiErr.Status
+		record.Outcome.Error = &sendError{Code: apiErr.Code, Message: apiErr.Message}
+	}
 	if err := s.ses.capture.append(record); err != nil {
 		log.Error().Err(err).Str("operation", action).Str("request_id", id).Msg("SES capture failed; request not accepted")
 		apiErr = &sesAPIError{Code: "InternalFailure", Message: "Unable to capture email request", Status: http.StatusInternalServerError}
-	} else if apiErr == nil {
+	} else if apiErr == nil && len(events) != 0 {
 		// Capture commits SES acceptance. A caller disconnect cannot cancel its
 		// Send event; synchronous admission still belongs to this drained request.
 		s.ses.acceptEvents(context.WithoutCancel(r.Context()), id, events)

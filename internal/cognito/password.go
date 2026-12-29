@@ -29,7 +29,6 @@
 package cognito
 
 import (
-	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
@@ -99,23 +98,22 @@ func (s *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Incorrect username or password.")
 		return
 	}
-	policy, err := loadPoolPasswordPolicy(ctx, s.cognito, user.PoolID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		log.Error().Err(err).Msg("loadPoolPasswordPolicy failed in ChangePassword")
+	pool, err := s.cognito.LookupPool(ctx, user.PoolID)
+	if err != nil {
+		log.Error().Err(err).Msg("LookupPool failed in ChangePassword")
 		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
 		return
 	}
-	if rule := policy.CognitoViolation(req.ProposedPassword); rule != "" {
+	if rule := pool.PasswordPolicy.CognitoViolation(req.ProposedPassword); rule != "" {
 		cognitoJSONError(w, http.StatusBadRequest, "InvalidPasswordException", changePasswordPolicyPrefix+rule)
 		return
 	}
-	if err := s.cognito.ChangeUserPasswordAtVersion(ctx, user.Sub, req.ProposedPassword, user.AuthVersion); err != nil {
+	if _, err := s.cognito.replaceUserPassword(ctx, pool, user, req.ProposedPassword, nil, &user.AuthVersion); err != nil {
 		if errors.Is(err, errTokenRevoked) {
 			cognitoJSONError(w, http.StatusBadRequest, "NotAuthorizedException", "Access Token has been revoked")
 			return
 		}
-		log.Error().Err(err).Msg("ChangeUserPasswordAtVersion failed in ChangePassword")
-		cognitoJSONError(w, http.StatusInternalServerError, "InternalErrorException", err.Error())
+		writeWorkflowError(w, err)
 		return
 	}
 	cognitoJSONResponse(w, http.StatusOK, map[string]interface{}{})
